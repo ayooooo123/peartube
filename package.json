@@ -89,6 +89,7 @@
     }
   },
   "bin": {
+    "peartube": "bin/peartube.js",
     "peartube-relay": "bin/relay.js",
     "peartube-private-relay": "bin/private-relay.js",
     "peartube-meta-mirror": "bin/meta-mirror.js"

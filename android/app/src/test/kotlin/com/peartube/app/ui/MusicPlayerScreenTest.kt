@@ -2,9 +2,6 @@ package com.peartube.app.ui
 
 import android.app.Application
 import android.content.res.Resources
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.view.inspector.WindowInspector
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.height
@@ -38,9 +35,6 @@ import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.TrackItem
 import java.io.File
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -100,11 +94,7 @@ class MusicPlayerScreenTest {
     @After fun close() {
         ExternalDiscoveryApi.clearnetRequestHook = null
         if (!::model.isInitialized) return
-        model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+        releaseUiModel(model)
     }
 
     private fun show(track: TrackItem = first, source: String = "Album A", library: List<Entry> = emptyList()) {
@@ -130,22 +120,8 @@ class MusicPlayerScreenTest {
         rule.waitForIdle()
     }
 
-    // Modal sheets are separate windows. Draw in window order so the player remains visible behind them.
-    private fun capture(frame: String) {
-        rule.waitForIdle()
-        val image = rule.runOnIdle {
-            val windows = WindowInspector.getGlobalWindowViews().filter { it.isShown }
-            val base = windows.first()
-            Bitmap.createBitmap(base.width, base.height, Bitmap.Config.ARGB_8888).also { bitmap ->
-                val canvas = Canvas(bitmap)
-                windows.forEach { it.draw(canvas) }
-            }
-        }
-        File("build/music-player").apply { mkdirs() }.resolve("at-$frame.png").outputStream().use {
-            image.compress(Bitmap.CompressFormat.PNG, 100, it)
-        }
-        image.recycle()
-    }
+    private fun capture(frame: String) =
+        rule.captureGlobalWindowsPng("build/music-player", "at-$frame.png")
 
     private fun button(label: String) = rule.onNodeWithContentDescription(label)
     private fun text(label: String) = rule.onNodeWithText(label)

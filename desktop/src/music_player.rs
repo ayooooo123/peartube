@@ -20,7 +20,7 @@ use crate::app::{DetailView, PearTube};
 use crate::catalog::fold;
 use crate::list::{detail_column, floating_back_pill};
 use crate::music::{RepeatMode, TrackItem};
-use crate::sleeves::album_sleeve_with_cover;
+use crate::sleeves::{album_sleeve_with_cover, like_heart_btn};
 use crate::theme::{BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, PEARL, divider, float_edge};
 
 impl PearTube {
@@ -138,37 +138,22 @@ impl PearTube {
                                         ),
                                 ),
                         )
-                        // Right: 1-tap Heart + Play/Pause + Skip Next + Close
                         .child(
                             h_flex()
                                 .flex_none()
                                 .items_center()
                                 .gap_1p5()
                                 .child(
-                                    div()
-                                        .id("dock-like-song")
-                                        .size(px(32.))
-                                        .rounded(px(99.))
-                                        .bg(if is_liked {
-                                            hsla(256. / 360., 0.85, 0.72, 0.20)
-                                        } else {
-                                            transparent_black()
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(hsla(0., 0., 1., 0.10)))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
+                                    like_heart_btn(
+                                        "dock-like-song",
+                                        32.,
+                                        14.,
+                                        is_liked,
+                                        cx.listener(move |this, _, _, cx| {
                                             this.toggle_like_track(&cur_for_like, cx);
-                                        }))
-                                        .child(
-                                            Icon::new(Lucide::Heart)
-                                                .with_size(px(14.))
-                                                .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
-                                        ),
+                                        }),
+                                    )
+                                    .when(is_liked, |b| b.bg(hsla(256. / 360., 0.85, 0.72, 0.20))),
                                 )
                                 .child(
                                     div()
@@ -624,34 +609,21 @@ impl PearTube {
                                             }),
                                     )
                                     .child(
-                                        div()
-                                            .id("playing-like-btn")
-                                            .size(px(38.))
-                                            .rounded(px(99.))
-                                            .bg(if is_liked {
-                                                hsla(256. / 360., 0.85, 0.72, 0.20)
-                                            } else {
-                                                Hsla::from(rgb(CARD_ELEVATED))
-                                            })
-                                            .border_1()
-                                            .border_color(if is_liked {
-                                                hsla(256. / 360., 0.85, 0.72, 0.40)
-                                            } else {
-                                                transparent_black()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(hsla(0., 0., 1., 0.12)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                        like_heart_btn(
+                                            "playing-like-btn",
+                                            38.,
+                                            17.,
+                                            is_liked,
+                                            cx.listener(move |this, _, _, cx| {
                                                 this.toggle_like_track(&cur_for_like, cx);
-                                            }))
-                                            .child(
-                                                Icon::new(Lucide::Heart)
-                                                    .with_size(px(17.))
-                                                    .text_color(if is_liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
-                                            ),
+                                            }),
+                                        )
+                                        .bg(if is_liked {
+                                            hsla(256. / 360., 0.85, 0.72, 0.20)
+                                        } else {
+                                            Hsla::from(rgb(CARD_ELEVATED))
+                                        })
+                                        .when(is_liked, |b| b.border_1().border_color(hsla(256. / 360., 0.85, 0.72, 0.40))),
                                     ),
                             )
                             // Signal-Weave Scrubber + Time Loupe + Shift-drag Fine Jog

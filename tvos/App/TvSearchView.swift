@@ -1,8 +1,5 @@
 import SwiftUI
 
-// MARK: - No answer in time
-
-/// Says plainly that nothing answered, with a way to try again and a way to the relay settings.
 struct TvNoAnswerPanel: View {
     let eyebrow: String
     let title: String
@@ -45,7 +42,6 @@ struct TvNoAnswerPanel: View {
 }
 
 extension TvAppModel {
-    /// Names what did not answer: the viewer's relay, or the public catalog when no relay is set.
     var noAnswerTitle: String {
         effectiveRelayUrl == nil ? "The catalog didn’t answer" : "Your relay didn’t answer"
     }
@@ -56,8 +52,6 @@ extension TvAppModel {
             : "Check that your relay is on and connected."
     }
 }
-
-// MARK: - Search Screen
 
 struct TvSearchView: View {
     @ObservedObject var model: TvAppModel

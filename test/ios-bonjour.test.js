@@ -1,41 +1,12 @@
-// Guards against writing raw frames to Bare.IPC from ios/bonjour.cjs:
-// Bonjour messages must flow through worklet/hrpc-server.js so binary HRPC
-// framing stays intact on iOS instead of triggering frameTooLarge.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { createRequire } from 'node:module'
-import { Duplex } from 'streamx'
 import HRPC from '../spec/ipc-hrpc/index.js'
 import { createProtocolBridge } from '../worklet/hrpc-server.js'
+import { createPipePair } from './helpers/common.mjs'
 
 const require = createRequire(import.meta.url)
-
-function createPipePair() {
-  let a = null
-  let b = null
-  a = new Duplex({
-    write(chunk, cb) {
-      b.push(chunk)
-      cb(null)
-    },
-    final(cb) {
-      b.push(null)
-      cb(null)
-    }
-  })
-  b = new Duplex({
-    write(chunk, cb) {
-      a.push(chunk)
-      cb(null)
-    },
-    final(cb) {
-      a.push(null)
-      cb(null)
-    }
-  })
-  return [a, b]
-}
 
 test('ios/bonjour.cjs routes events through HRPC without writing to Bare.IPC', async (t) => {
   const previousBare = globalThis.Bare

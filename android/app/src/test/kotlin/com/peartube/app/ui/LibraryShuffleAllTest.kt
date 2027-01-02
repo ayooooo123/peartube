@@ -1,8 +1,6 @@
 package com.peartube.app.ui
 
 import android.app.Application
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -32,9 +30,6 @@ import com.peartube.app.player.PlayerHost
 import com.peartube.app.toTrackItem
 import com.peartube.shared.formatBytes
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
-import kotlinx.coroutines.cancel
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -108,14 +103,7 @@ class LibraryShuffleAllTest {
     }
 
     @After fun dispose() {
-        models.forEach { model ->
-            fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
-            model.onCleared()
-            (model.field("scope") as CoroutineScope).cancel()
-            (model.worker.field("scope") as CoroutineScope).cancel()
-            (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-            (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
-        }
+        models.forEach { releaseUiModel(it) }
         ExternalDiscoveryApi.clearnetRequestHook = null
         Player.first.clear()
         Player.rest = Outcome.Plays
@@ -133,7 +121,7 @@ class LibraryShuffleAllTest {
     private fun start(tab: ListenTab?, entries: List<Entry> = library): AppModel {
         ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
-        File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
+        seedOnboardingCompleted(activity)
         val model = AppModel(activity.application).also { models += it }
         model.entries.value = entries
         val host = PlayerHost(activity)
@@ -143,7 +131,7 @@ class LibraryShuffleAllTest {
         return model
     }
 
-    private fun exists(matcher: SemanticsMatcher) = rule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+    private fun exists(matcher: SemanticsMatcher) = rule.nodeExists(matcher)
 
     private val button = hasTestTag("library.shuffleAll")
     private fun shuffleAll() = rule.onNode(button)
@@ -172,14 +160,7 @@ class LibraryShuffleAllTest {
     }
 
     private fun capture(name: String) {
-        rule.waitForIdle()
-        val window = activity.window.decorView
-        val image = Bitmap.createBitmap(window.width, window.height, Bitmap.Config.ARGB_8888)
-        rule.runOnIdle { window.draw(Canvas(image)) }
-        File("build/library").apply { mkdirs() }.resolve("$name.png").outputStream().use {
-            image.compress(Bitmap.CompressFormat.PNG, 100, it)
-        }
-        image.recycle()
+        rule.captureWindowPng(activity.window.decorView, "build/library", "$name.png")
     }
 
     private fun captureViews(layout: String) {

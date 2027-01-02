@@ -289,12 +289,14 @@ class MiniPlayerAndPipUpgradesTest {
             "FloatingVideoMiniPlayer must expose a Headphones Background audio button",
             mini.contains("HeadphonesIcon") && mini.contains("Background audio"),
         )
+        val src = appSource("ui/PlayScreen.kt")
+        val hairline = src.substringAfter("private fun PlaybackProgressHairline(", "")
+            .substringBefore("\n}")
         assertTrue(
             "FloatingVideoMiniPlayer must render a bottom playback progress hairline",
-            mini.contains("Alignment.BottomCenter") && mini.contains("Brand"),
+            mini.contains("PlaybackProgressHairline(progress, Modifier.align(Alignment.BottomCenter))") &&
+                hairline.contains(".background(Brand)"),
         )
-
-        val src = appSource("ui/PlayScreen.kt")
         val iconBtnStart = src.indexOf("private fun MiniGlassIconButton(")
         val seekBtnStart = src.indexOf("private fun MiniSeekGlassButton(")
         val seekBtnEnd = src.indexOf("fun PlayScreen(", seekBtnStart)

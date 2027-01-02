@@ -23,8 +23,6 @@ struct MainShellView: View {
     @State private var showMenu = false
     @State private var navExpanded = false
 
-    private let primaryTabs: [Room] = [.home, .watch, .listen, .search]
-
     var body: some View {
         NavigationStack(path: $path) {
             ZStack(alignment: .top) {
@@ -182,183 +180,274 @@ struct MainShellView: View {
             SearchScreen(model: model, music: music) { path.append($0) }
         }
     }
+}
 
-    private var floatingBottomBar: some View {
-        let menuBadgeActive = !model.session.isEmpty || model.hasActiveJobs
-        return AdaptiveGlassContainer(spacing: 10) {
-            HStack(spacing: 10) {
-                HStack(spacing: 2) {
-                    ForEach(primaryTabs, id: \.self) { room in
-                        let selected = model.room == room || (room == .search && model.room == .discover)
-                        Button {
-                            if model.room == room {
-                                if !path.isEmpty { path = NavigationPath() }
-                            } else {
-                                model.room = room
-                            }
-                        } label: {
-                            VStack(spacing: 3) {
-                                Image(systemName: selected ? room.activeIcon : room.icon)
-                                    .font(.system(size: 17, weight: selected ? .semibold : .regular))
-                                Text(room == .search ? "Find" : room.label)
-                                    .font(.caption2.weight(selected ? .semibold : .medium))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(selected ? PTColor.pearl : PTColor.dim)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 48)
-                            .background {
-                                if selected {
-                                    Capsule()
-                                        .fill(Color.white.opacity(0.13))
-                                }
-                            }
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(room == .search ? "Find" : room.label)
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                        .accessibilityIdentifier("nav.\(room.rawValue)")
-                        .contextMenu {
-                            tabHoldMenu(for: room)
-                        }
-                    }
+@MainActor
+struct ShelfScreen: View {
+    let peer: String
+    @ObservedObject var model: AppModel
+    @State private var shelf: SoulseekShelf?
+    @State private var loading = true
+    @State private var error: String?
+    @State private var filterText = ""
+    @State private var expandedFolders: Set<String> = []
+
+    private var filteredFolders: [SoulseekFolder] {
+        guard let shelf else { return [] }
+        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return shelf.folders }
+        return shelf.folders.filter { $0.name.localizedCaseInsensitiveContains(q) || $0.path.localizedCaseInsensitiveContains(q) || $0.files.contains { $0.leafName.localizedCaseInsensitiveContains(q) } }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(peer).font(.title2.weight(.bold)).foregroundStyle(PTColor.ink)
+                    Text(shelf.map { "\(plural($0.folders.count, "album", "albums")) · \(plural($0.tracks, "track", "tracks")) · \(bytes($0.size))" } ?? "Soulseek peer shelf")
+                        .font(.subheadline).foregroundStyle(PTColor.dim)
                 }
-                .padding(4)
-                .frame(height: 56)
-                .adaptiveGlass(in: Capsule(), interactive: true)
-                .shadow(color: .black.opacity(0.42), radius: 16, y: 8)
 
-                Button { showMenu = true } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "line.3.horizontal")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(PTColor.ink)
-                            .frame(width: 56, height: 56)
-                        if menuBadgeActive {
-                            Circle()
-                                .fill(!model.session.isEmpty ? PTColor.ok : PTColor.brandHover)
-                                .frame(width: 8, height: 8)
-                                .offset(x: -11, y: 12)
-                        }
+                if shelf != nil {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(PTColor.dim)
+                        TextField("Filter shelf…", text: $filterText).textInputAutocapitalization(.never).autocorrectionDisabled().foregroundStyle(PTColor.ink).accessibilityIdentifier("shelf.filter")
                     }
-                    .contentShape(Circle())
+                    .padding(.horizontal, 12).padding(.vertical, 10).ptFieldChrome()
+                }
+
+                if loading {
+                    PTInlineLoadingRow(text: "Browsing \(peer)'s shelf…").padding(.vertical, 24)
+                } else if let error {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(error).font(.subheadline).foregroundStyle(PTColor.bad)
+                        Button("Try again") { Task { await load(refresh: true) } }.buttonStyle(PTQuietButtonStyle(compact: true))
+                    }
+                    .padding(.vertical, 12)
+                } else if filteredFolders.isEmpty {
+                    Text(filterText.isEmpty ? "\(peer) has no shared audio files right now." : "No folders match \"\(filterText)\".").font(.subheadline).foregroundStyle(PTColor.dim).padding(.vertical, 16)
+                } else {
+                    ForEach(filteredFolders) { shelfFolderCard($0) }
+                }
+            }
+            .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 120)
+        }
+        .background(PTColor.bg)
+        .navigationTitle("Shelf").navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button { Task { await load(refresh: true) } } label: { Image(systemName: "arrow.clockwise") }.disabled(loading).accessibilityIdentifier("shelf.refresh")
+            }
+        }
+        .task(id: peer) { await load(refresh: false) }
+    }
+
+    private func shelfFolderCard(_ folder: SoulseekFolder) -> some View {
+        let stateKey = "shelf:\(peer)|\(folder.id)"
+        let state = model.saveStates[stateKey] ?? .idle
+        let expanded = expandedFolders.contains(folder.id)
+        let meta = ([plural(folder.files.count, "track", "tracks"), folder.qualityLabel.isEmpty ? nil : folder.qualityLabel, folder.totalSize > 0 ? bytes(folder.totalSize) : nil] as [String?]).compactMap { $0 }.joined(separator: " · ")
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 10) {
+                Button {
+                    if expanded { expandedFolders.remove(folder.id) } else { expandedFolders.insert(folder.id) }
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(folder.name).font(.subheadline.weight(.semibold)).foregroundStyle(PTColor.ink).multilineTextAlignment(.leading)
+                        Text(meta).font(.caption).foregroundStyle(PTColor.dim)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .buttonStyle(.plain)
-                .adaptiveGlass(in: Circle(), interactive: true)
-                .shadow(color: .black.opacity(0.42), radius: 16, y: 8)
-                .accessibilityLabel("Menu")
-                .accessibilityIdentifier(PTContractID.navMenu)
+
+                Button {
+                    let payloads: [[String: Any]] = folder.files.map { f in
+                        var d: [String: Any] = ["filename": f.filename]; if f.size > 0 { d["size"] = Int64(f.size) }; return d
+                    }
+                    Task { await model.mirrorSoulseekAlbum(stateKey: stateKey, peer: peer, files: payloads, title: folder.name) }
+                } label: { ptInlineSaveLabel("Save album", state: state) }
+                    .buttonStyle(PTPrimaryButtonStyle(compact: true)).disabled(state == .saving)
+                    .accessibilityIdentifier("shelf.save.\(folder.name)")
             }
+
+            if case .failed(let message) = state { Text(message).font(.caption).foregroundStyle(PTColor.bad) }
+
+            if expanded {
+                PTDivider()
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(folder.files) { file in
+                        HStack(spacing: 8) {
+                            Text(file.leafName).font(.caption).foregroundStyle(PTColor.ink).lineLimit(1)
+                            Spacer()
+                            if file.size > 0 { Text(bytes(file.size)).font(.caption2.monospacedDigit()).foregroundStyle(PTColor.dim) }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12).ptCard()
+    }
+
+    private func load(refresh: Bool) async {
+        loading = true; error = nil
+        do { shelf = try await model.browseSoulseekShelf(peer: peer, refresh: refresh) } catch { self.error = error.localizedDescription }
+        loading = false
+    }
+}
+
+@MainActor
+struct AddToLibrarySheet: View {
+    @ObservedObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var link = ""
+    @State private var editTitle = ""
+    @State private var editArtist = ""
+    @State private var audioOnly = false
+    @State private var saving = false
+
+    private var extractedInput: String? { extractSharedURL(from: link) }
+    private var looksLikeWebURL: Bool { extractedInput.map(isHTTPURL) ?? false }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("SoundCloud, YouTube, Rumble, peartube://… or 64-hex key", text: $link, axis: .vertical)
+                        .lineLimit(1...4).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .padding(.horizontal, 10).padding(.vertical, 8).ptFieldChrome(fill: PTColor.bg)
+                        .accessibilityIdentifier("add.linkField")
+
+                    HStack(spacing: 12) {
+                        if looksLikeWebURL {
+                            Button { guard let target = extractedInput else { return }; Task { await model.identifyURL(target) } } label: {
+                                if model.identifyBusy { HStack(spacing: 6) { ProgressView().controlSize(.mini); Text("Identifying…") } } else { Text("Identify link") }
+                            }
+                            .buttonStyle(PTQuietButtonStyle(compact: true)).disabled(model.identifyBusy).accessibilityIdentifier("add.identify")
+                        } else {
+                            Button("Open link") { Task { await model.openURI(extractedInput ?? link) } }
+                                .buttonStyle(PTPrimaryButtonStyle(compact: true))
+                                .disabled(link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.busy)
+                                .accessibilityIdentifier("add.open")
+                        }
+                        Spacer()
+                        Button { dismiss(); model.showScanner = true } label: { Label("Scan QR", systemImage: "qrcode.viewfinder") }
+                            .accessibilityIdentifier("add.scan")
+                    }
+                } header: { Text("Paste a link or channel key") } footer: {
+                    Text("Share links from SoundCloud, YouTube, Rumble, or direct media files to save them directly on this device.")
+                }
+
+                if looksLikeWebURL {
+                    Section("Preview") {
+                        if model.identifyBusy {
+                            PTInlineLoadingRow(text: "Reading link details…").padding(.vertical, 4)
+                        } else if let err = model.identifyError {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(err).font(.subheadline).foregroundStyle(PTColor.bad)
+                                Button("Retry") { if let target = extractedInput { Task { await model.identifyURL(target) } } }
+                                    .buttonStyle(PTQuietButtonStyle(compact: true))
+                            }
+                        } else if let preview = model.identifyResult {
+                            HStack(spacing: 8) {
+                                ptBadgePill(preview.siteBadge, tint: PTColor.brandRing)
+                                if let dur = preview.duration, dur > 0 { Text(clock(dur * 1000)).font(.caption.monospacedDigit()).foregroundStyle(PTColor.dim) }
+                                if let sz = preview.size, sz > 0 { Text(bytes(sz)).font(.caption.monospacedDigit()).foregroundStyle(PTColor.dim) }
+                                Spacer()
+                            }
+                            TextField("Title", text: $editTitle).padding(.horizontal, 10).padding(.vertical, 8).ptFieldChrome(fill: PTColor.bg).accessibilityIdentifier("add.preview.title")
+                            TextField("Artist (optional)", text: $editArtist).padding(.horizontal, 10).padding(.vertical, 8).ptFieldChrome(fill: PTColor.bg).accessibilityIdentifier("add.preview.artist")
+                            Toggle("Audio only", isOn: $audioOnly).accessibilityIdentifier("add.preview.audioOnly")
+
+                            Button {
+                                guard let target = extractedInput else { return }
+                                saving = true
+                                Task {
+                                    let ok = await model.acquireURL(url: target, id: preview.match?.id ?? preview.id, title: editTitle.isEmpty ? preview.title : editTitle, page: preview.isPage, audioOnly: audioOnly, artist: editArtist)
+                                    saving = false
+                                    if ok { link = ""; editTitle = ""; editArtist = ""; model.resetIdentify() }
+                                }
+                            } label: {
+                                HStack { Spacer(); if saving { ProgressView().controlSize(.small) }; Text(saving ? "Adding…" : "Save to library").bold(); Spacer() }
+                            }
+                            .buttonStyle(PTPrimaryButtonStyle())
+                            .disabled(saving || editTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .accessibilityIdentifier("add.save")
+                        }
+                    }
+                }
+
+                if !model.jobs.isEmpty {
+                    Section("Downloads & saves") { ForEach(model.jobs) { jobRow($0) } }
+                }
+
+                Section("More") {
+                    Button { dismiss(); model.showSettings = true } label: { Label("Channels & network settings", systemImage: "gearshape") }
+                        .accessibilityIdentifier("add.openSettings")
+                }
+            }
+            .navigationTitle("Add to library").navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() }.accessibilityIdentifier("add.close") } }
+        }
+        .presentationDetents([.large])
+        .onAppear {
+            consumePendingURL()
+            if let existing = model.identifyResult { applyPreview(existing) }
+            Task { await model.refreshJobs(silent: true) }
+        }
+        .onChange(of: model.pendingAddURL) { _, _ in consumePendingURL() }
+        .onChange(of: model.identifyResult) { _, next in if let next { applyPreview(next) } }
+        .task(id: link) {
+            guard let target = extractedInput, isHTTPURL(target) else {
+                if !looksLikeWebURL && !model.identifyURLString.isEmpty { model.resetIdentify() }
+                return
+            }
+            if model.identifyURLString == target && (model.identifyBusy || model.identifyResult != nil) { return }
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled else { return }
+            await model.identifyURL(target)
         }
     }
 
-    @ViewBuilder
-    private func tabHoldMenu(for room: Room) -> some View {
-        switch room {
-        case .home:
-            Button {
-                model.room = .home
-                path = NavigationPath()
-                path.append(AppRoute.likedSongs)
-            } label: {
-                Label("Liked Songs", systemImage: "heart.fill")
-            }
-            Button {
-                model.showAdd = true
-            } label: {
-                Label("Add to library", systemImage: "plus.circle")
-            }
-            Button {
-                model.showSettings = true
-            } label: {
-                Label("Settings", systemImage: "gearshape")
-            }
+    private func consumePendingURL() {
+        guard let pending = model.pendingAddURL, !pending.isEmpty else { return }
+        link = pending; model.pendingAddURL = nil
+    }
 
-        case .watch:
-            Button {
-                model.watchKindFilter = .all
-                model.room = .watch
-                path = NavigationPath()
-            } label: {
-                Label("All Video", systemImage: "film")
-            }
-            Button {
-                model.watchKindFilter = .movies
-                model.room = .watch
-                path = NavigationPath()
-            } label: {
-                Label("Movies", systemImage: "movieclapper")
-            }
-            Button {
-                model.watchKindFilter = .series
-                model.room = .watch
-                path = NavigationPath()
-            } label: {
-                Label("TV Shows", systemImage: "tv")
-            }
-            Button {
-                model.watchKindFilter = .clips
-                model.room = .watch
-                path = NavigationPath()
-            } label: {
-                Label("Clips", systemImage: "play.rectangle")
-            }
+    private func applyPreview(_ preview: IdentifyResult) {
+        editTitle = preview.match.flatMap { $0.title.isEmpty ? nil : $0.title } ?? preview.music?.title ?? preview.title
+        editArtist = preview.music?.artist ?? preview.author
+        audioOnly = preview.audioOnly
+    }
 
-        case .listen:
-            Button {
-                model.room = .listen
-                path = NavigationPath()
-                path.append(AppRoute.likedSongs)
-            } label: {
-                Label("Liked Songs", systemImage: "heart.fill")
-            }
-            Button {
-                model.listenSection = .forYou
-                model.room = .listen
-                path = NavigationPath()
-            } label: {
-                Label("For You", systemImage: "sparkles")
-            }
-            Button {
-                model.listenSection = .albums
-                model.room = .listen
-                path = NavigationPath()
-            } label: {
-                Label("Albums", systemImage: "square.stack")
-            }
-            Button {
-                model.listenSection = .artists
-                model.room = .listen
-                path = NavigationPath()
-            } label: {
-                Label("Artists", systemImage: "person.2")
-            }
-            Button {
-                model.listenSection = .tracks
-                model.room = .listen
-                path = NavigationPath()
-            } label: {
-                Label("Tracks", systemImage: "music.note")
-            }
+    private func jobRow(_ job: AcquireJob) -> some View {
+        let meta = ([
+            job.sourceBadge, job.statusLabel,
+            (job.fileCount ?? 0) > 1 ? job.fileIndex.map { "Track \($0)/\(job.fileCount ?? 0)" } : nil,
+            job.total.flatMap { $0 > 0 ? "\(bytes(job.bytes)) / \(bytes($0))" : nil } ?? (job.bytes > 0 ? bytes(job.bytes) : nil),
+            job.speed > 0 && job.isActive ? "\(bytes(job.speed))/s" : nil
+        ] as [String?]).compactMap { $0 }.joined(separator: " · ")
 
-        case .search, .discover:
-            Button {
-                model.openSearch()
-            } label: {
-                Label("Search library & web", systemImage: "magnifyingglass")
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(job.title).font(.subheadline.weight(.semibold)).foregroundStyle(PTColor.ink).lineLimit(2)
+                    Text(meta).font(.caption).foregroundStyle(job.isFailed ? PTColor.bad : (job.isDone ? PTColor.ok : PTColor.dim))
+                }
+                Spacer(minLength: 8)
+                if job.canRetry {
+                    Button("Retry") { Task { await model.retryJob(job.jobId) } }.font(.caption.weight(.semibold)).foregroundStyle(PTColor.brand).accessibilityIdentifier("job.retry.\(job.jobId)")
+                }
+                Button(job.isActive ? "Cancel" : "Dismiss", role: job.isActive ? .destructive : nil) { Task { await model.cancelOrDismissJob(job.jobId) } }
+                    .font(.caption.weight(.medium)).accessibilityIdentifier("job.action.\(job.jobId)")
             }
-            Button {
-                model.room = .discover
-                path = NavigationPath()
-            } label: {
-                Label("Discover catalogs", systemImage: "safari")
+            if job.isActive {
+                if let progress = job.progress { ProgressView(value: progress).tint(PTColor.brand) } else { ProgressView().tint(PTColor.brand) }
             }
-            Button {
-                model.showAdd = true
-            } label: {
-                Label("Add link", systemImage: "plus.circle")
-            }
+            if let err = job.error, !err.isEmpty { Text(err).font(.caption).foregroundStyle(PTColor.bad) }
+            else if let note = job.note, !note.isEmpty { Text(note).font(.caption).foregroundStyle(PTColor.dim) }
         }
+        .padding(.vertical, 4)
     }
 }

@@ -1,24 +1,29 @@
-// Google Cast (Chromecast) sender controller with device-aware stream selection.
-// Enforces fail-closed codec/container gating before connecting or sending LOAD.
+// Google Cast (Chromecast) sender controller with fail-closed device codec gating.
 import { isIP } from 'node:net'
-import { CastClient, NS, APP } from './castv2.js'
+import { CastClient, NS, APP, parseReceiverStatus } from './castv2.js'
 import { profileForDevice } from './device-profile.js'
 import { resolveForDevice } from './source-resolver.js'
-import { discoverChromecasts, probeCastHost } from './chromecast-discovery.js'
-import { RECEIVER_HTML, RECEIVER_JS } from './chromecast-receiver.js'
 import {
-  failClosedError,
-  findDashCastApp,
-  makeLanUrl,
-  parseReceiverStatus,
-  publicDevice,
-  resolveChromecastMedia
-} from './cast-chromecast-helpers.js'
+  discoverChromecasts,
+  makeCastDevice,
+  probeCastHost,
+  publicCastDevice
+} from './chromecast-discovery.js'
+import { RECEIVER_HTML, RECEIVER_JS } from './chromecast-receiver.js'
 import { logger } from '#logger'
 
 export { RECEIVER_HTML, RECEIVER_JS }
 
+import { isDirectMediaUrl, makeLanUrl } from './cast-media-urls.js'
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+const httpErr = (msg, status) => Object.assign(new Error(msg), { status })
+
+function applyPlaybackFields(sess, src, duration) {
+  if (typeof src.mediaSessionId === 'number') sess.mediaSessionId = src.mediaSessionId
+  if (src.playerState) sess.playerState = src.playerState
+  if (typeof src.currentTime === 'number') sess.currentTime = src.currentTime
+  if (typeof duration === 'number') sess.duration = duration
+}
 
 export function createChromecastController({
   getNode = () => null,
@@ -43,125 +48,159 @@ export function createChromecastController({
     try {
       onchange?.()
     } catch (err) {
-      void err
+      logger.debug('chromecast onchange failed:', err?.message || err)
     }
   }
 
-  function devices() {
-    return [...deviceMap.values()].map(publicDevice)
-  }
+  const devices = () => [...deviceMap.values()].map(publicCastDevice)
 
   function status() {
-    if (!session) {
-      return {
-        active: false,
-        device: null,
-        playerState: 'IDLE',
-        currentTime: 0,
-        duration: null,
-        title: '',
-        mediaUrl: '',
-        error: lastError,
-        formats: lastFormats
-      }
-    }
+    const s = session
     return {
-      active: Boolean(session.active),
-      device: publicDevice(session.device),
-      playerState: session.playerState || 'IDLE',
-      currentTime: session.currentTime ?? 0,
-      duration: session.duration ?? null,
-      title: session.title || '',
-      mediaUrl: session.mediaUrl || '',
-      error: session.error || null,
-      formats: session.formats || []
+      active: Boolean(s?.active),
+      device: s ? publicCastDevice(s.device) : null,
+      playerState: s?.playerState || 'IDLE',
+      currentTime: s?.currentTime ?? 0,
+      duration: s?.duration ?? null,
+      title: s?.title || '',
+      mediaUrl: s?.mediaUrl || '',
+      error: s ? s.error || null : lastError,
+      formats: s ? s.formats || [] : lastFormats
     }
+  }
+
+  function failClosed(picked, profile) {
+    lastError = picked.error
+    lastFormats = picked.formats || []
+    notify()
+    const err = httpErr(picked.error || 'not playable on this device', 422)
+    err.formats = picked.formats || []
+    err.profile = { id: profile.id, name: profile.name }
+    throw err
   }
 
   async function discover({ timeoutMs = 2000, host = '', hosts = [], port = 8009 } = {}) {
-    if (host) {
-      const dev = await probeHostFn(host, { port: Number(port) || 8009 })
-      deviceMap.set(dev.id, dev)
-      notify()
-      return devices()
-    }
-    const extraHosts = Array.isArray(hosts)
-      ? hosts.map((h) => String(h || '').trim()).filter(Boolean)
-      : []
-    const found = await discoverFn({ timeoutMs: Number(timeoutMs) || 2000, hosts: extraHosts })
-    for (const dev of found) {
-      deviceMap.set(dev.id, dev)
-    }
+    const found = host
+      ? [await probeHostFn(host, { port: Number(port) || 8009 })]
+      : await discoverFn({
+          timeoutMs: Number(timeoutMs) || 2000,
+          hosts: Array.isArray(hosts)
+            ? hosts.map((h) => String(h || '').trim()).filter(Boolean)
+            : []
+        })
+    for (const dev of found) deviceMap.set(dev.id, dev)
     notify()
     return devices()
   }
 
   function resolveTargetDevice(payload) {
-    let dev = null
-    if (payload.deviceId && deviceMap.has(payload.deviceId)) {
-      dev = deviceMap.get(payload.deviceId)
-    } else if (payload.host) {
+    let dev = payload.deviceId ? deviceMap.get(payload.deviceId) || null : null
+    if (!dev && payload.host) {
       const h = String(payload.host).trim()
-      for (const d of deviceMap.values()) {
-        if (d.host === h) {
-          dev = d
-          break
-        }
-      }
+      dev = [...deviceMap.values()].find((d) => d.host === h) || null
       if (!dev) {
-        if (!isIP(h))
-          throw Object.assign(new Error('Invalid Chromecast host address'), { status: 400 })
-        const port = Number(payload.port) || 8009
-        const model = String(payload.model || 'Chromecast')
-        const name = String(payload.name || h)
-        dev = {
-          id: `cast-${h.replace(/\./g, '-')}-${port}`,
-          name,
-          host: h,
-          port,
-          model,
-          profile: profileForDevice({
-            model,
-            userAgent: payload.userAgent,
-            friendlyName: name,
-            profileId: payload.profileId
-          }),
-          online: true
-        }
+        if (!isIP(h)) throw httpErr('Invalid Chromecast host address', 400)
+        dev = makeCastDevice(h, payload)
         deviceMap.set(dev.id, dev)
       }
     }
-    if (!dev)
-      throw Object.assign(new Error('Select a Chromecast device or provide host'), { status: 400 })
+    if (!dev) throw httpErr('Select a Chromecast device or provide host', 400)
     if (payload.profileId || payload.userAgent || payload.model) {
-      const refined = profileForDevice({
-        model: payload.model || dev.model,
-        userAgent: payload.userAgent || '',
-        friendlyName: payload.name || dev.name,
-        profileId: payload.profileId || ''
-      })
-      return { ...dev, profile: refined }
+      return {
+        ...dev,
+        profile: profileForDevice({
+          model: payload.model || dev.model,
+          userAgent: payload.userAgent || '',
+          friendlyName: payload.name || dev.name,
+          profileId: payload.profileId || ''
+        })
+      }
     }
     return dev
   }
 
-  function resolveMediaDescriptor(payload, lanHost, apiPort) {
-    return resolveChromecastMedia(payload, {
-      lanHost,
-      apiPort,
-      getNode,
-      getDiscover,
-      ubitInfo,
-      probeMedia
-    })
+  async function resolveMediaDescriptor(payload, lanHost, apiPort) {
+    const titleOf = (fallback) => String(payload.title || fallback || 'PearTube Stream')
+    if (
+      Array.isArray(payload.formats) ||
+      payload.streamingData ||
+      Array.isArray(payload.qualities)
+    ) {
+      return { descriptor: payload, title: titleOf(), preferRelayUrl: Boolean(payload.qualities) }
+    }
+    if (payload.key) {
+      const node = getNode()
+      if (!node) throw httpErr('Node is not ready', 503)
+      const entry = await node.findEntry?.(payload.key)
+      if (!entry) throw httpErr('Library entry not found', 404)
+      const rawStreamUrl = node.streamUrl(entry)
+      const mediaUrl =
+        lanHost && apiPort
+          ? `http://${lanHost}:${apiPort}/v1/blob${new URL(rawStreamUrl).search}`
+          : rawStreamUrl
+      const probed =
+        typeof probeMedia === 'function'
+          ? await probeMedia(rawStreamUrl).catch((err) => {
+              logger.debug('chromecast probeMedia failed:', err?.message || err)
+              return null
+            })
+          : null
+      const descriptor = probed
+        ? { url: mediaUrl, media: probed, title: entry.title }
+        : {
+            url: mediaUrl,
+            container: payload.container || '',
+            contentType: payload.contentType || '',
+            title: entry.title
+          }
+      return { descriptor, title: titleOf(entry.title), preferRelayUrl: false }
+    }
+
+    const rawUrl = String(payload.url || payload.mediaUrl || payload.source || '').trim()
+    if (!rawUrl) throw httpErr('url, mediaUrl, key, or formats is required', 400)
+
+    const explicitMeta = Boolean(
+      payload.media || payload.container || payload.video || payload.audio || payload.contentType
+    )
+    if (!explicitMeta) {
+      const tokMatch = /\/v1\/discover\/stream\/([0-9a-f]{48})\b/i.exec(rawUrl)
+      const tm = tokMatch ? getDiscover()?.describeStreamToken?.(tokMatch[1]) : null
+      if (tm) {
+        const url = makeLanUrl(tm.hls && tm.url ? tm.url : rawUrl, lanHost, apiPort)
+        return { descriptor: { ...tm, url }, title: titleOf(), preferRelayUrl: false }
+      }
+    }
+    if (explicitMeta || isDirectMediaUrl(rawUrl)) {
+      return {
+        descriptor: {
+          url: makeLanUrl(rawUrl, lanHost, apiPort),
+          contentType: payload.contentType,
+          container: payload.container,
+          video: payload.video,
+          audio: payload.audio,
+          height: payload.height,
+          media: payload.media,
+          hls: payload.hls
+        },
+        title: titleOf(rawUrl.split('/').pop()),
+        preferRelayUrl: false
+      }
+    }
+    if (typeof ubitInfo === 'function') {
+      const info = await ubitInfo(rawUrl, { timeoutMs: 25_000 })
+      return { descriptor: info, title: titleOf(info?.title || rawUrl), preferRelayUrl: false }
+    }
+    const discoverCtrl = getDiscover()
+    if (discoverCtrl?.watch) {
+      const watched = await discoverCtrl.watch({ url: rawUrl })
+      return { descriptor: watched, title: titleOf(watched?.title || rawUrl), preferRelayUrl: true }
+    }
+    return { descriptor: { url: rawUrl }, title: titleOf(rawUrl), preferRelayUrl: false }
   }
 
   function applyMediaStatus(st, sess) {
     if (!st || typeof st !== 'object' || session !== sess) return
-    if (typeof st.mediaSessionId === 'number') sess.mediaSessionId = st.mediaSessionId
-    if (st.playerState) sess.playerState = st.playerState
-    if (typeof st.currentTime === 'number') sess.currentTime = st.currentTime
-    if (typeof st.media?.duration === 'number') sess.duration = st.media.duration
+    applyPlaybackFields(sess, st, st.media?.duration)
     if (st.playerState === 'IDLE' && st.idleReason === 'ERROR') {
       sess.error = st.extendedStatus?.reason || 'Receiver media playback error'
     }
@@ -171,44 +210,31 @@ export function createChromecastController({
   function attachListeners(client, sess) {
     client.on('message', (msg) => {
       if (session !== sess) return
+      const p = msg.payload
       if (msg.namespace === NS.MEDIA) {
-        if (
-          msg.payload?.type === 'MEDIA_STATUS' &&
-          Array.isArray(msg.payload.status) &&
-          msg.payload.status[0]
-        ) {
-          applyMediaStatus(msg.payload.status[0], sess)
-        } else if (msg.payload?.type === 'LOAD_FAILED' || msg.payload?.type === 'INVALID_REQUEST') {
-          sess.error = msg.payload.reason || msg.payload.type
+        if (p?.type === 'MEDIA_STATUS' && Array.isArray(p.status) && p.status[0]) {
+          applyMediaStatus(p.status[0], sess)
+        } else if (p?.type === 'LOAD_FAILED' || p?.type === 'INVALID_REQUEST') {
+          sess.error = p.reason || p.type
           notify()
         }
-        return
-      }
-      if (msg.namespace === NS.PROBE && msg.payload) {
-        if (msg.payload.type === 'stats' && msg.payload.stats) {
-          const s = msg.payload.stats
-          if (typeof s.mediaSessionId === 'number') sess.mediaSessionId = s.mediaSessionId
-          if (s.playerState) sess.playerState = s.playerState
-          if (typeof s.currentTime === 'number') sess.currentTime = s.currentTime
-          if (typeof s.duration === 'number') sess.duration = s.duration
-          if (Array.isArray(s.errors) && s.errors.length) sess.error = s.errors[s.errors.length - 1]
+      } else if (msg.namespace === NS.PROBE && p) {
+        if (p.type === 'stats' && p.stats) {
+          applyPlaybackFields(sess, p.stats, p.stats.duration)
+          if (Array.isArray(p.stats.errors) && p.stats.errors.length) {
+            sess.error = p.stats.errors[p.stats.errors.length - 1]
+          }
           notify()
-        } else if (msg.payload.type === 'error') {
-          sess.error = msg.payload.message || 'Receiver error'
+        } else if (p.type === 'error') {
+          sess.error = p.message || 'Receiver error'
           notify()
         }
-        return
-      }
-      if (msg.namespace === NS.RECEIVER && msg.payload?.type === 'RECEIVER_STATUS') {
-        const parsed = parseReceiverStatus(msg.payload.status)
-        if (!parsed.valid) {
-          logger.debug('ignoring malformed Chromecast RECEIVER_STATUS')
-          return
-        }
-        const { app } = parsed
-        if (app) {
-          sess.sessionId = app.sessionId || sess.sessionId
-          sess.transportId = app.transportId || sess.transportId
+      } else if (msg.namespace === NS.RECEIVER && p?.type === 'RECEIVER_STATUS') {
+        const parsed = parseReceiverStatus(p.status)
+        if (!parsed.valid) return logger.debug('ignoring malformed Chromecast RECEIVER_STATUS')
+        if (parsed.app) {
+          sess.sessionId = parsed.app.sessionId || sess.sessionId
+          sess.transportId = parsed.app.transportId || sess.transportId
         } else if (sess.launched) {
           sess.active = false
           sess.playerState = 'IDLE'
@@ -230,13 +256,11 @@ export function createChromecastController({
   }
 
   async function ensureDashCast(client, timeoutMs = 20_000) {
-    const statusReply = await client.request(
-      'receiver-0',
-      NS.RECEIVER,
-      { type: 'GET_STATUS' },
-      8000
-    )
-    let app = findDashCastApp(statusReply?.status)
+    const getApp = async () =>
+      parseReceiverStatus(
+        (await client.request('receiver-0', NS.RECEIVER, { type: 'GET_STATUS' }, 8000))?.status
+      ).app
+    let app = await getApp()
     if (!app) {
       const reply = await client.request(
         'receiver-0',
@@ -245,21 +269,16 @@ export function createChromecastController({
         20_000
       )
       if (reply.type === 'LAUNCH_ERROR') {
-        throw Object.assign(new Error(`DashCast launch failed: ${reply.reason || 'unknown'}`), {
-          status: 502
-        })
+        throw httpErr(`DashCast launch failed: ${reply.reason || 'unknown'}`, 502)
       }
-      app = findDashCastApp(reply?.status)
+      app = parseReceiverStatus(reply?.status).app
       const deadline = Date.now() + timeoutMs
       while (!app && Date.now() < deadline) {
         await sleep(launchPollMs)
-        const s = await client.request('receiver-0', NS.RECEIVER, { type: 'GET_STATUS' }, 8000)
-        app = findDashCastApp(s?.status)
+        app = await getApp()
       }
     }
-    if (!app?.transportId) {
-      throw Object.assign(new Error('DashCast did not report a transportId'), { status: 502 })
-    }
+    if (!app?.transportId) throw httpErr('DashCast did not report a transportId', 502)
     return app
   }
 
@@ -273,17 +292,10 @@ export function createChromecastController({
       apiPort
     )
 
-    // Strict fail-closed gate BEFORE opening any socket or launching DashCast.
-    const picked = resolveForDevice(descriptor, device.profile, {
-      preferRelayUrl,
-      audioOnly: Boolean(payload.audioOnly)
-    })
-    if (picked.error) {
-      lastError = picked.error
-      lastFormats = picked.formats || []
-      notify()
-      throw failClosedError(picked, device.profile)
-    }
+    // Fail-closed gate before opening any socket or launching DashCast.
+    const resolveOpts = { preferRelayUrl, audioOnly: Boolean(payload.audioOnly) }
+    const picked = resolveForDevice(descriptor, device.profile, resolveOpts)
+    if (picked.error) failClosed(picked, device.profile)
 
     const mediaUrl = makeLanUrl(picked.url, lanHost, apiPort)
     await stopInternal(false)
@@ -321,31 +333,26 @@ export function createChromecastController({
 
       client.send(app.transportId, NS.CONNECTION, { type: 'CONNECT' })
       if (lanHost && apiPort && payload.skipReceiverNav !== true) {
-        const receiverUrl = `http://${lanHost}:${apiPort}/v1/chromecast/receiver`
         const readyPromise = client.waitFor(
           (m) => m.namespace === NS.PROBE && m.payload?.type === 'ready',
           readyTimeoutMs,
           'CAF receiver READY'
         )
-        client.send(app.transportId, NS.DASHCAST, { url: receiverUrl, force: true })
-        const readyMsg = await readyPromise
-        const liveUa = readyMsg?.payload?.capabilities?.ua
+        client.send(app.transportId, NS.DASHCAST, {
+          url: `http://${lanHost}:${apiPort}/v1/chromecast/receiver`,
+          force: true
+        })
+        const liveUa = (await readyPromise)?.payload?.capabilities?.ua
         if (liveUa) {
           const liveProfile = profileForDevice({
             model: device.model,
             userAgent: liveUa,
             friendlyName: device.name
           })
-          const recheck = resolveForDevice(descriptor, liveProfile, {
-            preferRelayUrl,
-            audioOnly: Boolean(payload.audioOnly)
-          })
+          const recheck = resolveForDevice(descriptor, liveProfile, resolveOpts)
           if (recheck.error) {
             await stopInternal(true)
-            lastError = recheck.error
-            lastFormats = recheck.formats || []
-            notify()
-            throw failClosedError(recheck, liveProfile)
+            failClosed(recheck, liveProfile)
           }
         }
       }
@@ -367,12 +374,8 @@ export function createChromecastController({
         },
         15_000
       )
-
       if (loadReply.type === 'LOAD_FAILED' || loadReply.type === 'INVALID_REQUEST') {
-        throw Object.assign(
-          new Error(`Chromecast LOAD failed: ${loadReply.reason || loadReply.type}`),
-          { status: 502 }
-        )
+        throw httpErr(`Chromecast LOAD failed: ${loadReply.reason || loadReply.type}`, 502)
       }
       sess.active = true
       if (Array.isArray(loadReply.status) && loadReply.status[0]) {
@@ -389,7 +392,7 @@ export function createChromecastController({
         try {
           client.close()
         } catch (closeErr) {
-          void closeErr
+          logger.debug('chromecast client close failed:', closeErr?.message || closeErr)
         }
         session = null
         lastError = err.message
@@ -400,65 +403,61 @@ export function createChromecastController({
     }
   }
 
+  async function sendMediaOrProbe(mediaMsg, probeMsg, onProbe) {
+    const { client, transportId, mediaSessionId } = session
+    if (mediaSessionId != null) {
+      const reply = await client.request(
+        transportId,
+        NS.MEDIA,
+        { ...mediaMsg, mediaSessionId },
+        8000
+      )
+      if (Array.isArray(reply.status) && reply.status[0]) applyMediaStatus(reply.status[0], session)
+    } else {
+      client.send(transportId, NS.PROBE, probeMsg)
+      onProbe()
+    }
+    notify()
+    return { ok: true, status: status() }
+  }
+
   async function control(payload = {}) {
     if (!session || !session.active || !session.client) {
-      throw Object.assign(new Error('No active Chromecast session'), { status: 400 })
+      throw httpErr('No active Chromecast session', 400)
     }
     const action = String(payload.action || '')
       .trim()
       .toLowerCase()
-    const { client, transportId, mediaSessionId } = session
     if (action === 'volume') {
       const volume = {}
       if (typeof payload.level === 'number') volume.level = Math.max(0, Math.min(1, payload.level))
       if (typeof payload.muted === 'boolean') volume.muted = payload.muted
-      await client.request('receiver-0', NS.RECEIVER, { type: 'SET_VOLUME', volume }, 8000)
+      await session.client.request('receiver-0', NS.RECEIVER, { type: 'SET_VOLUME', volume }, 8000)
       return { ok: true, status: status() }
     }
     if (action === 'play' || action === 'pause' || action === 'toggleplay') {
-      const isPaused = session.playerState === 'PAUSED'
-      let cmd = 'PLAY'
-      if (action === 'pause' || (action === 'toggleplay' && !isPaused)) cmd = 'PAUSE'
-      if (mediaSessionId != null) {
-        const reply = await client.request(
-          transportId,
-          NS.MEDIA,
-          { type: cmd, mediaSessionId },
-          8000
-        )
-        if (Array.isArray(reply.status) && reply.status[0])
-          applyMediaStatus(reply.status[0], session)
-      } else {
-        client.send(transportId, NS.PROBE, { type: cmd.toLowerCase() })
+      const cmd =
+        action === 'pause' || (action === 'toggleplay' && session.playerState !== 'PAUSED')
+          ? 'PAUSE'
+          : 'PLAY'
+      return sendMediaOrProbe({ type: cmd }, { type: cmd.toLowerCase() }, () => {
         session.playerState = cmd === 'PAUSE' ? 'PAUSED' : 'PLAYING'
-      }
-      notify()
-      return { ok: true, status: status() }
+      })
     }
     if (action === 'seek') {
       const target =
         typeof payload.currentTime === 'number'
           ? Math.max(0, payload.currentTime)
           : Math.max(0, (session.currentTime || 0) + (Number(payload.deltaSec) || 0))
-      if (mediaSessionId != null) {
-        const reply = await client.request(
-          transportId,
-          NS.MEDIA,
-          { type: 'SEEK', mediaSessionId, currentTime: target },
-          8000
-        )
-        if (Array.isArray(reply.status) && reply.status[0])
-          applyMediaStatus(reply.status[0], session)
-      } else {
-        client.send(transportId, NS.PROBE, { type: 'seek', currentTime: target })
-        session.currentTime = target
-      }
-      notify()
-      return { ok: true, status: status() }
+      return sendMediaOrProbe(
+        { type: 'SEEK', currentTime: target },
+        { type: 'seek', currentTime: target },
+        () => {
+          session.currentTime = target
+        }
+      )
     }
-    throw Object.assign(new Error(`Unsupported Chromecast control action: ${action}`), {
-      status: 400
-    })
+    throw httpErr(`Unsupported Chromecast control action: ${action}`, 400)
   }
 
   async function stopInternal(sendStop) {
@@ -474,25 +473,29 @@ export function createChromecastController({
           5000
         )
       } catch (err) {
-        void err
+        logger.debug('chromecast STOP request failed:', err?.message || err)
       }
     }
     try {
       cur.client?.close()
     } catch (err) {
-      void err
+      logger.debug('chromecast close failed:', err?.message || err)
     }
     notify()
   }
 
-  async function stop() {
-    await stopInternal(true)
-    return { ok: true }
+  return {
+    discover,
+    devices,
+    status,
+    play,
+    control,
+    async stop() {
+      await stopInternal(true)
+      return { ok: true }
+    },
+    async close() {
+      await stopInternal(true)
+    }
   }
-
-  async function close() {
-    await stopInternal(true)
-  }
-
-  return { discover, devices, status, play, control, stop, close }
 }

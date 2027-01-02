@@ -2,7 +2,6 @@ import Foundation
 import Network
 import UIKit
 
-/// Incoming cast load request delivered over LAN HTTP to the Apple TV app.
 struct TvCastLoadRequest: Equatable {
     let streamUrl: String
     let title: String
@@ -15,7 +14,6 @@ struct TvCastLoadRequest: Equatable {
     let startPositionMs: Int64
 }
 
-/// Incoming remote playback or navigation command delivered over LAN HTTP to the Apple TV app.
 struct TvCastControlRequest: Equatable {
     let action: String
     let positionMs: Int64?
@@ -27,7 +25,6 @@ struct TvCastControlRequest: Equatable {
     var muted: Bool? = nil
 }
 
-/// Pure parser for Apple TV LAN cast HTTP requests (unit-testable without sockets).
 enum TvCastHttpCodec {
     struct ParsedRequest: Equatable {
         let method: String
@@ -49,7 +46,7 @@ enum TvCastHttpCodec {
     }
 
     static func decodeLoad(_ body: Data) -> TvCastLoadRequest? {
-        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
+        guard let obj = SharedMediaUtil.decodeJSONObject(body) else { return nil }
         let streamUrl = (obj["streamUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !streamUrl.isEmpty else { return nil }
         let entry = obj["entry"] as? [String: Any]
@@ -75,7 +72,7 @@ enum TvCastHttpCodec {
     }
 
     static func decodeCommand(_ body: Data) -> TvCastControlRequest? {
-        guard let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return nil }
+        guard let obj = SharedMediaUtil.decodeJSONObject(body) else { return nil }
         let action = (obj["action"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !action.isEmpty else { return nil }
         let pos = (obj["positionMs"] as? NSNumber)?.int64Value
@@ -105,7 +102,7 @@ enum TvCastHttpCodec {
         case 404: reason = "Not Found"
         default: reason = "Error"
         }
-        let body = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+        let body = SharedMediaUtil.encodeJSONObject(payload) ?? Data("{}".utf8)
         let headers = [
             "HTTP/1.1 \(status) \(reason)",
             "Content-Type: application/json",
@@ -121,9 +118,6 @@ enum TvCastHttpCodec {
     }
 }
 
-/// Lightweight LAN HTTP cast receiver for Apple TV using Network.framework (`NWListener`)
-/// and Bonjour (`_peartube-tvcast._tcp`). Routes cast music loads into the minimized dedicated
-/// music player and cast video loads into the video player.
 @MainActor
 final class TvCastReceiverServer: ObservableObject {
     @Published private(set) var isListening: Bool = false

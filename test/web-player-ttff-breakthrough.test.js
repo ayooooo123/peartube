@@ -8,11 +8,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
+import { createWorkerSandbox, tick } from './helpers/web-player.mjs'
 import { readFileSync } from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { createApi } from '../src/http.js'
 
-const WORKER_SRC = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
 const HTTP_PROXY_SRC = readFileSync(
   new URL('../src/external/http-proxy.js', import.meta.url),
   'utf8'
@@ -335,64 +335,8 @@ function makeMockWasm(opts = {}) {
   return { exp, blocks, partialCalls, chunkCalls, injectedCues, clusterSeekCalls, events }
 }
 
-function createWorkerEnv({ fetchImpl, instantiateImpl }) {
-  const posted = []
-  const selfObj = {
-    performance: { timeOrigin: 0, now: () => performance.now() },
-    postMessage: (m) => posted.push(m),
-    onmessage: null
-  }
-  const ctx = vm.createContext({
-    self: selfObj,
-    performance: selfObj.performance,
-    TextDecoder,
-    TextEncoder,
-    AbortController,
-    AbortSignal,
-    setTimeout,
-    clearTimeout,
-    Uint8Array,
-    Int32Array,
-    Uint32Array,
-    Float64Array,
-    ArrayBuffer,
-    DataView,
-    BigInt,
-    Map,
-    Set,
-    Promise,
-    Math,
-    Number,
-    Boolean,
-    String,
-    JSON,
-    Error,
-    TypeError,
-    fetch: fetchImpl,
-    WebAssembly: {
-      RuntimeError: WebAssembly.RuntimeError,
-      instantiateStreaming: null,
-      instantiate: instantiateImpl
-    },
-    XMLHttpRequest: function MockXhr() {
-      this.open = () => {}
-      this.setRequestHeader = () => {}
-      this.send = () => {
-        this.status = 404
-        this.response = new ArrayBuffer(0)
-      }
-    }
-  })
-  vm.runInContext(WORKER_SRC, ctx)
-  return {
-    ctx,
-    selfObj,
-    posted,
-    evalInWorker: (code) => vm.runInContext(code, ctx)
-  }
-}
-
-const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms))
+const createWorkerEnv = ({ fetchImpl, instantiateImpl }) =>
+  createWorkerSandbox({ fetchImpl, instantiateImpl, perfNow: () => performance.now() })
 
 test('EBML CuePoint parser resyncs mid-slice and binarySearchMkvCue locates exact cluster in <=2 probes on multi-MB Cues', async () => {
   const segDataOff = 48

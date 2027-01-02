@@ -1,7 +1,5 @@
-// Concurrent magnet / NZB / direct-stream indexer engine.
-// Supports Stremio v3 addons (Torrentio, Comet, MediaFusion, AIOStreams, custom URLs),
-// Torznab (Prowlarr, Jackett), Newznab (Usenet indexers), Zilean (DMM hashlist), and Nyaa.
 import { createHash } from 'node:crypto'
+import { decodeEntities, xmlTag } from '../discover-feeds.js'
 import { httpFetch, httpJson, sanitizeProxyHeaders } from './http-client.js'
 import {
   buildMagnet,
@@ -12,8 +10,6 @@ import {
 } from './release-parser.js'
 
 const DEFAULT_TIMEOUT_MS = 8_000
-// Rows read from one answer, then the MAX_PER_INDEXER most relevant to the search are kept: an
-// indexer lists by date or seeders, so a cut before relevance drops exact matches.
 const RAW_PER_INDEXER = 500
 const MAX_PER_INDEXER = 60
 const ZERO_HASH = '0'.repeat(40)
@@ -26,23 +22,6 @@ function cleanInfoHash(...inputs) {
   return ''
 }
 
-function decodeXml(raw) {
-  return String(raw || '')
-    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;|&apos;/g, "'")
-    .trim()
-}
-
-function xmlTag(block, tag) {
-  const re = new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'i')
-  const m = re.exec(block)
-  return m ? decodeXml(m[1]) : ''
-}
-
 function xmlAttrs(block, prefix) {
   const attrs = {}
   const re = new RegExp(
@@ -50,9 +29,7 @@ function xmlAttrs(block, prefix) {
     'gi'
   )
   let m
-  while ((m = re.exec(block)) !== null) {
-    attrs[m[1].toLowerCase()] = decodeXml(m[2])
-  }
+  while ((m = re.exec(block)) !== null) attrs[m[1].toLowerCase()] = decodeEntities(m[2]).trim()
   return attrs
 }
 
@@ -63,6 +40,41 @@ function candidateIdFor(kind, key) {
 function normalizeFileIdx(val) {
   if (val === -1) return null
   return Number.isInteger(val) ? val : null
+}
+
+function makeCandidate({
+  idKey,
+  kind = 'magnet',
+  title,
+  indexerName,
+  filename = '',
+  infoHash = '',
+  magnet = '',
+  directUrl = '',
+  fileIdx = null,
+  sizeBytes = 0,
+  seeders = 0,
+  cached = false,
+  cachedHint = false,
+  extra = null
+}) {
+  return {
+    id: candidateIdFor(kind, idKey),
+    kind,
+    title,
+    filename,
+    infoHash,
+    magnet,
+    directUrl,
+    ...extra,
+    fileIdx,
+    sizeBytes,
+    seeders,
+    cached,
+    cachedHint,
+    indexers: [indexerName],
+    providerHint: ''
+  }
 }
 
 function parseStremioMeta(stream) {
@@ -87,9 +99,8 @@ function stremioStreamId(req) {
     .replace(/^imdb:/i, '')
     .split(':')[0]
   if (!imdb) return ''
-  if (req.type === 'series' && Number.isInteger(req.season) && Number.isInteger(req.episode)) {
+  if (req.type === 'series' && Number.isInteger(req.season) && Number.isInteger(req.episode))
     return `${imdb}:${req.season}:${req.episode}`
-  }
   return imdb
 }
 
@@ -98,15 +109,13 @@ async function queryStremio(indexer, req, opts) {
   if (!streamId) return []
   const mediaType = req.type === 'series' ? 'series' : 'movie'
   const base = indexer.url.replace(/\/manifest\.json$/i, '').replace(/\/+$/, '')
-  const url = `${base}/stream/${mediaType}/${encodeURIComponent(streamId)}.json`
-  const res = await httpJson(url, {
+  const res = await httpJson(`${base}/stream/${mediaType}/${encodeURIComponent(streamId)}.json`, {
     timeoutMs: opts.timeoutMs,
     allowPrivate: opts.allowPrivate,
     allowLan: opts.allowLan
   })
-  if (res.status < 200 || res.status >= 300 || !Array.isArray(res.data?.streams)) {
+  if (res.status < 200 || res.status >= 300 || !Array.isArray(res.data?.streams))
     throw new Error(`${indexer.name}: HTTP ${res.status}`)
-  }
   const out = []
   for (const s of res.data.streams.slice(0, RAW_PER_INDEXER)) {
     const meta = parseStremioMeta(s)
@@ -114,37 +123,32 @@ async function queryStremio(indexer, req, opts) {
     const directUrl = typeof s.url === 'string' && /^https?:\/\//i.test(s.url) ? s.url : ''
     if (!infoHash && !directUrl) continue
     const kind = directUrl && !infoHash ? 'direct' : 'magnet'
-    const magnet = infoHash ? buildMagnet(infoHash, meta.releaseTitle, s.sources) : ''
     const fileIdx = normalizeFileIdx(s.fileIdx)
     const headers = sanitizeProxyHeaders(s?.behaviorHints?.proxyHeaders?.request)
     let idKey = directUrl
-    if (infoHash) {
-      idKey = fileIdx !== null && fileIdx >= 0 ? `${infoHash}:${fileIdx}` : infoHash
-    }
-    out.push({
-      id: candidateIdFor(kind, idKey),
-      kind,
-      title: meta.releaseTitle,
-      filename: String(s?.behaviorHints?.filename || ''),
-      infoHash,
-      magnet,
-      directUrl,
-      ...(Object.keys(headers).length ? { headers } : {}),
-      fileIdx,
-      sizeBytes: meta.sizeBytes,
-      seeders: meta.seeders,
-      cached: meta.cachedHint && kind === 'direct',
-      cachedHint: meta.cachedHint,
-      indexers: [indexer.name],
-      providerHint: ''
-    })
+    if (infoHash) idKey = fileIdx !== null && fileIdx >= 0 ? `${infoHash}:${fileIdx}` : infoHash
+    out.push(
+      makeCandidate({
+        idKey,
+        kind,
+        title: meta.releaseTitle,
+        indexerName: indexer.name,
+        filename: String(s?.behaviorHints?.filename || ''),
+        infoHash,
+        magnet: infoHash ? buildMagnet(infoHash, meta.releaseTitle, s.sources) : '',
+        directUrl,
+        fileIdx,
+        sizeBytes: meta.sizeBytes,
+        seeders: meta.seeders,
+        cached: meta.cachedHint && kind === 'direct',
+        cachedHint: meta.cachedHint,
+        extra: Object.keys(headers).length ? { headers } : null
+      })
+    )
   }
   return out
 }
 
-// Free text for a text-search indexer: the query plus `SxxEyy` for an episode (or the year, when
-// `withYear`), each only when the query does not already say it. Indexers match every word, so a
-// repeated `S01E01` or year finds nothing on many.
 function textQuery(req, withYear) {
   const base = String(req.query || req.title || '').trim()
   if (req.type === 'series' && Number.isInteger(req.season) && Number.isInteger(req.episode)) {
@@ -152,9 +156,8 @@ function textQuery(req, withYear) {
     const tag = `S${String(req.season).padStart(2, '0')}E${String(req.episode).padStart(2, '0')}`
     return `${base} ${tag}`.trim()
   }
-  if (withYear && req.year && !new RegExp(`\\b${Number(req.year)}\\b`).test(base)) {
+  if (withYear && req.year && !new RegExp(`\\b${Number(req.year)}\\b`).test(base))
     return `${base} ${req.year}`.trim()
-  }
   return base
 }
 
@@ -181,9 +184,8 @@ function buildNabUrl(indexer, req) {
   return u.href
 }
 
-async function queryTorznab(indexer, req, opts) {
-  const url = buildNabUrl(indexer, req)
-  const res = await httpFetch(url, {
+async function fetchNabItems(indexer, req, opts, prefix) {
+  const res = await httpFetch(buildNabUrl(indexer, req), {
     timeoutMs: opts.timeoutMs,
     allowPrivate: opts.allowPrivate,
     allowLan: opts.allowLan
@@ -194,11 +196,29 @@ async function queryTorznab(indexer, req, opts) {
   for (const block of items.slice(0, RAW_PER_INDEXER)) {
     const title = xmlTag(block, 'title')
     if (!title) continue
-    const attrs = xmlAttrs(block, 'torznab')
+    const attrs = xmlAttrs(block, prefix)
     const link = xmlTag(block, 'link')
     const encMatch = /<enclosure\b[^>]*url=["']([^"']+)["'][^>]*>/i.exec(block)
-    const encUrl = encMatch ? decodeXml(encMatch[1]) : ''
+    const encUrl = encMatch ? decodeEntities(encMatch[1]).trim() : ''
     const encLenMatch = /<enclosure\b[^>]*length=["'](\d+)["'][^>]*>/i.exec(block)
+    const sizeBytes =
+      Number(attrs.size) ||
+      Number(xmlTag(block, 'size')) ||
+      Number(encLenMatch?.[1]) ||
+      parseSizeBytes(title)
+    out.push({ title, attrs, link, encUrl, sizeBytes })
+  }
+  return out
+}
+
+async function queryTorznab(indexer, req, opts) {
+  const out = []
+  for (const { title, attrs, link, encUrl, sizeBytes } of await fetchNabItems(
+    indexer,
+    req,
+    opts,
+    'torznab'
+  )) {
     let rawMagnet = attrs.magneturl || ''
     if (!rawMagnet && link.startsWith('magnet:')) rawMagnet = link
     if (!rawMagnet && encUrl.startsWith('magnet:')) rawMagnet = encUrl
@@ -206,73 +226,43 @@ async function queryTorznab(indexer, req, opts) {
     const torrentUrl = !rawMagnet && /^https?:\/\//i.test(encUrl || link) ? encUrl || link : ''
     if (!infoHash && !torrentUrl) continue
     const magnet = rawMagnet || (infoHash ? buildMagnet(infoHash, title) : '')
-    const sizeBytes =
-      Number(attrs.size) ||
-      Number(xmlTag(block, 'size')) ||
-      Number(encLenMatch?.[1]) ||
-      parseSizeBytes(title)
-    out.push({
-      id: candidateIdFor('magnet', infoHash || magnet || torrentUrl),
-      kind: 'magnet',
-      title,
-      filename: '',
-      infoHash,
-      magnet,
-      torrentUrl,
-      directUrl: '',
-      fileIdx: null,
-      sizeBytes,
-      seeders: Number(attrs.seeders) || 0,
-      cached: false,
-      cachedHint: false,
-      indexers: [indexer.name],
-      providerHint: ''
-    })
+    out.push(
+      makeCandidate({
+        idKey: infoHash || magnet || torrentUrl,
+        title,
+        indexerName: indexer.name,
+        infoHash,
+        magnet,
+        sizeBytes,
+        seeders: Number(attrs.seeders) || 0,
+        extra: { torrentUrl }
+      })
+    )
   }
   return out
 }
 
 async function queryNewznab(indexer, req, opts) {
-  const url = buildNabUrl(indexer, req)
-  const res = await httpFetch(url, {
-    timeoutMs: opts.timeoutMs,
-    allowPrivate: opts.allowPrivate,
-    allowLan: opts.allowLan
-  })
-  if (res.status < 200 || res.status >= 300) throw new Error(`${indexer.name}: HTTP ${res.status}`)
-  const items = res.body.match(/<item\b[\s\S]*?<\/item>/gi) || []
   const out = []
-  for (const block of items.slice(0, RAW_PER_INDEXER)) {
-    const title = xmlTag(block, 'title')
-    if (!title) continue
-    const attrs = xmlAttrs(block, 'newznab')
-    const link = xmlTag(block, 'link')
-    const encMatch = /<enclosure\b[^>]*url=["']([^"']+)["'][^>]*>/i.exec(block)
-    const nzbUrl = decodeXml(encMatch?.[1] || link)
+  for (const { title, attrs, link, encUrl, sizeBytes } of await fetchNabItems(
+    indexer,
+    req,
+    opts,
+    'newznab'
+  )) {
+    const nzbUrl = encUrl || link
     if (!/^https?:\/\//i.test(nzbUrl)) continue
-    const encLenMatch = /<enclosure\b[^>]*length=["'](\d+)["'][^>]*>/i.exec(block)
-    const sizeBytes =
-      Number(attrs.size) ||
-      Number(xmlTag(block, 'size')) ||
-      Number(encLenMatch?.[1]) ||
-      parseSizeBytes(title)
-    out.push({
-      id: candidateIdFor('nzb', nzbUrl),
-      kind: 'nzb',
-      title,
-      filename: '',
-      infoHash: '',
-      magnet: '',
-      nzbUrl,
-      directUrl: '',
-      fileIdx: null,
-      sizeBytes,
-      seeders: Number(attrs.grabs) || 0,
-      cached: false,
-      cachedHint: false,
-      indexers: [indexer.name],
-      providerHint: ''
-    })
+    out.push(
+      makeCandidate({
+        idKey: nzbUrl,
+        kind: 'nzb',
+        title,
+        indexerName: indexer.name,
+        sizeBytes,
+        seeders: Number(attrs.grabs) || 0,
+        extra: { nzbUrl }
+      })
+    )
   }
   return out
 }
@@ -291,30 +281,23 @@ async function queryZilean(indexer, req, opts) {
     allowPrivate: opts.allowPrivate,
     allowLan: opts.allowLan
   })
-  if (res.status < 200 || res.status >= 300 || !Array.isArray(res.data)) {
+  if (res.status < 200 || res.status >= 300 || !Array.isArray(res.data))
     throw new Error(`${indexer.name}: HTTP ${res.status}`)
-  }
   const out = []
   for (const row of res.data.slice(0, RAW_PER_INDEXER)) {
     const infoHash = cleanInfoHash(row?.info_hash, row?.infoHash)
     if (!infoHash) continue
     const title = String(row?.raw_title || row?.parsed_title || infoHash)
-    out.push({
-      id: candidateIdFor('magnet', infoHash),
-      kind: 'magnet',
-      title,
-      filename: '',
-      infoHash,
-      magnet: buildMagnet(infoHash, title),
-      directUrl: '',
-      fileIdx: null,
-      sizeBytes: Number(row?.size) || parseSizeBytes(title),
-      seeders: 0,
-      cached: false,
-      cachedHint: false,
-      indexers: [indexer.name],
-      providerHint: ''
-    })
+    out.push(
+      makeCandidate({
+        idKey: infoHash,
+        title,
+        indexerName: indexer.name,
+        infoHash,
+        magnet: buildMagnet(infoHash, title),
+        sizeBytes: Number(row?.size) || parseSizeBytes(title)
+      })
+    )
   }
   return out
 }
@@ -323,8 +306,7 @@ async function queryNyaa(indexer, req, opts) {
   const q = textQuery(req, false)
   if (!q) return []
   const base = (indexer.url || 'https://nyaa.si').replace(/\/+$/, '')
-  const url = `${base}/?page=rss&c=1_2&f=0&q=${encodeURIComponent(q)}`
-  const res = await httpFetch(url, {
+  const res = await httpFetch(`${base}/?page=rss&c=1_2&f=0&q=${encodeURIComponent(q)}`, {
     timeoutMs: opts.timeoutMs,
     allowPrivate: opts.allowPrivate,
     allowLan: opts.allowLan
@@ -336,22 +318,17 @@ async function queryNyaa(indexer, req, opts) {
     const title = xmlTag(block, 'title')
     const infoHash = cleanInfoHash(xmlTag(block, 'nyaa:infoHash'))
     if (!title || !infoHash) continue
-    out.push({
-      id: candidateIdFor('magnet', infoHash),
-      kind: 'magnet',
-      title,
-      filename: '',
-      infoHash,
-      magnet: buildMagnet(infoHash, title),
-      directUrl: '',
-      fileIdx: null,
-      sizeBytes: parseSizeBytes(xmlTag(block, 'nyaa:size') || title),
-      seeders: Number(xmlTag(block, 'nyaa:seeders')) || 0,
-      cached: false,
-      cachedHint: false,
-      indexers: [indexer.name],
-      providerHint: ''
-    })
+    out.push(
+      makeCandidate({
+        idKey: infoHash,
+        title,
+        indexerName: indexer.name,
+        infoHash,
+        magnet: buildMagnet(infoHash, title),
+        sizeBytes: parseSizeBytes(xmlTag(block, 'nyaa:size') || title),
+        seeders: Number(xmlTag(block, 'nyaa:seeders')) || 0
+      })
+    )
   }
   return out
 }
@@ -417,8 +394,6 @@ export function indexerMatchSpec(req) {
   })
 }
 
-// One indexer's candidates: its MAX_PER_INDEXER rows most relevant to `req`, in answer order among
-// equals. `spec` defaults to indexerMatchSpec(req).
 export async function searchIndexer(ix, req, opts = {}, spec = indexerMatchSpec(req)) {
   const rows = await QUERY_HANDLERS[ix.type](ix, req, {
     timeoutMs: Number(opts.timeoutMs) || DEFAULT_TIMEOUT_MS,
@@ -460,9 +435,10 @@ export async function testIndexer(
 ) {
   if (!indexer || !QUERY_HANDLERS[indexer.type]) throw new Error('Unsupported indexer type')
   const base = String(indexer.url || '').replace(/\/+$/, '')
+  const reqOpts = { timeoutMs, allowPrivate, allowLan }
   if (indexer.type === 'stremio') {
     const manifestUrl = base.endsWith('/manifest.json') ? base : `${base}/manifest.json`
-    const res = await httpJson(manifestUrl, { timeoutMs, allowPrivate, allowLan })
+    const res = await httpJson(manifestUrl, reqOpts)
     if (res.status !== 200 || !res.data?.name)
       throw new Error(`Manifest check failed (HTTP ${res.status})`)
     return { ok: true, detail: `${res.data.name} v${res.data.version || '?'}` }
@@ -471,18 +447,18 @@ export async function testIndexer(
     const u = new URL(base)
     u.searchParams.set('t', 'caps')
     if (indexer.apiKey) u.searchParams.set('apikey', indexer.apiKey)
-    const res = await httpFetch(u.href, { timeoutMs, allowPrivate, allowLan })
+    const res = await httpFetch(u.href, reqOpts)
     if (res.status !== 200 || !res.body.includes('<caps'))
       throw new Error(`Caps check failed (HTTP ${res.status})`)
     return { ok: true, detail: 'Caps verified' }
   }
   if (indexer.type === 'zilean') {
-    const res = await httpFetch(`${base}/healthchecks/ping`, { timeoutMs, allowPrivate, allowLan })
+    const res = await httpFetch(`${base}/healthchecks/ping`, reqOpts)
     if (res.status < 200 || res.status >= 300)
       throw new Error(`Zilean ping failed (HTTP ${res.status})`)
     return { ok: true, detail: 'Zilean reachable' }
   }
-  const res = await httpFetch(`${base}/?page=rss&q=test`, { timeoutMs, allowPrivate, allowLan })
+  const res = await httpFetch(`${base}/?page=rss&q=test`, reqOpts)
   if (res.status < 200 || res.status >= 300) throw new Error(`Nyaa RSS failed (HTTP ${res.status})`)
   return { ok: true, detail: 'Nyaa RSS reachable' }
 }

@@ -2,8 +2,10 @@
 import assert from 'node:assert/strict'
 import { register } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { Duplex } from 'streamx'
 import HRPC from '../spec/ipc-hrpc/index.js'
+import { createPipePair } from './helpers/common.mjs'
+
+export { createPipePair }
 
 const WORKER_URL = new URL('../worklet/worker.js', import.meta.url)
 const ADDONS_URL = new URL('../worklet/addons.js', import.meta.url).href
@@ -52,33 +54,7 @@ function ensureWorkerLoader() {
   register(`data:text/javascript;base64,${Buffer.from(hooksSource).toString('base64')}`)
 }
 
-function createPipePair() {
-  let a = null
-  let b = null
-  a = new Duplex({
-    write(chunk, cb) {
-      if (!b.destroyed) b.push(chunk)
-      cb(null)
-    },
-    final(cb) {
-      if (!b.destroyed) b.push(null)
-      cb(null)
-    }
-  })
-  b = new Duplex({
-    write(chunk, cb) {
-      if (!a.destroyed) a.push(chunk)
-      cb(null)
-    },
-    final(cb) {
-      if (!a.destroyed) a.push(null)
-      cb(null)
-    }
-  })
-  return [a, b]
-}
-
-function withDeadline(promise, ms, label) {
+export function withDeadline(promise, ms, label) {
   let timer = null
   return Promise.race([
     promise,
@@ -91,7 +67,7 @@ function withDeadline(promise, ms, label) {
   })
 }
 
-async function waitFor(
+export async function waitFor(
   fn,
   { timeoutMs = 15_000, probeTimeoutMs = 3_000, intervalMs = 25, label = 'condition' } = {}
 ) {
@@ -119,7 +95,7 @@ let spawnQueue = Promise.resolve()
 export function spawnProductionWorklet({ argv = [] } = {}) {
   const next = spawnQueue.then(async () => {
     ensureWorkerLoader()
-    const [clientStream, serverStream] = createPipePair()
+    const [clientStream, serverStream] = createPipePair({ checkDestroyed: true })
     const events = []
     let stopWorker = null
     let readyCalled = false
@@ -214,7 +190,8 @@ export function spawnProductionWorklet({ argv = [] } = {}) {
       call,
       events,
       waitForEvent: (predicate, opts) => waitFor(() => events.find(predicate), opts),
-      close
+      close,
+      _meta: { readyCalled, stopWorker, hostListeners }
     }
   })
   spawnQueue = next.catch((err) => {

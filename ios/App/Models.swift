@@ -20,12 +20,10 @@ func rateText(_ bps: Double) -> String {
     if clamped < 1024 { return "\(Int(clamped.rounded())) B/s" }
     return "\(bytes(clamped))/s"
 }
-func clock(_ ms: Double) -> String {
-    let s = max(0, Int(ms / 1000))
-    return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
-}
+func clock(_ ms: Double) -> String { SharedMediaUtil.formatClock(Int64(max(0, ms))) }
 func jsonText(_ value: Any) -> String {
-    guard JSONSerialization.isValidJSONObject(value), let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]), let text = String(data: data, encoding: .utf8) else { return "{}" }
+    guard let data = SharedMediaUtil.encodeJSONObject(value, options: [.prettyPrinted, .sortedKeys]),
+          let text = String(data: data, encoding: .utf8) else { return "{}" }
     return text
 }
 
@@ -256,7 +254,6 @@ struct MediaEntry: Identifiable, Hashable {
         return String(format: "S%02d", s)
     }
     var episodeOrder: Int { (seasonNumber ?? 0) * 10000 + (episodeNumber ?? 0) }
-    var seriesTitle: String { baseTitle }
     var groupKey: String { seasonNumber != nil ? seriesKey : "movie:\(mediaID)" }
     var saved: Bool { local || (size > 0 && cachedBytes >= size) }
     /// An entry of a PearTube channel plays by its key over IPC, so on iOS it has no stream URL.
@@ -279,33 +276,15 @@ struct PlayerTrack: Identifiable {
     var label: String { [title, language, codec].filter { !$0.isEmpty }.joined(separator: " · ") }
     init(_ j: [String: Any]) { stream = Int(j.number("stream")); kind = j.string("kind"); codec = j.string("codec"); language = j.string("language"); title = j.string("title") }
 }
-struct PlayerChapter: Equatable, Identifiable {
-    let title: String
-    let startMs: Double
-    let endMs: Double?
-    var id: String { "\(Int64(startMs)):\(title)" }
-
-    init(title: String, startMs: Double, endMs: Double? = nil) {
-        self.title = title
-        self.startMs = startMs.isFinite ? max(0, startMs) : 0
-        if let endMs, endMs.isFinite && endMs > 0 {
-            self.endMs = endMs
-        } else {
-            self.endMs = nil
-        }
-    }
-
+extension PlayerChapter {
     init(_ j: [String: Any], index: Int = 0) {
         let rawTitle = j.string("title").trimmingCharacters(in: .whitespacesAndNewlines)
-        title = rawTitle.isEmpty ? "Chapter \(index + 1)" : rawTitle
-        let rawStart = j.number("startMs")
-        startMs = rawStart.isFinite ? max(0, rawStart) : 0
-        if let endNum = j["endMs"] as? NSNumber {
-            let v = endNum.doubleValue
-            endMs = (v.isFinite && v > 0) ? v : nil
-        } else {
-            endMs = nil
-        }
+        let rawEnd = (j["endMs"] as? NSNumber)?.doubleValue
+        self.init(
+            title: rawTitle.isEmpty ? "Chapter \(index + 1)" : rawTitle,
+            startMs: j.number("startMs"),
+            endMs: rawEnd
+        )
     }
 }
 struct PlaybackState {
@@ -963,8 +942,14 @@ struct AppStorage {
     }
     var soundfont: URL { privateFiles.appendingPathComponent("soundfont.sf2") }
     func load<T: Decodable>(_ name: String, fallback: T) -> T {
-        guard let data = try? Data(contentsOf: privateFiles.appendingPathComponent(name)), let result = try? JSONDecoder().decode(T.self, from: data) else { return fallback }
-        return result
+        let url = privateFiles.appendingPathComponent(name)
+        guard FileManager.default.fileExists(atPath: url.path) else { return fallback }
+        do {
+            let data = try Data(contentsOf: url)
+            return SharedShelfLogic.decodeJSON(data, fallback: fallback)
+        } catch {
+            return fallback
+        }
     }
     func save<T: Encodable>(_ value: T, name: String) throws {
         let data = try JSONEncoder().encode(value)
@@ -973,7 +958,10 @@ struct AppStorage {
     func remove(_ name: String) {
         let url = privateFiles.appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: url.path) {
-            try? FileManager.default.removeItem(at: url)
+            do { try FileManager.default.removeItem(at: url) } catch {
+                let err = error as NSError
+                print("Could not remove private file \(name): \(err.domain) \(err.code)")
+            }
         }
     }
 }

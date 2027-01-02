@@ -31,7 +31,6 @@ import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -81,8 +80,6 @@ import com.peartube.app.MusicState
 import com.peartube.app.PeekTarget
 import com.peartube.app.Room
 import com.peartube.app.SavedSongRecord
-import com.peartube.app.Settings
-import com.peartube.app.Status
 import com.peartube.app.SuggestedAlbum
 import com.peartube.app.ThumbHash
 import com.peartube.app.TrackMenuTarget
@@ -1080,514 +1077,25 @@ private fun ResumeMusicCard(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun HomeEditorialCinemaStage(
-    items: List<CinemaSpotlight>,
-    topSafeInset: Dp,
-    onPlayVideo: (LibraryTile) -> Unit,
-    onResumeVideo: (VideoResumeInfo) -> Unit,
-    onSourcesVideo: (LibraryTile, Entry?) -> Unit,
-    onOpenTitle: (String) -> Unit,
-    onOpenDiscoverCinema: (CinemaDiscoverItem) -> Unit,
-) {
-    if (items.isEmpty()) return
-    val pagerState = rememberPagerState(pageCount = { items.size })
+private data class SpotlightMeta(
+    val imdb: String?,
+    val explicitBackdrop: String,
+    val explicitPoster: String,
+    val title: String,
+    val meta: String,
+    val synopsis: String,
+    val progressFraction: Float?,
+    val libTile: LibraryTile?,
+    val primaryActionLabel: String,
+)
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(418.dp),
-    ) {
-        HorizontalPager(
-            state = pagerState,
-            modifier = Modifier.fillMaxSize(),
-        ) { page ->
-            val spotlight = items[page]
-            val imdb = when (spotlight) {
-                is CinemaSpotlight.ContinueVideo -> spotlight.info.tile.imdb
-                is CinemaSpotlight.FeaturedLibraryVideo -> spotlight.tile.imdb
-                is CinemaSpotlight.FeaturedDiscoverCinema -> spotlight.item.imdbId
-            }
-            val explicitBackdrop = (spotlight as? CinemaSpotlight.FeaturedDiscoverCinema)?.item?.backdropUrl.orEmpty()
-            val explicitPoster = (spotlight as? CinemaSpotlight.FeaturedDiscoverCinema)?.item?.posterUrl.orEmpty()
-            val heroCandidates = remember(imdb, explicitBackdrop, explicitPoster) {
-                resolveCinemaHeroImageCandidates(
-                    imdbId = imdb,
-                    explicitBackdrop = explicitBackdrop,
-                    explicitPoster = explicitPoster,
-                )
-            }
-            val logoUrl = remember(imdb) { imdbLogoUrl(imdb) }
-
-            val heroArt by produceState<ImageBitmap?>(
-                initialValue = heroCandidates.firstNotNullOfOrNull { ExternalImageCache.get(it) },
-                key1 = heroCandidates,
-            ) {
-                var resolved: ImageBitmap? = null
-                for (url in heroCandidates) {
-                    resolved = ExternalImageCache.load(url)
-                    if (resolved != null) break
-                }
-                value = resolved
-            }
-            val logoArt by produceState<ImageBitmap?>(
-                initialValue = logoUrl?.let { ExternalImageCache.get(it) },
-                key1 = logoUrl,
-            ) {
-                value = if (!logoUrl.isNullOrBlank()) ExternalImageCache.load(logoUrl) else null
-            }
-
-            val resumeLabel = if (spotlight is CinemaSpotlight.ContinueVideo) "Continue watching" else null
-            val title = when (spotlight) {
-                is CinemaSpotlight.ContinueVideo -> spotlight.info.tile.title
-                is CinemaSpotlight.FeaturedLibraryVideo -> spotlight.tile.title
-                is CinemaSpotlight.FeaturedDiscoverCinema -> spotlight.item.title
-            }
-            val meta = when (spotlight) {
-                is CinemaSpotlight.ContinueVideo -> {
-                    val info = spotlight.info
-                    val ep = if (info.tile.kind == LibraryKind.Series && info.entry.isEpisode) "${info.entry.episodeLabel} · " else ""
-                    val left = if (info.progress.durationMs > 0L) formatTimeLeft(info.progress.durationMs - info.progress.positionMs) else "In progress"
-                    "$ep$left"
-                }
-                is CinemaSpotlight.FeaturedLibraryVideo -> when (spotlight.tile.kind) {
-                    LibraryKind.Movie -> listOfNotNull("Movie", spotlight.tile.year).joinToString(" · ")
-                    LibraryKind.Series -> listOfNotNull("TV Show", tileFactsLine(spotlight.tile).takeIf { it.isNotBlank() }).joinToString(" · ")
-                    else -> tileFactsLine(spotlight.tile).ifBlank { "Video" }
-                }
-                is CinemaSpotlight.FeaturedDiscoverCinema -> listOf(
-                    spotlight.item.year,
-                    spotlight.item.runtime,
-                    spotlight.item.rating.takeIf { it.isNotBlank() }?.let { "★ $it" }.orEmpty(),
-                    spotlight.item.genres.firstOrNull().orEmpty(),
-                ).filter { it.isNotBlank() }.joinToString(" · ")
-            }
-            val synopsis = (spotlight as? CinemaSpotlight.FeaturedDiscoverCinema)?.item?.description.orEmpty()
-            val progressFraction = (spotlight as? CinemaSpotlight.ContinueVideo)?.let {
-                val p = it.info.progress
-                if (p.positionMs > 0L && p.durationMs > 0L) it.info.fraction.coerceIn(0.03f, 1f) else null
-            }
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clickable {
-                        when (spotlight) {
-                            is CinemaSpotlight.ContinueVideo -> onOpenTitle(spotlight.info.tile.key)
-                            is CinemaSpotlight.FeaturedLibraryVideo -> onOpenTitle(spotlight.tile.key)
-                            is CinemaSpotlight.FeaturedDiscoverCinema -> onOpenDiscoverCinema(spotlight.item)
-                        }
-                    },
-            ) {
-                val resolvedArt = heroArt
-                if (resolvedArt != null) {
-                    Image(
-                        bitmap = resolvedArt,
-                        contentDescription = title,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    Box(Modifier.fillMaxSize().background(CardBg))
-                }
-                // Cinematic multi-stop obsidian scrim melting invisibly into Bg at bottom
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                0.0f to Bg.copy(alpha = 0.52f),
-                                0.28f to Bg.copy(alpha = 0.14f),
-                                0.58f to Bg.copy(alpha = 0.52f),
-                                0.84f to Bg.copy(alpha = 0.90f),
-                                1.0f to Bg,
-                            ),
-                        ),
-                )
-
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .fillMaxWidth()
-                        .padding(start = 20.dp, end = 20.dp, top = topSafeInset, bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (resumeLabel != null) {
-                        Text(
-                            text = resumeLabel,
-                            color = Pearl.copy(alpha = 0.76f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium,
-                        )
-                    }
-                    val resolvedLogo = logoArt
-                    if (resolvedLogo != null) {
-                        Image(
-                            bitmap = resolvedLogo,
-                            contentDescription = title,
-                            contentScale = ContentScale.Fit,
-                            alignment = Alignment.CenterStart,
-                            modifier = Modifier.heightIn(max = 52.dp).widthIn(max = 240.dp),
-                        )
-                    } else {
-                        Text(
-                            text = title,
-                            color = Ink,
-                            fontSize = 30.sp,
-                            lineHeight = 33.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = (-0.8).sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (meta.isNotBlank()) {
-                        Text(
-                            text = meta,
-                            color = Ink.copy(alpha = 0.82f),
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (synopsis.isNotBlank()) {
-                        Text(
-                            text = synopsis,
-                            color = Ink.copy(alpha = 0.68f),
-                            fontSize = 13.sp,
-                            lineHeight = 18.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (progressFraction != null) {
-                        LinearProgressIndicator(
-                            progress = { progressFraction },
-                            modifier = Modifier
-                                .fillMaxWidth(0.55f)
-                                .height(3.dp)
-                                .clip(PillShape),
-                            color = Brand,
-                            trackColor = Color.White.copy(alpha = 0.22f),
-                        )
-                    }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(top = 4.dp),
-                    ) {
-                        HeroPrimaryButton(
-                            text = when (spotlight) {
-                                is CinemaSpotlight.ContinueVideo -> "Resume"
-                                is CinemaSpotlight.FeaturedLibraryVideo -> "Play"
-                                is CinemaSpotlight.FeaturedDiscoverCinema -> "Watch"
-                            },
-                            icon = PlayIcon,
-                            shape = PillShape,
-                            onClick = {
-                                when (spotlight) {
-                                    is CinemaSpotlight.ContinueVideo -> onResumeVideo(spotlight.info)
-                                    is CinemaSpotlight.FeaturedLibraryVideo -> onPlayVideo(spotlight.tile)
-                                    is CinemaSpotlight.FeaturedDiscoverCinema -> onOpenDiscoverCinema(spotlight.item)
-                                }
-                            },
-                        )
-                        val libTile = when (spotlight) {
-                            is CinemaSpotlight.ContinueVideo -> spotlight.info.tile
-                            is CinemaSpotlight.FeaturedLibraryVideo -> spotlight.tile
-                            is CinemaSpotlight.FeaturedDiscoverCinema -> null
-                        }
-                        if (libTile != null && (libTile.kind == LibraryKind.Movie || libTile.kind == LibraryKind.Series)) {
-                            HeroGlassButton(
-                                text = "Sources",
-                                icon = GlobeIcon,
-                                shape = PillShape,
-                                onClick = {
-                                    val entry = (spotlight as? CinemaSpotlight.ContinueVideo)?.info?.entry
-                                        ?: libTile.items.firstOrNull()?.entry
-                                    onSourcesVideo(libTile, entry)
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // Minimal editorial hairline dash indicators for swiping featured cinema
-        if (items.size > 1) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 20.dp, bottom = 22.dp),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                repeat(items.size) { idx ->
-                    val active = pagerState.currentPage == idx
-                    Box(
-                        modifier = Modifier
-                            .width(if (active) 18.dp else 6.dp)
-                            .height(3.dp)
-                            .clip(PillShape)
-                            .background(if (active) Pearl else Ink.copy(alpha = 0.28f)),
-                    )
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun EditorialVinylRotationShelf(
-    tiles: List<QuickGridTile>,
-    onSeeAll: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val haptics = LocalHapticFeedback.current
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        SectionHeader(
-            title = "In Rotation",
-            actionLabel = "Library",
-            onAction = onSeeAll,
-        )
-        LazyRow(
-            contentPadding = PaddingValues(horizontal = 20.dp),
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            items(tiles.take(8), key = { "vinyl-${it.id}" }) { tile ->
-                Column(
-                    modifier = Modifier
-                        .width(134.dp)
-                        .combinedClickable(
-                            onClick = tile.onClick,
-                            onLongClick = tile.onLongClick?.let { cb ->
-                                {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    cb()
-                                }
-                            },
-                        ),
-                    verticalArrangement = Arrangement.spacedBy(7.dp),
-                ) {
-                    val sleeveShape = RoundedCornerShape(12.dp)
-                    Box(
-                        modifier = Modifier
-                            .size(134.dp)
-                            .clip(sleeveShape)
-                            .then(
-                                if (tile.isPlaying) {
-                                    Modifier.border(1.5.dp, Brand, sleeveShape)
-                                } else {
-                                    Modifier.opticalFrame(sleeveShape)
-                                },
-                            ),
-                    ) {
-                        if (tile.isLikedCollection) {
-                            LikedSongsEmblem(
-                                size = 134.dp,
-                                cornerRadius = 12.dp,
-                                iconSize = 44.dp,
-                            )
-                        } else {
-                            AlbumSleeve(
-                                hue = tile.hue,
-                                seed = tile.seed,
-                                monogramText = tile.monogram,
-                                artist = tile.artist,
-                                albumName = tile.albumName.ifBlank { tile.title },
-                                artUrl = tile.artUrl.takeIf { it.isNotBlank() },
-                                cornerRadius = 12.dp,
-                                fontSize = 24.sp,
-                                borderless = true,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = tile.title,
-                            color = if (tile.isPlaying) BrandHover else Ink,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (tile.subtitle.isNotBlank()) {
-                            Text(
-                                text = tile.subtitle,
-                                color = Dim,
-                                fontSize = 11.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun QuickAccessTwoColumnGrid(
-    tiles: List<QuickGridTile>,
-    modifier: Modifier = Modifier,
-) {
-    val haptics = LocalHapticFeedback.current
-    val rows = remember(tiles) { tiles.take(6).chunked(2) }
-    Column(
-        modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        rows.forEach { pair ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                pair.forEach { tile ->
-                    val shape = RoundedCornerShape(10.dp)
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(56.dp)
-                            .clip(shape)
-                            .background(CardBg)
-                            .then(
-                                if (tile.isPlaying) {
-                                    Modifier.border(0.75.dp, Brand.copy(alpha = 0.5f), shape)
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .combinedClickable(
-                                onClick = tile.onClick,
-                                onLongClick = tile.onLongClick?.let { cb ->
-                                    {
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        cb()
-                                    }
-                                },
-                            ),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (tile.isLikedCollection) {
-                            LikedSongsEmblem(
-                                size = 56.dp,
-                                cornerRadius = 10.dp,
-                                iconSize = 22.dp,
-                            )
-                        } else {
-                            AlbumSleeve(
-                                hue = tile.hue,
-                                seed = tile.seed,
-                                monogramText = tile.monogram,
-                                artist = tile.artist,
-                                albumName = tile.albumName.ifBlank { tile.title },
-                                artUrl = tile.artUrl.takeIf { it.isNotBlank() },
-                                cornerRadius = 0.dp,
-                                fontSize = 14.sp,
-                                borderless = true,
-                                modifier = Modifier.size(56.dp),
-                            )
-                        }
-                        Column(
-                            modifier = Modifier
-                                .weight(1f)
-                                .padding(horizontal = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(1.dp),
-                        ) {
-                            Text(
-                                text = tile.title,
-                                color = if (tile.isPlaying) BrandHover else Ink,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = if (tile.subtitle.isBlank()) 2 else 1,
-                                lineHeight = 16.sp,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (tile.subtitle.isNotBlank()) {
-                                Text(
-                                    text = tile.subtitle,
-                                    color = Dim,
-                                    fontSize = 11.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                }
-                if (pair.size == 1) {
-                    Spacer(Modifier.weight(1f))
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun CompactCinemaSpotlightCard(
-    spotlight: CinemaSpotlight,
-    onPlayVideo: (LibraryTile) -> Unit,
-    onResumeVideo: (VideoResumeInfo) -> Unit,
-    onSourcesVideo: (LibraryTile, Entry?) -> Unit,
-    onOpenTitle: (String) -> Unit,
-    onOpenDiscoverCinema: (CinemaDiscoverItem) -> Unit,
-    modifier: Modifier = Modifier,
-) {
+private fun spotlightMeta(spotlight: CinemaSpotlight, compact: Boolean): SpotlightMeta {
     val imdb = when (spotlight) {
         is CinemaSpotlight.ContinueVideo -> spotlight.info.tile.imdb
         is CinemaSpotlight.FeaturedLibraryVideo -> spotlight.tile.imdb
         is CinemaSpotlight.FeaturedDiscoverCinema -> spotlight.item.imdbId
     }
-    val explicitBackdrop = (spotlight as? CinemaSpotlight.FeaturedDiscoverCinema)?.item?.backdropUrl.orEmpty()
-    val explicitPoster = (spotlight as? CinemaSpotlight.FeaturedDiscoverCinema)?.item?.posterUrl.orEmpty()
-    val backdropUrl = remember(imdb, explicitBackdrop) {
-        explicitBackdrop.ifBlank { imdbHeroBackdropUrl(imdb) ?: imdbBackdropUrl(imdb) ?: explicitPoster }
-    }
-    val posterFallbackUrl = remember(imdb, explicitPoster) {
-        explicitPoster.ifBlank { imdbPosterUrl(imdb).orEmpty() }
-    }
-    val logoUrl = remember(imdb) { imdbLogoUrl(imdb) }
-
-    val heroArt by produceState<ImageBitmap?>(
-        initialValue = backdropUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) }
-            ?: posterFallbackUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.get(it) },
-        key1 = backdropUrl,
-        key2 = posterFallbackUrl,
-    ) {
-        value = when {
-            backdropUrl.isNotBlank() -> ExternalImageCache.load(backdropUrl)
-                ?: posterFallbackUrl.takeIf { it.isNotBlank() }?.let { ExternalImageCache.load(it) }
-            posterFallbackUrl.isNotBlank() -> ExternalImageCache.load(posterFallbackUrl)
-            else -> null
-        }
-    }
-    val logoArt by produceState<ImageBitmap?>(
-        initialValue = logoUrl?.let { ExternalImageCache.get(it) },
-        key1 = logoUrl,
-    ) {
-        value = if (!logoUrl.isNullOrBlank()) ExternalImageCache.load(logoUrl) else null
-    }
-
-    val eyebrow = when (spotlight) {
-        is CinemaSpotlight.ContinueVideo -> "CONTINUE WATCHING"
-        is CinemaSpotlight.FeaturedLibraryVideo -> when (spotlight.tile.kind) {
-            LibraryKind.Series -> "FEATURED TV SHOW"
-            LibraryKind.Clip -> "FEATURED VIDEO"
-            else -> "FEATURED MOVIE"
-        }
-        is CinemaSpotlight.FeaturedDiscoverCinema ->
-            if (spotlight.item.kind == "series") "POPULAR TV SHOW" else "TRENDING MOVIE"
-    }
+    val disc = spotlight as? CinemaSpotlight.FeaturedDiscoverCinema
     val title = when (spotlight) {
         is CinemaSpotlight.ContinueVideo -> spotlight.info.tile.title
         is CinemaSpotlight.FeaturedLibraryVideo -> spotlight.tile.title
@@ -1605,16 +1113,343 @@ private fun CompactCinemaSpotlightCard(
             LibraryKind.Series -> listOfNotNull("TV Show", tileFactsLine(spotlight.tile).takeIf { it.isNotBlank() }).joinToString(" · ")
             else -> tileFactsLine(spotlight.tile).ifBlank { "Video" }
         }
-        is CinemaSpotlight.FeaturedDiscoverCinema -> listOf(
-            if (spotlight.item.kind == "series") "TV Series" else "Movie",
-            spotlight.item.year,
-            spotlight.item.rating.takeIf { it.isNotBlank() }?.let { "★ $it" }.orEmpty(),
-            spotlight.item.runtime,
-        ).filter { it.isNotBlank() }.joinToString(" · ")
+        is CinemaSpotlight.FeaturedDiscoverCinema -> if (compact) {
+            listOf(
+                if (spotlight.item.kind == "series") "TV Series" else "Movie",
+                spotlight.item.year,
+                spotlight.item.rating.takeIf { it.isNotBlank() }?.let { "★ $it" }.orEmpty(),
+                spotlight.item.runtime,
+            ).filter { it.isNotBlank() }.joinToString(" · ")
+        } else {
+            listOf(
+                spotlight.item.year,
+                spotlight.item.runtime,
+                spotlight.item.rating.takeIf { it.isNotBlank() }?.let { "★ $it" }.orEmpty(),
+                spotlight.item.genres.firstOrNull().orEmpty(),
+            ).filter { it.isNotBlank() }.joinToString(" · ")
+        }
     }
-    val progressFraction = (spotlight as? CinemaSpotlight.ContinueVideo)?.let {
+    val progress = (spotlight as? CinemaSpotlight.ContinueVideo)?.let {
         val p = it.info.progress
         if (p.positionMs > 0L && p.durationMs > 0L) it.info.fraction.coerceIn(0.03f, 1f) else null
+    }
+    val libTile = when (spotlight) {
+        is CinemaSpotlight.ContinueVideo -> spotlight.info.tile
+        is CinemaSpotlight.FeaturedLibraryVideo -> spotlight.tile
+        is CinemaSpotlight.FeaturedDiscoverCinema -> null
+    }
+    val primaryLabel = when (spotlight) {
+        is CinemaSpotlight.ContinueVideo -> "Resume"
+        is CinemaSpotlight.FeaturedLibraryVideo -> "Play"
+        is CinemaSpotlight.FeaturedDiscoverCinema -> "Watch"
+    }
+    return SpotlightMeta(
+        imdb = imdb,
+        explicitBackdrop = disc?.item?.backdropUrl.orEmpty(),
+        explicitPoster = disc?.item?.posterUrl.orEmpty(),
+        title = title,
+        meta = meta,
+        synopsis = disc?.item?.description.orEmpty(),
+        progressFraction = progress,
+        libTile = libTile,
+        primaryActionLabel = primaryLabel,
+    )
+}
+
+@Composable
+private fun SpotlightActionsRow(
+    spotlight: CinemaSpotlight,
+    spec: SpotlightMeta,
+    onPlayVideo: (LibraryTile) -> Unit,
+    onResumeVideo: (VideoResumeInfo) -> Unit,
+    onSourcesVideo: (LibraryTile, Entry?) -> Unit,
+    onOpenTitle: (String) -> Unit,
+    onOpenDiscoverCinema: (CinemaDiscoverItem) -> Unit,
+    includeDetailsButton: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(if (includeDetailsButton) 8.dp else 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier,
+    ) {
+        HeroPrimaryButton(
+            text = spec.primaryActionLabel,
+            icon = PlayIcon,
+            shape = PillShape,
+            onClick = {
+                when (spotlight) {
+                    is CinemaSpotlight.ContinueVideo -> onResumeVideo(spotlight.info)
+                    is CinemaSpotlight.FeaturedLibraryVideo -> onPlayVideo(spotlight.tile)
+                    is CinemaSpotlight.FeaturedDiscoverCinema -> onOpenDiscoverCinema(spotlight.item)
+                }
+            },
+        )
+        val libTile = spec.libTile
+        if (libTile != null && (libTile.kind == LibraryKind.Movie || libTile.kind == LibraryKind.Series)) {
+            HeroGlassButton(
+                text = "Sources",
+                icon = GlobeIcon,
+                shape = PillShape,
+                onClick = {
+                    val entry = (spotlight as? CinemaSpotlight.ContinueVideo)?.info?.entry ?: libTile.items.firstOrNull()?.entry
+                    onSourcesVideo(libTile, entry)
+                },
+            )
+        }
+        if (includeDetailsButton) {
+            HeroGlassButton(
+                text = "Details",
+                shape = PillShape,
+                onClick = {
+                    when (spotlight) {
+                        is CinemaSpotlight.ContinueVideo -> onOpenTitle(spotlight.info.tile.key)
+                        is CinemaSpotlight.FeaturedLibraryVideo -> onOpenTitle(spotlight.tile.key)
+                        is CinemaSpotlight.FeaturedDiscoverCinema -> onOpenDiscoverCinema(spotlight.item)
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun QuickTileArtwork(
+    tile: QuickGridTile,
+    size: Dp,
+    cornerRadius: Dp,
+    likedIconSize: Dp,
+    sleeveCornerRadius: Dp,
+    fontSize: androidx.compose.ui.unit.TextUnit,
+    modifier: Modifier = Modifier,
+) {
+    if (tile.isLikedCollection) {
+        LikedSongsEmblem(size = size, cornerRadius = cornerRadius, iconSize = likedIconSize)
+    } else {
+        AlbumSleeve(
+            hue = tile.hue,
+            seed = tile.seed,
+            monogramText = tile.monogram,
+            artist = tile.artist,
+            albumName = tile.albumName.ifBlank { tile.title },
+            artUrl = tile.artUrl.takeIf { it.isNotBlank() },
+            cornerRadius = sleeveCornerRadius,
+            fontSize = fontSize,
+            borderless = true,
+            modifier = modifier,
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun HomeEditorialCinemaStage(
+    items: List<CinemaSpotlight>,
+    topSafeInset: Dp,
+    onPlayVideo: (LibraryTile) -> Unit,
+    onResumeVideo: (VideoResumeInfo) -> Unit,
+    onSourcesVideo: (LibraryTile, Entry?) -> Unit,
+    onOpenTitle: (String) -> Unit,
+    onOpenDiscoverCinema: (CinemaDiscoverItem) -> Unit,
+) {
+    if (items.isEmpty()) return
+    val pagerState = rememberPagerState(pageCount = { items.size })
+
+    Box(modifier = Modifier.fillMaxWidth().height(418.dp)) {
+        HorizontalPager(state = pagerState, modifier = Modifier.fillMaxSize()) { page ->
+            val spotlight = items[page]
+            val spec = remember(spotlight) { spotlightMeta(spotlight, compact = false) }
+            val heroCandidates = remember(spec.imdb, spec.explicitBackdrop, spec.explicitPoster) {
+                resolveCinemaHeroImageCandidates(spec.imdb, spec.explicitBackdrop, spec.explicitPoster)
+            }
+            val heroArt by produceState<ImageBitmap?>(
+                initialValue = heroCandidates.firstNotNullOfOrNull { ExternalImageCache.get(it) },
+                key1 = heroCandidates,
+            ) {
+                value = heroCandidates.firstNotNullOfOrNull { ExternalImageCache.load(it) }
+            }
+            val logoArt = rememberExternalBitmap(remember(spec.imdb) { imdbLogoUrl(spec.imdb) })
+
+            Box(
+                modifier = Modifier.fillMaxSize().clickable {
+                    when (spotlight) {
+                        is CinemaSpotlight.ContinueVideo -> onOpenTitle(spotlight.info.tile.key)
+                        is CinemaSpotlight.FeaturedLibraryVideo -> onOpenTitle(spotlight.tile.key)
+                        is CinemaSpotlight.FeaturedDiscoverCinema -> onOpenDiscoverCinema(spotlight.item)
+                    }
+                },
+            ) {
+                AsyncBitmapBox(heroArt, spec.title, Modifier.fillMaxSize()) {
+                    Box(Modifier.fillMaxSize().background(CardBg))
+                }
+                Box(
+                    Modifier.fillMaxSize().background(
+                        Brush.verticalGradient(
+                            0.0f to Bg.copy(alpha = 0.52f),
+                            0.28f to Bg.copy(alpha = 0.14f),
+                            0.58f to Bg.copy(alpha = 0.52f),
+                            0.84f to Bg.copy(alpha = 0.90f),
+                            1.0f to Bg,
+                        ),
+                    ),
+                )
+                Column(
+                    modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = topSafeInset, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (spotlight is CinemaSpotlight.ContinueVideo) {
+                        Text("Continue watching", color = Pearl.copy(alpha = 0.76f), fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                    if (logoArt != null) {
+                        Image(logoArt, spec.title, contentScale = ContentScale.Fit, alignment = Alignment.CenterStart, modifier = Modifier.heightIn(max = 52.dp).widthIn(max = 240.dp))
+                    } else {
+                        Text(spec.title, color = Ink, fontSize = 30.sp, lineHeight = 33.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.8).sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (spec.meta.isNotBlank()) {
+                        Text(spec.meta, color = Ink.copy(alpha = 0.82f), fontSize = 12.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (spec.synopsis.isNotBlank()) {
+                        Text(spec.synopsis, color = Ink.copy(alpha = 0.68f), fontSize = 13.sp, lineHeight = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    spec.progressFraction?.let { frac ->
+                        LinearProgressIndicator(
+                            progress = { frac },
+                            modifier = Modifier.fillMaxWidth(0.55f).height(3.dp).clip(PillShape),
+                            color = Brand,
+                            trackColor = Color.White.copy(alpha = 0.22f),
+                        )
+                    }
+                    SpotlightActionsRow(
+                        spotlight, spec, onPlayVideo, onResumeVideo, onSourcesVideo, onOpenTitle, onOpenDiscoverCinema,
+                        includeDetailsButton = false, modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
+        }
+        if (items.size > 1) {
+            Row(
+                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 20.dp, bottom = 22.dp),
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                repeat(items.size) { idx ->
+                    val active = pagerState.currentPage == idx
+                    Box(Modifier.width(if (active) 18.dp else 6.dp).height(3.dp).clip(PillShape).background(if (active) Pearl else Ink.copy(alpha = 0.28f)))
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun EditorialVinylRotationShelf(
+    tiles: List<QuickGridTile>,
+    onSeeAll: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptics = LocalHapticFeedback.current
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SectionHeader(title = "In Rotation", actionLabel = "Library", onAction = onSeeAll)
+        LazyRow(contentPadding = PaddingValues(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            items(tiles.take(8), key = { "vinyl-${it.id}" }) { tile ->
+                Column(
+                    modifier = Modifier.width(134.dp).combinedClickable(
+                        onClick = tile.onClick,
+                        onLongClick = tile.onLongClick?.let { cb -> { haptics.performHapticFeedback(HapticFeedbackType.LongPress); cb() } },
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    val sleeveShape = RoundedCornerShape(12.dp)
+                    Box(
+                        modifier = Modifier.size(134.dp).clip(sleeveShape).then(
+                            if (tile.isPlaying) Modifier.border(1.5.dp, Brand, sleeveShape) else Modifier.opticalFrame(sleeveShape),
+                        ),
+                    ) {
+                        QuickTileArtwork(tile, 134.dp, 12.dp, 44.dp, 12.dp, 24.sp, Modifier.fillMaxSize())
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(tile.title, color = if (tile.isPlaying) BrandHover else Ink, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (tile.subtitle.isNotBlank()) Text(tile.subtitle, color = Dim, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun QuickAccessTwoColumnGrid(tiles: List<QuickGridTile>, modifier: Modifier = Modifier) {
+    val haptics = LocalHapticFeedback.current
+    val rows = remember(tiles) { tiles.take(6).chunked(2) }
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        rows.forEach { pair ->
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                pair.forEach { tile ->
+                    val shape = RoundedCornerShape(10.dp)
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(56.dp)
+                            .clip(shape)
+                            .background(CardBg)
+                            .then(if (tile.isPlaying) Modifier.border(0.75.dp, Brand.copy(alpha = 0.5f), shape) else Modifier)
+                            .combinedClickable(
+                                onClick = tile.onClick,
+                                onLongClick = tile.onLongClick?.let { cb -> { haptics.performHapticFeedback(HapticFeedbackType.LongPress); cb() } },
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        QuickTileArtwork(tile, 56.dp, 10.dp, 22.dp, 0.dp, 14.sp, Modifier.size(56.dp))
+                        Column(modifier = Modifier.weight(1f).padding(horizontal = 10.dp), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                            Text(
+                                text = tile.title,
+                                color = if (tile.isPlaying) BrandHover else Ink,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = if (tile.subtitle.isBlank()) 2 else 1,
+                                lineHeight = 16.sp,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (tile.subtitle.isNotBlank()) Text(tile.subtitle, color = Dim, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+                if (pair.size == 1) Spacer(Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactCinemaSpotlightCard(
+    spotlight: CinemaSpotlight,
+    onPlayVideo: (LibraryTile) -> Unit,
+    onResumeVideo: (VideoResumeInfo) -> Unit,
+    onSourcesVideo: (LibraryTile, Entry?) -> Unit,
+    onOpenTitle: (String) -> Unit,
+    onOpenDiscoverCinema: (CinemaDiscoverItem) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val spec = remember(spotlight) { spotlightMeta(spotlight, compact = true) }
+    val backdropUrl = remember(spec.imdb, spec.explicitBackdrop, spec.explicitPoster) {
+        spec.explicitBackdrop.ifBlank { imdbHeroBackdropUrl(spec.imdb) ?: imdbBackdropUrl(spec.imdb) ?: spec.explicitPoster }
+    }
+    val posterFallbackUrl = remember(spec.imdb, spec.explicitPoster) {
+        spec.explicitPoster.ifBlank { imdbPosterUrl(spec.imdb).orEmpty() }
+    }
+    val heroArt = rememberExternalBitmap(backdropUrl, posterFallbackUrl)
+    val logoArt = rememberExternalBitmap(remember(spec.imdb) { imdbLogoUrl(spec.imdb) })
+    val eyebrow = when (spotlight) {
+        is CinemaSpotlight.ContinueVideo -> "CONTINUE WATCHING"
+        is CinemaSpotlight.FeaturedLibraryVideo -> when (spotlight.tile.kind) {
+            LibraryKind.Series -> "FEATURED TV SHOW"
+            LibraryKind.Clip -> "FEATURED VIDEO"
+            else -> "FEATURED MOVIE"
+        }
+        is CinemaSpotlight.FeaturedDiscoverCinema ->
+            if (spotlight.item.kind == "series") "POPULAR TV SHOW" else "TRENDING MOVIE"
     }
     val hue = when (spotlight) {
         is CinemaSpotlight.ContinueVideo -> normalizeHue(spotlight.info.tile.seed)
@@ -1624,38 +1459,17 @@ private fun CompactCinemaSpotlightCard(
 
     val shape = RoundedCornerShape(18.dp)
     Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(232.dp)
-            .clip(shape)
-            .opticalFrame(shape)
-            .clickable {
-                when (spotlight) {
-                    is CinemaSpotlight.ContinueVideo -> onOpenTitle(spotlight.info.tile.key)
-                    is CinemaSpotlight.FeaturedLibraryVideo -> onOpenTitle(spotlight.tile.key)
-                    is CinemaSpotlight.FeaturedDiscoverCinema -> onOpenDiscoverCinema(spotlight.item)
-                }
-            },
+        modifier = modifier.fillMaxWidth().height(232.dp).clip(shape).opticalFrame(shape).clickable {
+            when (spotlight) {
+                is CinemaSpotlight.ContinueVideo -> onOpenTitle(spotlight.info.tile.key)
+                is CinemaSpotlight.FeaturedLibraryVideo -> onOpenTitle(spotlight.tile.key)
+                is CinemaSpotlight.FeaturedDiscoverCinema -> onOpenDiscoverCinema(spotlight.item)
+            }
+        },
     ) {
-        val resolvedArt = heroArt
-        if (resolvedArt != null) {
-            Image(
-                bitmap = resolvedArt,
-                contentDescription = title,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.fillMaxSize(),
-            )
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Bg.copy(alpha = 0.18f),
-                            0.45f to Bg.copy(alpha = 0.56f),
-                            1.0f to Bg.copy(alpha = 0.94f),
-                        ),
-                    ),
-            )
+        if (heroArt != null) {
+            Image(heroArt, spec.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(0.0f to Bg.copy(alpha = 0.18f), 0.45f to Bg.copy(alpha = 0.56f), 1.0f to Bg.copy(alpha = 0.94f))))
         } else {
             val glowA = Color.hsl(hue.toFloat(), 0.45f, 0.22f)
             Canvas(Modifier.fillMaxSize()) {
@@ -1672,111 +1486,29 @@ private fun CompactCinemaSpotlightCard(
                 )
             }
         }
-
         Column(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 14.dp),
+            modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            Text(
-                text = eyebrow,
-                color = Pearl.copy(alpha = 0.78f),
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 1.4.sp,
-            )
-            val resolvedLogo = logoArt
-            if (resolvedLogo != null) {
-                Image(
-                    bitmap = resolvedLogo,
-                    contentDescription = title,
-                    contentScale = ContentScale.Fit,
-                    alignment = Alignment.CenterStart,
-                    modifier = Modifier.heightIn(max = 46.dp).widthIn(max = 210.dp),
-                )
+            Text(eyebrow, color = Pearl.copy(alpha = 0.78f), fontSize = 10.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.4.sp)
+            if (logoArt != null) {
+                Image(logoArt, spec.title, contentScale = ContentScale.Fit, alignment = Alignment.CenterStart, modifier = Modifier.heightIn(max = 46.dp).widthIn(max = 210.dp))
             } else {
-                Text(
-                    text = title,
-                    color = Ink,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.5).sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Text(spec.title, color = Ink, fontSize = 22.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
-            if (meta.isNotBlank()) {
-                Text(
-                    text = meta,
-                    color = Ink.copy(alpha = 0.78f),
-                    fontSize = 12.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            if (progressFraction != null) {
+            if (spec.meta.isNotBlank()) Text(spec.meta, color = Ink.copy(alpha = 0.78f), fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            spec.progressFraction?.let { frac ->
                 LinearProgressIndicator(
-                    progress = { progressFraction },
-                    modifier = Modifier
-                        .fillMaxWidth(0.55f)
-                        .height(3.dp)
-                        .clip(PillShape),
+                    progress = { frac },
+                    modifier = Modifier.fillMaxWidth(0.55f).height(3.dp).clip(PillShape),
                     color = Brand,
                     trackColor = Color.White.copy(alpha = 0.24f),
                 )
             }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(top = 2.dp),
-            ) {
-                HeroPrimaryButton(
-                    text = when (spotlight) {
-                        is CinemaSpotlight.ContinueVideo -> "Resume"
-                        is CinemaSpotlight.FeaturedLibraryVideo -> "Play"
-                        is CinemaSpotlight.FeaturedDiscoverCinema -> "Watch"
-                    },
-                    icon = PlayIcon,
-                    shape = PillShape,
-                    onClick = {
-                        when (spotlight) {
-                            is CinemaSpotlight.ContinueVideo -> onResumeVideo(spotlight.info)
-                            is CinemaSpotlight.FeaturedLibraryVideo -> onPlayVideo(spotlight.tile)
-                            is CinemaSpotlight.FeaturedDiscoverCinema -> onOpenDiscoverCinema(spotlight.item)
-                        }
-                    },
-                )
-                val libTile = when (spotlight) {
-                    is CinemaSpotlight.ContinueVideo -> spotlight.info.tile
-                    is CinemaSpotlight.FeaturedLibraryVideo -> spotlight.tile
-                    is CinemaSpotlight.FeaturedDiscoverCinema -> null
-                }
-                if (libTile != null && (libTile.kind == LibraryKind.Movie || libTile.kind == LibraryKind.Series)) {
-                    HeroGlassButton(
-                        text = "Sources",
-                        icon = GlobeIcon,
-                        shape = PillShape,
-                        onClick = {
-                            val entry = (spotlight as? CinemaSpotlight.ContinueVideo)?.info?.entry
-                                ?: libTile.items.firstOrNull()?.entry
-                            onSourcesVideo(libTile, entry)
-                        },
-                    )
-                }
-                HeroGlassButton(
-                    text = "Details",
-                    shape = PillShape,
-                    onClick = {
-                        when (spotlight) {
-                            is CinemaSpotlight.ContinueVideo -> onOpenTitle(spotlight.info.tile.key)
-                            is CinemaSpotlight.FeaturedLibraryVideo -> onOpenTitle(spotlight.tile.key)
-                            is CinemaSpotlight.FeaturedDiscoverCinema -> onOpenDiscoverCinema(spotlight.item)
-                        }
-                    },
-                )
-            }
+            SpotlightActionsRow(
+                spotlight, spec, onPlayVideo, onResumeVideo, onSourcesVideo, onOpenTitle, onOpenDiscoverCinema,
+                includeDetailsButton = true, modifier = Modifier.padding(top = 2.dp),
+            )
         }
     }
 }

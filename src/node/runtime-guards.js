@@ -4,7 +4,66 @@ import TaskBackoff from 'task-backoff'
 import ScopeLock from 'scope-lock'
 import Promaphore from 'promaphore'
 import ReadyGuard from 'ready-guard'
+import b4a from 'b4a'
+import { HEX64 } from '../protocol.js'
 import { logger } from '#logger'
+
+export const logQuiet = (label, fallback) => (err) => {
+  logger.debug(label, err?.message || err)
+  return fallback
+}
+
+export const closeQuiet = (resource, label) =>
+  resource?.close ? resource.close().catch(logQuiet(label)) : Promise.resolve()
+
+export async function broadcastWakeupUpdate(ctx, { scope, bee, timeoutMs = 2_000 }) {
+  for (const session of ctx.replication.getWakeupSessions(scope, bee.key, {
+    discoveryKey: bee.discoveryKey
+  })) {
+    try {
+      session.broadcastLookup()
+    } catch (err) {
+      logger.debug('wakeup broadcastLookup failed:', err?.message || err)
+    }
+  }
+  await Promise.race([
+    bee.update().catch(logQuiet(`${scope} bee.update failed:`)),
+    new Promise((r) => setTimeout(r, timeoutMs))
+  ])
+}
+
+export async function reconcileWriterCores({
+  bee,
+  store,
+  writerCores,
+  selfKey,
+  onOpen = null,
+  timeoutMs = 0,
+  isClosing = () => false
+}) {
+  if (isClosing() || !bee || !store) return
+  const wanted = new Set()
+  const opts = { gte: b4a.from('writer/'), lt: b4a.from('writer/\xff') }
+  if (timeoutMs > 0) opts.timeout = timeoutMs
+  for await (const n of bee.view.createReadStream(opts)) {
+    const wHex = b4a.toString(n.key).slice(7)
+    if (HEX64.test(wHex) && wHex !== selfKey) wanted.add(wHex)
+  }
+  if (isClosing()) return
+  for (const [hex, c] of [...writerCores]) {
+    if (!wanted.has(hex)) {
+      writerCores.delete(hex)
+      await closeQuiet(c, 'writer core close failed:')
+    }
+  }
+  for (const hex of wanted) {
+    if (writerCores.has(hex) || isClosing()) continue
+    const c = store.get({ key: b4a.from(hex, 'hex'), active: false })
+    onOpen?.(c)
+    writerCores.set(hex, c)
+    await c.ready().catch(logQuiet('writer core ready failed:'))
+  }
+}
 
 export function createReadyGate() {
   const gate = new ReadyGuard()

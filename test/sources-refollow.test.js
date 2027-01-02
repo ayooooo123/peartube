@@ -7,7 +7,7 @@ import Corestore from 'corestore'
 import hypercoreCrypto from 'hypercore-crypto'
 import { createSources } from '../src/node/sources.js'
 
-async function setup(t) {
+async function setup(t, { followed = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-refollow-'))
   const store = new Corestore(join(dir, 'corestore'))
   await store.ready()
@@ -15,6 +15,7 @@ async function setup(t) {
   const topic = `channel:${key}`
   // As `network-topics.js` does: a join of a held id does nothing, and a leave deletes it.
   const topics = new Set()
+  const effects = { joins: 0, purges: 0 }
   let purgeEntered
   const purging = new Promise((resolve) => {
     purgeEntered = resolve
@@ -55,6 +56,7 @@ async function setup(t) {
       viewEpoch: () => 1,
       releaseLanding: async (k, { purge = false } = {}) => {
         if (purge && k === key) {
+          effects.purges++
           purgeEntered()
           await purgeHeld
         }
@@ -73,6 +75,7 @@ async function setup(t) {
     net: {
       swarm: { flush: async () => {} },
       joinOverlayTopic: (id) => {
+        if (id === topic) effects.joins++
         topics.add(id)
       },
       leaveOverlayTopic: async (id) => {
@@ -91,10 +94,37 @@ async function setup(t) {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  await sources.addSource({ key, kind: 'channel' })
-  assert.ok(topics.has(topic))
-  return { sources, key, topic, topics, purging, releasePurge, saving, releaseSave }
+  if (followed) {
+    await sources.addSource({ key, kind: 'channel' })
+    assert.ok(topics.has(topic))
+  }
+  return { sources, key, topic, topics, purging, releasePurge, saving, releaseSave, effects }
 }
+
+// Both worklet addSource/removeSource and HTTP /v1/sources use this queue.
+test('double follow joins once and double unfollow purges once', async (t) => {
+  const { sources, key, topics, topic, purging, releasePurge, effects } = await setup(t, {
+    followed: false
+  })
+  const channel = { key, kind: 'channel' }
+  const [first, second] = await Promise.all([
+    sources.addSource(channel),
+    sources.addSource(channel)
+  ])
+  assert.equal(first.key, key)
+  assert.deepEqual(second, first)
+  assert.deepEqual([...sources.extraSources.keys()], [key])
+  assert.ok(topics.has(topic))
+  assert.equal(effects.joins, 1)
+
+  const removals = Promise.all([sources.removeSource(key), sources.removeSource(key)])
+  await purging
+  releasePurge()
+  assert.deepEqual(await removals, [{ removed: true }, { removed: false }])
+  assert.equal(effects.purges, 1)
+  assert.equal(sources.extraSources.has(key), false)
+  assert.equal(topics.has(topic), false)
+})
 
 // A follow sent while an unfollow of the same channel cleans up waits for that cleanup. Side by
 // side, the follow made a new record and joined the topic, and the unfollow's last

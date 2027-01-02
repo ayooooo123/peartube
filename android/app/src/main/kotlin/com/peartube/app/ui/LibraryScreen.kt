@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -324,34 +323,18 @@ fun LibraryScreen(
 }
 
 @Composable
-private fun QuietFilterPill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .height(30.dp)
-            .clip(PillShape)
-            .background(CardElevated)
-            .then(
-                if (selected) Modifier.border(0.75.dp, Pearl.copy(alpha = 0.45f), PillShape)
-                else Modifier,
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        Text(
-            text = label,
-            color = if (selected) Ink else Dim,
-            fontSize = 11.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1,
-        )
-    }
-}
+private fun QuietFilterPill(label: String, selected: Boolean, onClick: () -> Unit) =
+    FilterPillChip(
+        label = label,
+        selected = selected,
+        onClick = onClick,
+        selectedBg = CardElevated,
+        selectedBorderColor = Pearl.copy(alpha = 0.45f),
+        fontSize = 11.sp,
+        horizontalPadding = 11.dp,
+        verticalPadding = 0.dp,
+        fixedHeight = 30.dp,
+    )
 
 /**
  * Shared 2:3 cinema poster card used across Home, Library shelves, and Library grids.

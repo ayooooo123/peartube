@@ -1,7 +1,6 @@
 package com.peartube.app.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -461,35 +460,5 @@ internal fun ProvenanceBottomSheet(
 }
 
 @Composable
-private fun ProvenanceSheetRow(
-    label: String,
-    value: String,
-    valueColor: Color = Ink,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            color = Dim,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-        )
-        Spacer(Modifier.width(12.dp))
-        Text(
-            text = value,
-            color = valueColor,
-            style = TextStyle(
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFeatureSettings = "tnum",
-            ),
-            textAlign = TextAlign.End,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-    }
-}
+private fun ProvenanceSheetRow(label: String, value: String, valueColor: Color = Ink) =
+    DetailInfoRow(label = label, value = value, valueColor = valueColor, tabularNums = true)

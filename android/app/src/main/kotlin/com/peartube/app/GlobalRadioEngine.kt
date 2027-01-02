@@ -74,13 +74,7 @@ data class TasteProfile(
     val likedTrackSignatures: Set<String>,
     val recentTrackSignatures: Set<String>,
     val knownVideoIds: Set<String>,
-) {
-    val knownTrackSignatures: Set<String>
-        get() = libraryTrackSignatures + likedTrackSignatures + recentTrackSignatures
-
-    val hasPersonalSignals: Boolean
-        get() = topArtists.isNotEmpty() || songSeeds.isNotEmpty()
-}
+)
 
 data class RadioCandidate(
     val suggestion: RadioTrackSuggestion,

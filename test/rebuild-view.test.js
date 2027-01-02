@@ -14,6 +14,7 @@ import b4a from 'b4a'
 import { createNode } from '../src/index.js'
 import { makeApply } from '../src/apply.js'
 import { deriveIdentity, deriveIdentityFromSeed } from '../src/mnemonic.js'
+import { until } from './helpers/common.mjs'
 
 // The column family src/node/local-db.js mounts on the node's RocksDB; openers must list it.
 const LOCAL_DB_CF = 'peartube/local-db'
@@ -29,16 +30,6 @@ const announce = (id, title) => ({
   blobs: zero,
   blob: { blockOffset: 0, blockLength: 1, byteOffset: 0, byteLength: 1 }
 })
-
-async function until(fn, ms = 120000) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error('timed out')
-    await new Promise((resolve) => setTimeout(resolve, 250))
-  }
-}
 
 // The relays' historical apply: grants take effect for the batch at hand, but no `writer/` record is ever
 // written, so a granted writer's later announces are ignored and the view diverges from a fresh replay.

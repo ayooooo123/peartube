@@ -4,11 +4,8 @@ import android.app.Application
 import android.os.Looper
 import com.peartube.shared.EngineBridge
 import com.peartube.shared.WorkerException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.After
@@ -20,14 +17,11 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.RuntimeEnvironment
-import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.Continuation
@@ -157,57 +151,11 @@ class AccountAlbumArtSyncModelTest {
         }
     }
 
-    /** Runs [block] with a new model whose art cache is [artDir], then shuts the model down. */
-    private fun withModel(artDir: ArtDir, block: (AppModel) -> Unit) {
-        val model = AppModel(RuntimeEnvironment.getApplication())
+    private fun withModel(artDir: ArtDir, block: (AppModel) -> Unit) = withTestModel { model ->
         ExternalImageCache.setDiskDirectoryForTesting(artDir)
         artDir.writers.clear()
-        var failure: Throwable? = null
-        try {
-            block(model)
-        } catch (t: Throwable) {
-            failure = t
-            throw t
-        } finally {
-            // A cleanup failure must not hide the test's own failure.
-            try {
-                shutDown(model)
-            } catch (t: Throwable) {
-                failure?.addSuppressed(t) ?: throw t
-            }
-        }
+        block(model)
     }
-
-    /**
-     * onCleared() leaves the scopes and the worklet thread that AppModel, Worker and EngineBridge own. This
-     * ends each of them and checks that each one ended within a bound. Shared dispatchers stay untouched.
-     */
-    private fun shutDown(model: AppModel) {
-        model.onCleared()
-        val worker = model.worker
-        val bridge = privateField(worker, "bridge")
-        val jobs = listOf(
-            "AppModel.scope" to (privateField(model, "scope") as CoroutineScope).coroutineContext.job,
-            "Worker.scope" to (privateField(worker, "scope") as CoroutineScope).coroutineContext.job,
-            "EngineBridge.writerScope" to (privateField(bridge, "writerScope") as CoroutineScope).coroutineContext.job,
-        )
-        jobs.forEach { it.second.cancel() }
-        val lifecycle = privateField(worker, "lifecycle") as ExecutorCoroutineDispatcher
-        lifecycle.close()
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
-        while (jobs.any { !it.second.isCompleted } && System.nanoTime() < deadline) {
-            shadowOf(Looper.getMainLooper()).idle() // children on Dispatchers.Main finish cancelling here
-            Thread.sleep(10)
-        }
-        jobs.forEach { (name, job) -> assertTrue("$name ended", job.isCompleted) }
-        assertTrue(
-            "the Worker.lifecycle thread ended",
-            (lifecycle.executor as ExecutorService).awaitTermination(10, TimeUnit.SECONDS),
-        )
-    }
-
-    private fun privateField(owner: Any, name: String): Any =
-        owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)!!
 
     private companion object {
         const val ART_A = "https://coverartarchive.org/release/a/front-500.jpg"

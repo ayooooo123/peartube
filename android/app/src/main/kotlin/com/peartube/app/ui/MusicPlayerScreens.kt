@@ -332,6 +332,12 @@ fun MiniPlayerDock(
     val dragX = remember { Animatable(0f) }
     val dragY = remember { Animatable(0f) }
 
+    fun resetMiniDrag(includeY: Boolean = true) {
+        val spec = spring<Float>(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMediumLow)
+        scope.launch { dragX.animateTo(0f, spec) }
+        if (includeY) scope.launch { dragY.animateTo(0f, spec) }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -374,47 +380,9 @@ fun MiniPlayerDock(
                                     model.music.previous()
                                 }
                             }
-                            scope.launch {
-                                dragX.animateTo(
-                                    targetValue = 0f,
-                                    animationSpec = spring(
-                                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                                        stiffness = Spring.StiffnessMediumLow,
-                                    ),
-                                )
-                            }
-                            if (!dismissed) {
-                                scope.launch {
-                                    dragY.animateTo(
-                                        targetValue = 0f,
-                                        animationSpec = spring(
-                                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                                            stiffness = Spring.StiffnessMediumLow,
-                                        ),
-                                    )
-                                }
-                            }
+                            resetMiniDrag(includeY = !dismissed)
                         },
-                        onDragCancel = {
-                            scope.launch {
-                                dragX.animateTo(
-                                    targetValue = 0f,
-                                    animationSpec = spring(
-                                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                                        stiffness = Spring.StiffnessMediumLow,
-                                    ),
-                                )
-                            }
-                            scope.launch {
-                                dragY.animateTo(
-                                    targetValue = 0f,
-                                    animationSpec = spring(
-                                        dampingRatio = Spring.DampingRatioMediumBouncy,
-                                        stiffness = Spring.StiffnessMediumLow,
-                                    ),
-                                )
-                            }
-                        },
+                        onDragCancel = { resetMiniDrag() },
                     ) { change, dragAmount ->
                         totalX += dragAmount.x
                         totalY += dragAmount.y
@@ -647,61 +615,54 @@ fun MusicPlayerFullScreen(
             latestOnOpenFractionChanged(1f - (clamped / fullHeightPx).coerceIn(0f, 1f))
         }
 
-        fun animateOpen() {
+        fun animateSheetTo(target: Float, stiffness: Float, initialVelocity: Float = 0f, onEnd: (() -> Unit)? = null) {
             sheetAnimJob?.cancel()
             sheetAnimJob = scope.launch {
                 animate(
                     initialValue = sheetOffsetPx.floatValue,
-                    targetValue = 0f,
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = 420f,
-                    ),
-                ) { value, _ ->
-                    setSheetOffset(value)
-                }
+                    targetValue = target,
+                    initialVelocity = initialVelocity,
+                    animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = stiffness),
+                ) { value, _ -> setSheetOffset(value) }
+                onEnd?.invoke()
             }
         }
+
+        fun animateOpen() = animateSheetTo(0f, stiffness = 420f)
 
         fun animateDismiss(velocityY: Float = 0f) {
             if (dismissing) return
             dismissing = true
-            sheetAnimJob?.cancel()
-            sheetAnimJob = scope.launch {
-                val start = sheetOffsetPx.floatValue
-                animate(
-                    initialValue = start,
-                    targetValue = fullHeightPx,
-                    initialVelocity = velocityY.coerceAtLeast(0f),
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = 520f,
-                    ),
-                ) { value, _ ->
-                    setSheetOffset(value)
-                }
+            animateSheetTo(fullHeightPx, stiffness = 520f, initialVelocity = velocityY.coerceAtLeast(0f)) {
                 latestOnOpenFractionChanged(0f)
                 latestOnClose()
             }
         }
 
         fun animateSnapBack(velocityY: Float = 0f) {
-            if (dismissing) return
-            sheetAnimJob?.cancel()
-            sheetAnimJob = scope.launch {
+            if (!dismissing) animateSheetTo(0f, stiffness = 500f, initialVelocity = velocityY.coerceAtMost(0f))
+        }
+
+        fun snapArtworkBack() {
+            artworkAnimJob?.cancel()
+            artworkAnimJob = scope.launch {
                 animate(
-                    initialValue = sheetOffsetPx.floatValue,
+                    initialValue = artworkDragPx.floatValue,
                     targetValue = 0f,
-                    initialVelocity = velocityY.coerceAtMost(0f),
-                    animationSpec = spring(
-                        dampingRatio = Spring.DampingRatioNoBouncy,
-                        stiffness = 500f,
-                    ),
-                ) { value, _ ->
-                    setSheetOffset(value)
-                }
+                    animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 460f),
+                ) { value, _ -> artworkDragPx.floatValue = value }
             }
         }
+
+        val sheetSlideModifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                val y = sheetOffsetPx.floatValue.coerceIn(0f, fullHeightPx)
+                translationY = y
+                shape = SheetTopRoundedShape
+                clip = y > 0.5f
+            }
+            .background(Bg)
 
         fun finishSheetDrag(velocityY: Float) {
             if (dismissing) return
@@ -808,15 +769,7 @@ fun MusicPlayerFullScreen(
         ) {
             if (track == null) {
                 Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            val y = sheetOffsetPx.floatValue.coerceIn(0f, fullHeightPx)
-                            translationY = y
-                            shape = SheetTopRoundedShape
-                            clip = y > 0.5f
-                        }
-                        .background(Bg)
+                    modifier = sheetSlideModifier
                         .statusBarsPadding()
                         .navigationBarsPadding(),
                 ) {
@@ -893,17 +846,7 @@ fun MusicPlayerFullScreen(
                 } else onOpenAlbum(track.albumKey)
             }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        val y = sheetOffsetPx.floatValue.coerceIn(0f, fullHeightPx)
-                        translationY = y
-                        shape = SheetTopRoundedShape
-                        clip = y > 0.5f
-                    }
-                    .background(Bg),
-            ) {
+            Box(modifier = sheetSlideModifier) {
                 // On short screens or with large text, scroll rather than clipping the controls.
                 val stageSize = (this@BoxWithConstraints.maxHeight - 410.dp).coerceIn(160.dp, 460.dp)
                 Column(
@@ -962,35 +905,9 @@ fun MusicPlayerFullScreen(
                                                         model.music.previous()
                                                     }
                                                 }
-                                                artworkAnimJob?.cancel()
-                                                artworkAnimJob = scope.launch {
-                                                    animate(
-                                                        initialValue = artworkDragPx.floatValue,
-                                                        targetValue = 0f,
-                                                        animationSpec = spring(
-                                                            dampingRatio = Spring.DampingRatioNoBouncy,
-                                                            stiffness = 460f,
-                                                        ),
-                                                    ) { value, _ ->
-                                                        artworkDragPx.floatValue = value
-                                                    }
-                                                }
+                                                snapArtworkBack()
                                             },
-                                            onDragCancel = {
-                                                artworkAnimJob?.cancel()
-                                                artworkAnimJob = scope.launch {
-                                                    animate(
-                                                        initialValue = artworkDragPx.floatValue,
-                                                        targetValue = 0f,
-                                                        animationSpec = spring(
-                                                            dampingRatio = Spring.DampingRatioNoBouncy,
-                                                            stiffness = 460f,
-                                                        ),
-                                                    ) { value, _ ->
-                                                        artworkDragPx.floatValue = value
-                                                    }
-                                                }
-                                            },
+                                            onDragCancel = { snapArtworkBack() },
                                             onHorizontalDrag = { change, dragAmount ->
                                                 if (dismissing || sheetOffsetPx.floatValue > 0f) return@detectHorizontalDragGestures
                                                 change.consume()
@@ -1483,35 +1400,8 @@ private fun SongDetails(track: TrackItem, details: TrackAudioDetails) {
 }
 
 @Composable
-private fun TrackInfoRow(
-    label: String,
-    value: String,
-    valueColor: Color = Ink,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            color = Dim,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
-        )
-        Spacer(Modifier.width(12.dp))
-        Text(
-            text = value,
-            color = valueColor,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            textAlign = TextAlign.End,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-    }
-}
+private fun TrackInfoRow(label: String, value: String, valueColor: Color = Ink) =
+    DetailInfoRow(label = label, value = value, valueColor = valueColor)
 
 @Composable
 private fun NowPlayingStageArtwork(

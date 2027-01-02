@@ -33,6 +33,7 @@ import {
   verifyPeerArtPayload
 } from './meta-peer-wire.js'
 import { createPeerSegmentsHelpers } from './meta-segments-store.js'
+import { logger } from '#logger'
 
 export {
   KIND_ART,
@@ -107,7 +108,7 @@ export function createMetaPeerMesh({
     try {
       state.resMsg.send(encodeMetaRes(fields))
     } catch (err) {
-      void err
+      logger.debug('meta-peer sendRes failed:', err?.message || err)
     }
   }
 
@@ -190,7 +191,7 @@ export function createMetaPeerMesh({
       return
     }
     work.catch((err) => {
-      void err
+      logger.debug('meta-peer handleReq failed:', err?.message || err)
       sendRes(state, { reqId: req.reqId, status: STATUS_NOT_FOUND })
     })
   }
@@ -260,22 +261,25 @@ export function createMetaPeerMesh({
     try {
       ch.open()
     } catch (err) {
-      void err
+      logger.debug('meta-peer channel open failed:', err?.message || err)
       finishChannel(state)
       return null
     }
     return state
   }
 
+  function muxFor(conn) {
+    try {
+      return Hypercore.getProtocolMuxer(conn)
+    } catch (err) {
+      logger.debug('meta-peer getProtocolMuxer failed:', err?.message || err)
+      return null
+    }
+  }
+
   function pair(conn) {
     if (closed || !conn || conn.destroyed || paired.has(conn)) return
-    let mux = null
-    try {
-      mux = Hypercore.getProtocolMuxer(conn)
-    } catch (err) {
-      void err
-      return
-    }
+    const mux = muxFor(conn)
     if (!mux) return
     paired.set(conn, mux)
     mux.pair({ protocol: META_QUERY_PROTOCOL }, (id) => {
@@ -295,15 +299,7 @@ export function createMetaPeerMesh({
     if (closed || conn.destroyed) return Promise.resolve(null)
     let state = channels.get(conn)
     if (!state || state.closed) {
-      let mux = paired.get(conn)
-      if (!mux) {
-        try {
-          mux = Hypercore.getProtocolMuxer(conn)
-        } catch (err) {
-          void err
-          return Promise.resolve(null)
-        }
-      }
+      const mux = paired.get(conn) || muxFor(conn)
       state = mux ? attachChannel(conn, mux) : null
     }
     if (!state || state.closed) return Promise.resolve(null)
@@ -341,7 +337,7 @@ export function createMetaPeerMesh({
       try {
         state.reqMsg.send(encodeMetaReq(reqId, kind, key))
       } catch (err) {
-        void err
+        logger.debug('meta-peer requestPeer send failed:', err?.message || err)
         state.pending.delete(reqId)
         clearTimeout(timer)
         resolve(null)
@@ -373,7 +369,7 @@ export function createMetaPeerMesh({
             doneOne(res && res.status === STATUS_OK ? validate(res, peerHex) : null)
           },
           (err) => {
-            void err
+            logger.debug('meta-peer queryWave peer failed:', err?.message || err)
             doneOne(null)
           }
         )
@@ -439,7 +435,7 @@ export function createMetaPeerMesh({
         counters.peerHits++
         return { ...out }
       } catch (err) {
-        void err
+        logger.debug('meta-peer decode record failed:', err?.message || err)
         counters.rejectedCorrupt++
         return null
       }
@@ -489,7 +485,7 @@ export function createMetaPeerMesh({
       try {
         mux.unpair({ protocol: META_QUERY_PROTOCOL })
       } catch (err) {
-        void err
+        logger.debug('meta-peer mux.unpair failed:', err?.message || err)
       }
     }
     paired.clear()
@@ -497,7 +493,7 @@ export function createMetaPeerMesh({
       try {
         st.channel.close()
       } catch (err) {
-        void err
+        logger.debug('meta-peer channel close failed:', err?.message || err)
       }
       finishChannel(st)
     }

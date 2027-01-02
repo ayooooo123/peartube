@@ -1,8 +1,6 @@
 package com.peartube.app.ui
 
 import android.app.Application
-import android.graphics.Bitmap
-import android.graphics.Canvas
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -46,9 +44,6 @@ import com.peartube.app.Status
 import com.peartube.app.StorageBreakdown
 import com.peartube.app.StorageDirUsage
 import com.peartube.app.TrackItem
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
-import kotlinx.coroutines.cancel
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -91,15 +86,7 @@ class RoomsCaptureTest {
         models.forEach(::release)
     }
 
-    // AppModel.onCleared only unregisters the receiver; release the worker as in LanTvDiscoveryModelTest.
-    private fun release(model: AppModel) {
-        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
-        model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
-    }
+    private fun release(model: AppModel) = releaseUiModel(model)
 
     private fun newActivity() {
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
@@ -138,13 +125,7 @@ class RoomsCaptureTest {
     }
 
     private fun capture(name: String) {
-        rule.waitForIdle()
-        val window = activity.window.decorView
-        val image = Bitmap.createBitmap(window.width, window.height, Bitmap.Config.ARGB_8888)
-        rule.runOnIdle { window.draw(Canvas(image)) }
-        File("build/rooms").apply { mkdirs() }.resolve("$name.png").outputStream().use {
-            image.compress(Bitmap.CompressFormat.PNG, 100, it)
-        }
+        rule.captureWindowPng(activity.window.decorView, "build/rooms", "$name.png")
         assertClaimsSettled(name)
     }
 

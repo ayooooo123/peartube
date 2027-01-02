@@ -6,6 +6,7 @@ import { createServer, request as httpRequest } from 'node:http'
 import hypercoreCrypto from 'hypercore-crypto'
 import b4a from 'b4a'
 import { safeEqual } from './protocol.js'
+import { logger } from '#logger'
 
 const FORWARD_HEADERS = ['content-type', 'content-length', 'content-range', 'accept-ranges']
 
@@ -151,12 +152,16 @@ export function createCastStreamRelay() {
       active = null
       const opening = listening
       listening = null
-      const srv = await opening?.catch(() => null)
+      const srv = await opening?.catch((err) => {
+        logger.debug('cast-relay close listen error:', err?.message || err)
+        return null
+      })
       if (!srv) return
       await new Promise((resolve) => {
         try {
           srv.close(() => resolve())
-        } catch {
+        } catch (err) {
+          logger.debug('cast-relay close failed:', err?.message || err)
           resolve()
         }
       })

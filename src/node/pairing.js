@@ -1,9 +1,6 @@
-// Keet-style blind-pairing node subsystem (peartube/pair/v1):
-// Inviter hosts a 5-minute ephemeral invite with explicit owner approval + 4-digit SAS check code;
-// Candidate connects over LAN/Hyperswarm, displays the same SAS code, receives the encrypted owner vault,
-// and immediately claims ownership.
 import b4a from 'b4a'
 import { randomUUID } from 'node:crypto'
+import { logger } from '#logger'
 import { PAIR } from '../../spec/protocols.js'
 import { serveChannel } from '../control-channel.js'
 import { bufEqual } from '../crypto-primitives.js'
@@ -13,16 +10,27 @@ import {
   computePairRequestMac,
   computePairSasCode,
   createPairInvite,
-  derivePairKeys,
-  derivePairSessionKey,
-  encryptPairPayload
+  derivePairKeys
 } from '../pairing.js'
 import { createCandidateHost } from './pair-candidate-host.js'
 import { createCandidateDialer } from './pair-candidate-dialer.js'
-import { zeroizeBuf } from './pair-transport.js'
+import {
+  destroyTopicSession,
+  encryptOwnerVaultPayload,
+  lanEndpointFor,
+  trackUnpair,
+  unpairConnections,
+  zeroizeBuf
+} from './pair-transport.js'
 import { runPairJoin } from './pair-v1-join.js'
 
 const ZERO_NONCE = b4a.alloc(24)
+const rejectPair = (error) => ({
+  approved: false,
+  nonce: ZERO_NONCE,
+  ciphertext: b4a.alloc(0),
+  error
+})
 
 export function createDevicePairing(
   ctx,
@@ -33,36 +41,29 @@ export function createDevicePairing(
     inWriterOrder = (fn) => fn()
   } = {}
 ) {
-  let active = null // { sessionId, inviteSecret, inviteAuthKey, inviteEncKey, pairTopic, topicSession, uri, code, expiresAt, deviceName, timer, pending }
-  // Each live pairJoin attempt's verification code ({ sasCode, deviceName, startedAt } or null),
-  // in start order. Attempts run side by side (a retry with another code while the first still
-  // looks for its inviter): the device shows the newest attempt's code, so a late answer of an
-  // older one neither replaces it nor clears it.
+  let active = null
   const joinCodes = new Map()
   let joinAttempts = 0
   let lastEvent = null
   const changeListeners = new Set()
   const eventListeners = new Set()
-  const unpairFns = new Map() // conn -> unpair
+  const unpairFns = new Map()
 
-  function emitEvent(ev) {
-    lastEvent = { ...ev, at: Date.now() }
-    for (const fn of eventListeners) {
+  const callListeners = (set, arg, label) => {
+    for (const fn of set) {
       try {
-        fn(lastEvent)
-        // ast-grep-ignore: js-no-empty-catch -- listener errors must not disrupt pairing
-      } catch {}
+        fn(arg)
+      } catch (err) {
+        logger.debug(`pair ${label} listener error:`, err?.message || err)
+      }
     }
   }
-
+  function emitEvent(ev) {
+    lastEvent = { ...ev, at: Date.now() }
+    callListeners(eventListeners, lastEvent, 'event')
+  }
   function notify() {
-    const snap = status()
-    for (const fn of changeListeners) {
-      try {
-        fn(snap)
-        // ast-grep-ignore: js-no-empty-catch -- listener errors must not disrupt pairing
-      } catch {}
-    }
+    callListeners(changeListeners, status(), 'change')
     ctx.update()
   }
 
@@ -78,14 +79,7 @@ export function createDevicePairing(
   function status() {
     const hostSt = candHost.status()
     const acceptSt = candDialer.status()
-    if (hostSt) {
-      return {
-        ...hostSt,
-        joining: shownJoining(),
-        accepting: acceptSt,
-        lastEvent
-      }
-    }
+    if (hostSt) return { ...hostSt, joining: shownJoining(), accepting: acceptSt, lastEvent }
     return {
       active: Boolean(active),
       mode: active ? 'inviter' : '',
@@ -119,20 +113,14 @@ export function createDevicePairing(
     if (!cur) return
     active = null
     clearTimeout(cur.timer)
-    for (const unpair of unpairFns.values()) {
-      try {
-        unpair()
-        // ast-grep-ignore: js-no-empty-catch -- connection may already be closed when ending pairing
-      } catch {}
-    }
-    unpairFns.clear()
+    unpairConnections(unpairFns)
     if (cur.pending) {
       const resolve = cur.pending.resolve
       cur.pending = null
-      resolve({ approved: false, nonce: ZERO_NONCE, ciphertext: b4a.alloc(0), error: denyReason })
+      resolve(rejectPair(denyReason))
     }
     if (cur.pairTopic) ctx.net.leaveLanTopic('pair:host')
-    if (cur.topicSession && !ctx.life.closing) cur.topicSession.destroy?.().catch(() => {})
+    destroyTopicSession(ctx, cur.topicSession, 'pair:host')
     zeroizeBuf(cur.inviteSecret)
     zeroizeBuf(cur.inviteAuthKey)
     zeroizeBuf(cur.inviteEncKey)
@@ -148,33 +136,16 @@ export function createDevicePairing(
         if (active?.pending?.conn !== conn) return
         const p = active.pending
         active.pending = null
-        p.resolve({
-          approved: false,
-          nonce: ZERO_NONCE,
-          ciphertext: b4a.alloc(0),
-          error: 'Pairing connection closed'
-        })
+        p.resolve(rejectPair('Pairing connection closed'))
         notify()
       },
       handlers: {
         async request(req, control) {
           const cur = active
-          if (!cur || cur.consumed || Date.now() > cur.expiresAt) {
-            return {
-              approved: false,
-              nonce: ZERO_NONCE,
-              ciphertext: b4a.alloc(0),
-              error: 'Pairing session expired or inactive'
-            }
-          }
-          if (!conn.remotePublicKey || !bufEqual(req.sessionId, cur.sessionId)) {
-            return {
-              approved: false,
-              nonce: ZERO_NONCE,
-              ciphertext: b4a.alloc(0),
-              error: 'Invalid pairing session'
-            }
-          }
+          if (!cur || cur.consumed || Date.now() > cur.expiresAt)
+            return rejectPair('Pairing session expired or inactive')
+          if (!conn.remotePublicKey || !bufEqual(req.sessionId, cur.sessionId))
+            return rejectPair('Invalid pairing session')
           const deviceName = cleanName(req.deviceName, 'New Device')
           const expectedMac = computePairRequestMac(cur.inviteAuthKey, {
             sessionId: cur.sessionId,
@@ -183,14 +154,7 @@ export function createDevicePairing(
             nonceC: req.nonceC,
             deviceName
           })
-          if (!bufEqual(expectedMac, req.mac)) {
-            return {
-              approved: false,
-              nonce: ZERO_NONCE,
-              ciphertext: b4a.alloc(0),
-              error: 'Pairing authentication failed'
-            }
-          }
+          if (!bufEqual(expectedMac, req.mac)) return rejectPair('Pairing authentication failed')
           if (cur.pending) {
             const p = cur.pending
             const stale =
@@ -198,21 +162,9 @@ export function createDevicePairing(
               p.conn.destroyed ||
               p.conn.destroying ||
               bufEqual(p.candidatePub, conn.remotePublicKey)
-            if (!stale) {
-              return {
-                approved: false,
-                nonce: ZERO_NONCE,
-                ciphertext: b4a.alloc(0),
-                error: 'Another device is already waiting for approval'
-              }
-            }
+            if (!stale) return rejectPair('Another device is already waiting for approval')
             cur.pending = null
-            p.resolve({
-              approved: false,
-              nonce: ZERO_NONCE,
-              ciphertext: b4a.alloc(0),
-              error: 'Pairing connection replaced'
-            })
+            p.resolve(rejectPair('Pairing connection replaced'))
           }
           const sasCode = computePairSasCode(cur.inviteAuthKey, {
             sessionId: cur.sessionId,
@@ -228,12 +180,7 @@ export function createDevicePairing(
                 active.pending = null
                 notify()
               }
-              resolve({
-                approved: false,
-                nonce: ZERO_NONCE,
-                ciphertext: b4a.alloc(0),
-                error: 'Approval timed out'
-              })
+              resolve(rejectPair('Approval timed out'))
             }, remaining)
             reqTimer.unref?.()
             cur.pending = {
@@ -257,10 +204,7 @@ export function createDevicePairing(
         }
       }
     })
-    unpairFns.set(conn, unpair)
-    conn.once('close', () => {
-      if (unpairFns.get(conn) === unpair) unpairFns.delete(conn)
-    })
+    trackUnpair(unpairFns, conn, unpair)
   }
 
   ctx.net.connListeners.add(servePairOnConn)
@@ -277,24 +221,15 @@ export function createDevicePairing(
       endActive('Replaced by a candidate pairing session')
       return candHost.start({ ttlMs, revealTimeoutMs, deviceName, verifyLink })
     }
-    if (ctx.identity.isVaultLocked()) {
-      throw new Error('Unlock your vault before adding a device')
-    }
+    if (ctx.identity.isVaultLocked()) throw new Error('Unlock your vault before adding a device')
     const idVault = ctx.identity.idVault || ctx.identity.ensureVault?.()
-    if (!idVault) {
-      throw new Error('Unlock your vault before adding a device')
-    }
+    if (!idVault) throw new Error('Unlock your vault before adding a device')
     candHost.cancel('replaced')
     endActive('Replaced by a new pairing session')
     const boundedTtl = Math.min(Math.max(15_000, Number(ttlMs) || PAIR_DEFAULT_TTL_MS), 15 * 60_000)
-    const lanEp =
-      ctx.net.lan?.port && ctx.net.lan?.host
-        ? { host: ctx.net.lan.host, port: ctx.net.lan.port }
-        : null
     const invite = createPairInvite({
       peerKey: b4a.toString(ctx.net.swarm.keyPair.publicKey, 'hex'),
-      lanHost: lanEp?.host || '',
-      lanPort: lanEp?.port || 0
+      ...lanEndpointFor(ctx)
     })
     const keys = derivePairKeys(invite.inviteSecret)
     const expiresAt = Date.now() + boundedTtl
@@ -322,39 +257,20 @@ export function createDevicePairing(
   }
 
   async function approve(requestId) {
-    if (!active?.pending && candDialer.hasAccepting()) {
-      return candDialer.approve(requestId)
-    }
+    if (!active?.pending && candDialer.hasAccepting()) return candDialer.approve(requestId)
     const cur = active
     const req = cur?.pending
-    if (!cur || !req || (requestId && req.requestId !== requestId)) {
+    if (!cur || !req || (requestId && req.requestId !== requestId))
       throw new Error('No matching pairing request waiting for approval')
-    }
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) {
-      throw new Error('Vault is locked')
-    }
-    const idVault = ctx.identity.idVault
-    const sessionKey = derivePairSessionKey(cur.inviteEncKey, {
+    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
+    const { accountChannelKey, encrypted } = encryptOwnerVaultPayload(ctx, {
+      inviteEncKey: cur.inviteEncKey,
       sessionId: cur.sessionId,
       candidatePub: req.candidatePub,
-      nonceC: req.nonceC
+      nonceC: req.nonceC,
+      inviterName: cur.deviceName
     })
-    const accountChannelKey = idVault.channelKey || ctx.channel?.primaryKey || ''
-    let encrypted
-    try {
-      encrypted = encryptPairPayload(sessionKey, {
-        masterSeed: idVault.masterSeedHex(),
-        channelKey: accountChannelKey,
-        accountKey: idVault.accountKey,
-        inviterName: cur.deviceName
-      })
-    } finally {
-      zeroizeBuf(sessionKey)
-    }
-    // The request is this approve's from here, before its first await: a cancel, a vault lock, a
-    // close or the request's timer sent behind it no longer deny it, so the device is approved
-    // exactly when its writer is granted and this approve says so. The single-use invite takes no
-    // other request while the grant runs.
+    // Claim the pending request before the first await so a concurrent cancel/timeout cannot deny it.
     cur.pending = null
     cur.consumed = true
     req.stopTimer()
@@ -365,15 +281,13 @@ export function createDevicePairing(
       !/^0+$/.test(req.channelWriterKeyHex) &&
       req.channelWriterKeyHex !== ctx.channel.primaryKey
     ) {
-      // A writer change, in the node's order of them: a rename of this writer reads its role
-      // after this grant, or writes before it.
       await inWriterOrder(() =>
         ctx.channel.grantWriter(req.channelWriterKeyHex, {
           role: 'owner',
           alias: req.deviceName,
           indexer: true
         })
-      ).catch(() => {})
+      ).catch((err) => logger.debug('pair approve grantWriter failed:', err?.message || err))
     }
     req.resolve({
       approved: true,
@@ -381,29 +295,19 @@ export function createDevicePairing(
       ciphertext: encrypted.ciphertext,
       error: ''
     })
-    // An end that ran during the grant ended this session already; a session started since is not
-    // this approve's to end.
     if (active === cur) endActive('Pairing completed')
     return { approved: true, deviceName: req.deviceName, sasCode: req.sasCode }
   }
 
   function deny(requestId, reason = 'denied') {
-    if (!active?.pending && candDialer.hasAccepting()) {
-      return candDialer.deny(requestId, reason)
-    }
+    if (!active?.pending && candDialer.hasAccepting()) return candDialer.deny(requestId, reason)
     const cur = active
     const req = cur?.pending
-    if (!cur || !req || (requestId && req.requestId !== requestId)) {
+    if (!cur || !req || (requestId && req.requestId !== requestId))
       throw new Error('No matching pairing request waiting for approval')
-    }
     const resolve = req.resolve
     cur.pending = null
-    resolve({
-      approved: false,
-      nonce: ZERO_NONCE,
-      ciphertext: b4a.alloc(0),
-      error: 'Pairing denied by device owner'
-    })
+    resolve(rejectPair('Pairing denied by device owner'))
     notify()
     return { denied: true, deviceName: req.deviceName }
   }

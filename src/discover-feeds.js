@@ -1,4 +1,3 @@
-// Pure parsers and normalizers for creator discovery (YouTube Atom RSS, SoundCloud tracks, Rumble HTML/RSS).
 import { createHash } from 'node:crypto'
 import { BROWSER_UA } from './external/http-client.js'
 import b4a from 'b4a'
@@ -13,21 +12,129 @@ export const BROWSER_HEADERS = {
   accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
 }
 
-const CLIENT_ID_PATTERNS = [
-  /client_id\s*[:=]\s*["']([A-Za-z0-9_-]{16,64})["']/,
-  /client_id=([A-Za-z0-9_-]{16,64})/
-]
-
+export const httpError = (msg, status) => Object.assign(new Error(msg), { status })
 export const sha256Hex = (s) => createHash('sha256').update(String(s)).digest('hex')
 export function asText(body) {
   if (typeof body === 'string') return body
   return body ? b4a.toString(body, 'utf8') : ''
+}
+export function safeJson(body) {
+  try {
+    return JSON.parse(asText(body))
+  } catch {
+    return null
+  }
+}
+export function textRuns(node) {
+  if (!node) return ''
+  if (typeof node.simpleText === 'string') return node.simpleText
+  if (Array.isArray(node.runs)) return node.runs.map((r) => r?.text || '').join('')
+  return ''
+}
+export function parseClockToSec(raw) {
+  const parts = String(raw || '')
+    .trim()
+    .split(':')
+    .map(Number)
+  if (parts.length < 2 || parts.length > 3 || parts.some((n) => !Number.isFinite(n) || n < 0))
+    return null
+  return parts.reduce((acc, n) => acc * 60 + n, 0)
+}
+export function fixUrl(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  return s.startsWith('//') ? `https:${s}` : s
+}
+export function parseCompactCount(raw) {
+  const token =
+    String(raw || '')
+      .trim()
+      .split(/\s+/)[0] || ''
+  const clean = token.replace(/,/g, '')
+  const m = /^(\d+(?:\.\d+)?)([KMB])?$/i.exec(clean)
+  if (!m) return null
+  const mult = m[2] ? { k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] || 1 : 1
+  return Math.round(Number(m[1]) * mult)
 }
 export const normText = (s) =>
   String(s || '')
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .trim()
+
+export function parseYoutubeLockup(lm, registerThumb, creator = null) {
+  if (!lm || (lm.contentType && lm.contentType !== 'LOCKUP_CONTENT_TYPE_VIDEO')) return null
+  const vid = String(lm.contentId || '').trim()
+  if (!YT_VIDEO_ID.test(vid)) return null
+  const meta = lm.metadata?.lockupMetadataViewModel
+  const title =
+    String(meta?.title?.content || '')
+      .trim()
+      .slice(0, 300) || vid
+  const sources = lm.contentImage?.thumbnailViewModel?.image?.sources || []
+  const rawThumb = fixUrl(
+    sources[sources.length - 1]?.url || `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`
+  )
+  let durText = '',
+    isLive = false,
+    viewsText = '',
+    publishedText = ''
+  for (const ov of lm.contentImage?.thumbnailViewModel?.overlays || []) {
+    const badges =
+      ov?.thumbnailBottomOverlayViewModel?.badges ||
+      ov?.thumbnailOverlayBadgeViewModel?.thumbnailBadges ||
+      []
+    for (const b of badges) {
+      const t = String(b?.thumbnailBadgeViewModel?.text || '').trim()
+      if (!durText && /^\d{1,2}:\d{2}(:\d{2})?$/.test(t)) durText = t
+      if (/^live$/i.test(t)) isLive = true
+    }
+  }
+  const rows = meta?.metadata?.contentMetadataViewModel?.metadataRows || []
+  for (const row of rows) {
+    for (const part of row?.metadataParts || []) {
+      const txt = String(part?.text?.content || '').trim()
+      if (!viewsText && /view|watching/i.test(txt)) {
+        viewsText = txt
+        if (/watching/i.test(txt)) isLive = true
+      } else if (!publishedText && /ago|streamed|premiered|scheduled/i.test(txt))
+        publishedText = txt
+    }
+  }
+  const url = `https://www.youtube.com/watch?v=${vid}`
+  const base = {
+    id: `youtube:${vid}`,
+    source: 'youtube',
+    kind: 'video',
+    itemId: vid,
+    title,
+    creatorId: creator?.id || '',
+    creatorName:
+      creator?.name ||
+      String(rows[0]?.metadataParts?.[0]?.text?.content || 'YouTube')
+        .trim()
+        .slice(0, 120),
+    creatorUrl: creator?.url || url,
+    url,
+    thumbnail: registerThumb ? registerThumb(rawThumb) : '',
+    duration: parseClockToSec(durText),
+    publishedAt: 0,
+    acquireId: acquireIdFor('youtube', url),
+    audioOnly: false,
+    music: null,
+    inLibrary: false
+  }
+  if (!creator) return base
+  const parsedCount = parseCompactCount(viewsText)
+  return {
+    ...base,
+    publishedText,
+    viewCount: isLive ? null : parsedCount,
+    viewsText,
+    isLive,
+    watchingNow: isLive ? parsedCount : null
+  }
+}
 
 export function decodeEntities(raw) {
   return String(raw || '')
@@ -159,9 +266,8 @@ export function parseRssItems(xml, creator, registerThumb) {
 export function detectSourceFromInput(rawInput) {
   const trimmed = String(rawInput || '').trim()
   if (!trimmed) return null
-  if (trimmed.startsWith('@') && !/\s/.test(trimmed)) {
+  if (trimmed.startsWith('@') && !/\s/.test(trimmed))
     return { source: 'youtube', url: `https://www.youtube.com/${trimmed}`, handle: trimmed }
-  }
   if (YT_CHANNEL_ID.test(trimmed)) {
     return {
       source: 'youtube',
@@ -187,11 +293,8 @@ export function detectSourceFromInput(rawInput) {
   if (host === 'rumble.com') return { source: 'rumble', url: u.href, parsed: u }
   if (host === 'odysee.com' || host === 'lbry.tv')
     return { source: 'odysee', url: u.href, parsed: u }
-  if (
-    /^\/(?:c|video-channels|a|accounts|w|videos\/watch|videos\/embed)\/[^/?#]+/i.test(u.pathname)
-  ) {
+  if (/^\/(?:c|video-channels|a|accounts|w|videos\/watch|videos\/embed)\/[^/?#]+/i.test(u.pathname))
     return { source: 'peertube', url: u.href, parsed: u }
-  }
   return null
 }
 
@@ -216,40 +319,6 @@ export function extractYoutubeChannelId(html, isWatchPage) {
   return browse ? browse[1] : ''
 }
 
-export function extractClientId(text) {
-  for (const re of CLIENT_ID_PATTERNS) {
-    const m = re.exec(text)
-    if (m && m[1]) return m[1]
-  }
-  return null
-}
-
-export function extractScScripts(html, siteBase) {
-  const urls = []
-  const seen = new Set()
-  const re = /<script[^>]+src=["']([^"']+\.js(?:\?[^"']*)?)["']/gi
-  let m
-  while ((m = re.exec(html)) !== null) {
-    let resolved
-    try {
-      resolved = new URL(m[1], siteBase).href
-    } catch {
-      continue
-    }
-    if (!/sndcdn\.com\/assets\/|\/assets\/[^/]+\.js/i.test(resolved) || seen.has(resolved)) continue
-    seen.add(resolved)
-    urls.push(resolved)
-  }
-  return urls
-}
-
-export function scArtwork(raw) {
-  if (typeof raw !== 'string' || !/^https?:\/\//i.test(raw)) return ''
-  return /sndcdn\.com/i.test(raw)
-    ? raw.replace(/-large\.(jpg|jpeg|png|webp)$/i, '-t300x300.$1')
-    : raw
-}
-
 export function buildLibraryMatcher(entries) {
   const ids = new Set()
   const titles = new Set()
@@ -265,12 +334,11 @@ export function buildLibraryMatcher(entries) {
   }
 }
 
-function sourceFallbackName(source) {
-  if (source === 'youtube') return 'YouTube'
-  if (source === 'soundcloud') return 'SoundCloud'
-  if (source === 'odysee') return 'Odysee'
-  if (source === 'peertube') return 'PeerTube'
-  return 'Rumble'
+const SOURCE_FALLBACK_NAMES = {
+  youtube: 'YouTube',
+  soundcloud: 'SoundCloud',
+  odysee: 'Odysee',
+  peertube: 'PeerTube'
 }
 
 export function browseRowToItem(row, inLib, soundcloudSiteBase) {
@@ -298,7 +366,6 @@ export function browseRowToItem(row, inLib, soundcloudSiteBase) {
   } else if (source === 'youtube' && url) {
     creatorUrl = url
   }
-  const fallbackName = sourceFallbackName(source)
   const item = {
     id: `${source}:${itemId}`,
     source,
@@ -306,7 +373,7 @@ export function browseRowToItem(row, inLib, soundcloudSiteBase) {
     itemId,
     title,
     creatorId: creatorUrl ? `${source}:${sha256Hex(creatorUrl).slice(0, 12)}` : '',
-    creatorName: creatorName || fallbackName,
+    creatorName: creatorName || SOURCE_FALLBACK_NAMES[source] || 'Rumble',
     creatorUrl,
     url,
     thumbnail: String(row.thumbnail || ''),

@@ -10,22 +10,25 @@ use std::path::Path;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::Poll;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use futures_util::future::select;
-use gpui_kit::{ImageFormat, SharedString};
+use gpui_kit::SharedString;
+#[cfg(test)]
+use peartube::external_api::KEEP_SECRET;
 use peartube::external_api::{
     CatalogTitleDetail, ExternalCandidate, ExternalSaveRequest, ExternalSearchResult,
     PlayTargetMeta,
 };
 use peartube::personal_files::{AccountCopy, load_file, normalize_ts_ms, remove_sealed, save_file, unchanged};
+pub use peartube::catalog::canonical_media_id;
+pub use peartube::playback::{format_bytes, now_epoch_ms};
 use peartube::settings::Settings;
 pub use peartube::tv_music::{TvMusicPlayer, TvTrackItem};
 use peartube::worker::{AccountMergePlan, AccountState, AccountStorage, Entry, IdentityInfo, VaultStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-
-pub const KEEP_SECRET: &str = "__KEEP__";
+pub use crate::theme::detect_image_format;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TvTab {
@@ -261,38 +264,7 @@ pub fn build_save_request(
 }
 
 /// Returns a canonical PearTube media id (`^[a-z0-9]+:[a-z0-9]+(:s\d{2}e\d{2,3})?$`)
-/// when `raw` already conforms (e.g. `imdb:tt0133093`, `imdb:tt0133093:s01e02`, `clip:...`),
-/// or `""` otherwise so non-canonical search candidate hashes (e.g. 16-hex `cand.id`)
-/// are never sent as `PlayTargetMeta.id` and `save` cleanly derives `clip:<hash>`.
-pub fn canonical_media_id(raw: &str) -> String {
-    let lower = raw.trim().to_ascii_lowercase();
-    let mut parts = lower.split(':');
-    let (Some(ns), Some(item)) = (parts.next(), parts.next()) else {
-        return String::new();
-    };
-    let ep = parts.next();
-    if parts.next().is_some() {
-        return String::new();
-    }
-    let is_alnum = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    if !is_alnum(ns) || !is_alnum(item) {
-        return String::new();
-    }
-    if let Some(tag) = ep {
-        let b = tag.as_bytes();
-        let valid_ep = (b.len() == 6 || b.len() == 7)
-            && b[0] == b's'
-            && b[1].is_ascii_digit()
-            && b[2].is_ascii_digit()
-            && b[3] == b'e'
-            && b[4..].iter().all(u8::is_ascii_digit);
-        if !valid_ep {
-            return String::new();
-        }
-    }
-    lower
-}
-
+/// when `raw` already conforms — re-exported from `peartube::catalog::canonical_media_id`.
 pub fn should_reopen_after_pair(
     reopen_needed: bool,
     current_channel: &str,
@@ -884,53 +856,10 @@ pub fn remove_sealed_history(dir: &Path, state: Option<&AccountState>, plan: &Ac
     remove_sealed(dir, &AccountCopy::read(state, plan, &json!({ "watchHistory": sent })));
 }
 
-pub fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-pub fn format_bytes(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = 1024 * KB;
-    const GB: u64 = 1024 * MB;
-    if bytes >= GB {
-        format!("{:.1} GB", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} MB", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.0} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
-    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        return Some(ImageFormat::Png);
-    }
-    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
-        return Some(ImageFormat::Jpeg);
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some(ImageFormat::Webp);
-    }
-    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        return Some(ImageFormat::Gif);
-    }
-    None
-}
-
 pub fn imdb_from_entry(entry: &Entry) -> Option<String> {
     let raw = entry.id.trim();
     let rest = raw.strip_prefix("imdb:").or_else(|| raw.strip_prefix("IMDB:"))?;
-    let tt = rest.split(':').next()?.trim().to_ascii_lowercase();
-    if tt.starts_with("tt") && tt.len() >= 4 && tt[2..].bytes().all(|b| b.is_ascii_digit()) {
-        Some(tt)
-    } else {
-        None
-    }
+    peartube::video_queue::extract_imdb_id(&format!("imdb:{}", rest.to_ascii_lowercase()))
 }
 
 pub fn entry_target_meta(entry: &Entry) -> PlayTargetMeta {

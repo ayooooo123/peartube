@@ -1,15 +1,15 @@
 package com.peartube.shared
 
 import com.peartube.app.CatalogBrowseItem
+import com.peartube.app.CatalogBrowseResult
+import com.peartube.app.LoopbackApi
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.random.Random
 
-/**
- * Specification for a curated discovery shelf backed by `/v1/catalog/browse`.
- */
 data class CatalogShelfSpec(
     val id: String,
     val title: String,
@@ -19,10 +19,6 @@ data class CatalogShelfSpec(
     val seedImdb: String = "",
 )
 
-/**
- * Live state of a curated catalog shelf supporting infinite horizontal pagination
- * and zero cross-shelf duplicates.
- */
 data class CatalogShelf(
     val id: String,
     val title: String,
@@ -36,102 +32,243 @@ data class CatalogShelf(
     val nextSkip: Int = 0,
 )
 
+data class CatalogShelvesResponse(
+    val surface: String = "",
+    val source: String = "",
+    val note: String? = null,
+    val genres: List<Pair<String, String>> = emptyList(),
+    val totalShelves: Int = 0,
+    val offset: Int = 0,
+    val hasMoreShelves: Boolean = false,
+    val shelves: List<CatalogShelf> = emptyList(),
+)
+
 /**
- * Pure, unit-testable shelf curation, genre chips, and zero-duplicate pagination rules.
+ * Engine-routed `/v1/catalog/shelves` and `/v1/catalog/similar/:id` client with compact local offline fallbacks.
+ */
+object CatalogShelvesEngine {
+    private fun JSONObject.optStr(key: String): String =
+        if (isNull(key)) "" else optString(key, "").trim()
+
+    internal fun parseShelvesResponse(json: JSONObject, baseUrl: String?): CatalogShelvesResponse {
+        val genresArr = json.optJSONArray("genres")
+        val genres = buildList {
+            if (genresArr != null) {
+                for (i in 0 until genresArr.length()) {
+                    val g = genresArr.optJSONObject(i) ?: continue
+                    val id = g.optStr("id")
+                    val label = g.optStr("label")
+                    if (label.isNotEmpty()) add(id to label)
+                }
+            }
+        }
+        val shelvesArr = json.optJSONArray("shelves")
+        val shelves = buildList {
+            if (shelvesArr != null) {
+                for (i in 0 until shelvesArr.length()) {
+                    val s = shelvesArr.optJSONObject(i) ?: continue
+                    val id = s.optStr("id")
+                    if (id.isEmpty()) continue
+                    val itemsArr = s.optJSONArray("items")
+                    val items = buildList {
+                        if (itemsArr != null) {
+                            for (j in 0 until itemsArr.length()) {
+                                itemsArr.optJSONObject(j)?.let { add(CatalogBrowseItem.from(it, baseUrl)) }
+                            }
+                        }
+                    }
+                    add(
+                        CatalogShelf(
+                            id = id,
+                            title = s.optStr("title").ifBlank { id },
+                            type = s.optStr("type").ifBlank { "movie" },
+                            list = s.optStr("list").ifBlank { "top" },
+                            genre = s.optStr("genre"),
+                            seedImdb = s.optStr("seedImdb"),
+                            items = items,
+                            hasMore = s.optBoolean("hasMore", items.isNotEmpty()),
+                            nextSkip = s.optInt("nextSkip", items.size).coerceAtLeast(0),
+                        ),
+                    )
+                }
+            }
+        }
+        return CatalogShelvesResponse(
+            surface = json.optStr("surface"),
+            source = json.optStr("source"),
+            note = json.optStr("note").takeIf { it.isNotEmpty() },
+            genres = genres.ifEmpty { CatalogShelfLogic.DISCOVER_GENRES },
+            totalShelves = json.optInt("totalShelves", shelves.size).coerceAtLeast(0),
+            offset = json.optInt("offset", 0).coerceAtLeast(0),
+            hasMoreShelves = json.optBoolean("hasMoreShelves", false),
+            shelves = shelves,
+        )
+    }
+
+    suspend fun fetchShelves(
+        api: LoopbackApi,
+        surface: String = "home",
+        seed: Long? = null,
+        offset: Int = 0,
+        limit: Int = 5,
+        shelfId: String = "",
+        skip: Int = 0,
+        excludeIds: Set<String> = emptySet(),
+        watched: List<RecentWatchEntry> = emptyList(),
+        type: String = "",
+        list: String = "top",
+        genre: String = "",
+        title: String = "",
+        seedImdb: String = "",
+        baseUrl: String? = null,
+    ): Result<CatalogShelvesResponse> {
+        val payload = JSONObject()
+            .put("surface", surface)
+            .put("offset", offset.coerceAtLeast(0))
+            .put("limit", limit.coerceIn(1, 20))
+            .apply {
+                if (seed != null) put("seed", seed.toString())
+                if (shelfId.isNotBlank()) put("shelfId", shelfId.trim())
+                if (skip > 0) put("skip", skip)
+                if (excludeIds.isNotEmpty()) put("exclude", JSONArray(excludeIds.toList()))
+                if (type.isNotBlank()) put("type", type.trim())
+                if (list.isNotBlank() && list != "top") put("list", list.trim())
+                if (genre.isNotBlank()) put("genre", genre.trim())
+                if (title.isNotBlank()) put("title", title.trim())
+                if (seedImdb.isNotBlank()) put("seedImdb", seedImdb.trim())
+                if (watched.isNotEmpty()) {
+                    val arr = JSONArray()
+                    for (w in watched.take(24)) {
+                        arr.put(
+                            JSONObject()
+                                .put("imdbId", w.imdbId)
+                                .put("title", w.title)
+                                .put("type", w.mediaType)
+                                .put("genres", JSONArray(w.genres))
+                                .put("updatedAt", w.watchedAtMs),
+                        )
+                    }
+                    put("watched", arr)
+                }
+            }
+        return api.requestJson(
+            method = "POST",
+            path = "/v1/catalog/shelves",
+            body = payload,
+            readTimeoutMs = 20_000,
+        ).mapCatching { parseShelvesResponse(it, baseUrl) }
+    }
+
+    suspend fun fetchSimilar(
+        api: LoopbackApi,
+        imdbId: String,
+        mediaType: String,
+        title: String = "",
+        genres: List<String> = emptyList(),
+        year: Int? = null,
+        seed: Long? = null,
+        skip: Int = 0,
+        limit: Int = 18,
+        baseUrl: String? = null,
+    ): Result<CatalogBrowseResult> {
+        val normImdb = BecauseYouWatchedLogic.normalizeImdbId(imdbId)
+        val pathId = normImdb.ifEmpty { "fallback" }
+        val cleanType = if (mediaType.trim().equals("series", ignoreCase = true)) "series" else "movie"
+        val params = buildList {
+            add("type=$cleanType")
+            if (skip > 0) add("skip=$skip")
+            if (limit > 0) add("limit=$limit")
+            if (seed != null) add("seed=$seed")
+            title.trim().takeIf { it.isNotEmpty() }?.let { add("title=${URLEncoder.encode(it, "UTF-8")}") }
+            val cleanGenres = genres.map { it.trim() }.filter { it.isNotEmpty() }
+            if (cleanGenres.isNotEmpty()) add("genres=${URLEncoder.encode(cleanGenres.joinToString(","), "UTF-8")}")
+            if (year != null && year > 0) add("year=$year")
+        }
+        return api.requestJson(
+            method = "GET",
+            path = "/v1/catalog/similar/${URLEncoder.encode(pathId, "UTF-8")}?${params.joinToString("&")}",
+            readTimeoutMs = 20_000,
+        ).mapCatching { CatalogBrowseResult.from(it, baseUrl) }
+    }
+}
+
+/**
+ * Pure, unit-testable shelf curation, genre chips, and zero-duplicate pagination rules
+ * (used as the compact offline fallback when `/v1/catalog/shelves` is unavailable).
  */
 object CatalogShelfLogic {
+    private fun spec(id: String, title: String, type: String, list: String = "top", genre: String = "") =
+        CatalogShelfSpec(id, title, type, list, genre)
+
     val HOME_SHELF_SPECS: List<CatalogShelfSpec> = listOf(
-        CatalogShelfSpec("home_trending_movies", "Trending Movies", type = "movie", list = "top"),
-        CatalogShelfSpec("home_trending_series", "Trending TV Shows", type = "series", list = "top"),
-        CatalogShelfSpec("home_scifi_movies", "Sci-Fi & Future Cinema", type = "movie", list = "top", genre = "Sci-Fi"),
-        CatalogShelfSpec("home_drama_series", "Acclaimed Drama Series", type = "series", list = "imdbRating", genre = "Drama"),
-        CatalogShelfSpec("home_action_movies", "Action & Adventure", type = "movie", list = "top", genre = "Action"),
-        CatalogShelfSpec("home_crime_series", "Crime & Mystery Series", type = "series", list = "top", genre = "Crime"),
-        CatalogShelfSpec("home_thriller_movies", "Edge-of-Your-Seat Thrillers", type = "movie", list = "top", genre = "Thriller"),
-        CatalogShelfSpec("home_comedy_series", "Comedy Series", type = "series", list = "top", genre = "Comedy"),
-        CatalogShelfSpec("home_top_rated_movies", "Critically Acclaimed Films", type = "movie", list = "imdbRating"),
-        CatalogShelfSpec("home_scifi_series", "Sci-Fi & Fantasy Series", type = "series", list = "top", genre = "Sci-Fi"),
-        CatalogShelfSpec("home_mystery_movies", "Mystery & Detective Films", type = "movie", list = "top", genre = "Mystery"),
-        CatalogShelfSpec("home_thriller_series", "Binge-Worthy Thriller Series", type = "series", list = "top", genre = "Thriller"),
-        CatalogShelfSpec("home_horror_movies", "Horror & Midnight Cinema", type = "movie", list = "top", genre = "Horror"),
-        CatalogShelfSpec("home_top_rated_series", "Highest Rated TV Series", type = "series", list = "imdbRating"),
-        CatalogShelfSpec("home_docs_movies", "Documentaries & True Stories", type = "movie", list = "top", genre = "Documentary"),
-        CatalogShelfSpec("home_fantasy_movies", "Epic Fantasy & Adventure", type = "movie", list = "top", genre = "Fantasy"),
-        CatalogShelfSpec("home_action_series", "Action & Spy Series", type = "series", list = "top", genre = "Action"),
-        CatalogShelfSpec("home_comedy_movies", "Comedy Films", type = "movie", list = "top", genre = "Comedy"),
-        CatalogShelfSpec("home_docs_series", "Docuseries & Real World", type = "series", list = "top", genre = "Documentary"),
-        CatalogShelfSpec("home_animation_movies", "Animation & Family", type = "movie", list = "top", genre = "Animation"),
+        spec("home_trending_movies", "Trending Movies", "movie"),
+        spec("home_trending_series", "Trending TV Shows", "series"),
+        spec("home_scifi_movies", "Sci-Fi & Future Cinema", "movie", genre = "Sci-Fi"),
+        spec("home_drama_series", "Acclaimed Drama Series", "series", "imdbRating", "Drama"),
+        spec("home_action_movies", "Action & Adventure", "movie", genre = "Action"),
+        spec("home_crime_series", "Crime & Mystery Series", "series", genre = "Crime"),
+        spec("home_thriller_movies", "Edge-of-Your-Seat Thrillers", "movie", genre = "Thriller"),
+        spec("home_comedy_series", "Comedy Series", "series", genre = "Comedy"),
+        spec("home_top_rated_movies", "Critically Acclaimed Films", "movie", "imdbRating"),
+        spec("home_scifi_series", "Sci-Fi & Fantasy Series", "series", genre = "Sci-Fi"),
+        spec("home_mystery_movies", "Mystery & Detective Films", "movie", genre = "Mystery"),
+        spec("home_thriller_series", "Binge-Worthy Thriller Series", "series", genre = "Thriller"),
+        spec("home_horror_movies", "Horror & Midnight Cinema", "movie", genre = "Horror"),
+        spec("home_top_rated_series", "Highest Rated TV Series", "series", "imdbRating"),
+        spec("home_docs_movies", "Documentaries & True Stories", "movie", genre = "Documentary"),
+        spec("home_fantasy_movies", "Epic Fantasy & Adventure", "movie", genre = "Fantasy"),
+        spec("home_action_series", "Action & Spy Series", "series", genre = "Action"),
+        spec("home_comedy_movies", "Comedy Films", "movie", genre = "Comedy"),
+        spec("home_docs_series", "Docuseries & Real World", "series", genre = "Documentary"),
+        spec("home_animation_movies", "Animation & Family", "movie", genre = "Animation"),
     )
 
     val DISCOVER_MOVIE_SHELF_SPECS: List<CatalogShelfSpec> = listOf(
-        CatalogShelfSpec("disc_m_top", "Trending Movies", type = "movie", list = "top"),
-        CatalogShelfSpec("disc_m_rated", "Top Rated Cinema", type = "movie", list = "imdbRating"),
-        CatalogShelfSpec("disc_m_action", "Action", type = "movie", list = "top", genre = "Action"),
-        CatalogShelfSpec("disc_m_scifi", "Sci-Fi", type = "movie", list = "top", genre = "Sci-Fi"),
-        CatalogShelfSpec("disc_m_thriller", "Thriller", type = "movie", list = "top", genre = "Thriller"),
-        CatalogShelfSpec("disc_m_drama", "Drama", type = "movie", list = "top", genre = "Drama"),
-        CatalogShelfSpec("disc_m_comedy", "Comedy", type = "movie", list = "top", genre = "Comedy"),
-        CatalogShelfSpec("disc_m_horror", "Horror", type = "movie", list = "top", genre = "Horror"),
-        CatalogShelfSpec("disc_m_crime", "Crime & Noir", type = "movie", list = "top", genre = "Crime"),
-        CatalogShelfSpec("disc_m_mystery", "Mystery", type = "movie", list = "top", genre = "Mystery"),
-        CatalogShelfSpec("disc_m_fantasy", "Fantasy", type = "movie", list = "top", genre = "Fantasy"),
-        CatalogShelfSpec("disc_m_adventure", "Adventure", type = "movie", list = "top", genre = "Adventure"),
-        CatalogShelfSpec("disc_m_bio", "Biography", type = "movie", list = "top", genre = "Biography"),
-        CatalogShelfSpec("disc_m_history", "History & War", type = "movie", list = "top", genre = "History"),
-        CatalogShelfSpec("disc_m_doc", "Documentary", type = "movie", list = "top", genre = "Documentary"),
-        CatalogShelfSpec("disc_m_anim", "Animation", type = "movie", list = "top", genre = "Animation"),
+        spec("disc_m_top", "Trending Movies", "movie"),
+        spec("disc_m_rated", "Top Rated Cinema", "movie", "imdbRating"),
+        spec("disc_m_action", "Action", "movie", genre = "Action"),
+        spec("disc_m_scifi", "Sci-Fi", "movie", genre = "Sci-Fi"),
+        spec("disc_m_thriller", "Thriller", "movie", genre = "Thriller"),
+        spec("disc_m_drama", "Drama", "movie", genre = "Drama"),
+        spec("disc_m_comedy", "Comedy", "movie", genre = "Comedy"),
+        spec("disc_m_horror", "Horror", "movie", genre = "Horror"),
+        spec("disc_m_crime", "Crime & Noir", "movie", genre = "Crime"),
+        spec("disc_m_mystery", "Mystery", "movie", genre = "Mystery"),
+        spec("disc_m_fantasy", "Fantasy", "movie", genre = "Fantasy"),
+        spec("disc_m_adventure", "Adventure", "movie", genre = "Adventure"),
+        spec("disc_m_bio", "Biography", "movie", genre = "Biography"),
+        spec("disc_m_history", "History & War", "movie", genre = "History"),
+        spec("disc_m_doc", "Documentary", "movie", genre = "Documentary"),
+        spec("disc_m_anim", "Animation", "movie", genre = "Animation"),
     )
 
     val DISCOVER_SERIES_SHELF_SPECS: List<CatalogShelfSpec> = listOf(
-        CatalogShelfSpec("disc_s_top", "Trending TV Shows", type = "series", list = "top"),
-        CatalogShelfSpec("disc_s_rated", "Highest Rated Series", type = "series", list = "imdbRating"),
-        CatalogShelfSpec("disc_s_drama", "Drama", type = "series", list = "top", genre = "Drama"),
-        CatalogShelfSpec("disc_s_scifi", "Sci-Fi & Fantasy", type = "series", list = "top", genre = "Sci-Fi"),
-        CatalogShelfSpec("disc_s_crime", "Crime & Mystery", type = "series", list = "top", genre = "Crime"),
-        CatalogShelfSpec("disc_s_mystery", "Mystery", type = "series", list = "top", genre = "Mystery"),
-        CatalogShelfSpec("disc_s_comedy", "Comedy", type = "series", list = "top", genre = "Comedy"),
-        CatalogShelfSpec("disc_s_action", "Action & Adventure", type = "series", list = "top", genre = "Action"),
-        CatalogShelfSpec("disc_s_thriller", "Thriller", type = "series", list = "top", genre = "Thriller"),
-        CatalogShelfSpec("disc_s_horror", "Horror", type = "series", list = "top", genre = "Horror"),
-        CatalogShelfSpec("disc_s_fantasy", "Fantasy", type = "series", list = "top", genre = "Fantasy"),
-        CatalogShelfSpec("disc_s_adventure", "Adventure", type = "series", list = "top", genre = "Adventure"),
-        CatalogShelfSpec("disc_s_doc", "Docuseries", type = "series", list = "top", genre = "Documentary"),
-        CatalogShelfSpec("disc_s_anim", "Animation", type = "series", list = "top", genre = "Animation"),
+        spec("disc_s_top", "Trending TV Shows", "series"),
+        spec("disc_s_rated", "Highest Rated Series", "series", "imdbRating"),
+        spec("disc_s_drama", "Drama", "series", genre = "Drama"),
+        spec("disc_s_scifi", "Sci-Fi & Fantasy", "series", genre = "Sci-Fi"),
+        spec("disc_s_crime", "Crime & Mystery", "series", genre = "Crime"),
+        spec("disc_s_mystery", "Mystery", "series", genre = "Mystery"),
+        spec("disc_s_comedy", "Comedy", "series", genre = "Comedy"),
+        spec("disc_s_action", "Action & Adventure", "series", genre = "Action"),
+        spec("disc_s_thriller", "Thriller", "series", genre = "Thriller"),
+        spec("disc_s_horror", "Horror", "series", genre = "Horror"),
+        spec("disc_s_fantasy", "Fantasy", "series", genre = "Fantasy"),
+        spec("disc_s_adventure", "Adventure", "series", genre = "Adventure"),
+        spec("disc_s_doc", "Docuseries", "series", genre = "Documentary"),
+        spec("disc_s_anim", "Animation", "series", genre = "Animation"),
     )
 
-    val DISCOVER_GENRES: List<Pair<String, String>> = listOf(
-        "" to "All",
-        "Action" to "Action",
-        "Sci-Fi" to "Sci-Fi",
-        "Thriller" to "Thriller",
-        "Drama" to "Drama",
-        "Crime" to "Crime",
-        "Mystery" to "Mystery",
-        "Comedy" to "Comedy",
-        "Horror" to "Horror",
-        "Fantasy" to "Fantasy",
-        "Adventure" to "Adventure",
-        "Biography" to "Biography",
-        "History" to "History",
-        "Animation" to "Animation",
-        "Documentary" to "Documentary",
-    )
+    val DISCOVER_GENRES: List<Pair<String, String>> = listOf("" to "All") + listOf(
+        "Action", "Sci-Fi", "Thriller", "Drama", "Crime", "Mystery", "Comedy",
+        "Horror", "Fantasy", "Adventure", "Biography", "History", "Animation", "Documentary",
+    ).map { it to it }
 
-    private fun normalizeExcludedId(raw: String): String {
-        val trimmed = raw.trim().lowercase(Locale.ROOT)
-        if (trimmed.startsWith("imdb:")) {
-            return trimmed.removePrefix("imdb:").substringBefore(':').trim()
-        }
-        return trimmed
-    }
+    private fun normalizeExcludedId(raw: String): String =
+        raw.trim().lowercase(Locale.ROOT).removePrefix("imdb:").substringBefore(':').trim()
 
     fun normalizedKey(item: CatalogBrowseItem): String {
-        val cleanImdb = item.imdbId
-            .trim()
-            .removePrefix("imdb:")
-            .substringBefore(':')
-            .trim()
-            .lowercase(Locale.ROOT)
+        val cleanImdb = normalizeExcludedId(item.imdbId)
         if (cleanImdb.isNotEmpty()) return cleanImdb
         return "${item.type.trim().lowercase(Locale.ROOT)}:${item.title.trim().lowercase(Locale.ROOT)}:${item.year ?: 0}"
     }

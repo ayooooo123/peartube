@@ -4,266 +4,24 @@
 #![forbid(unsafe_code)]
 
 use crate::worker::Entry;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::{ApiClient, DEFAULT_TIMEOUT, LONG_TIMEOUT, percent_encode_component};
+pub use crate::external_dto_gen::*;
 
-/// Supported Debrid providers (`id`, display label).
-pub const DEBRID_PROVIDERS: &[(&str, &str)] = &[
-    ("realdebrid", "Real-Debrid"),
-    ("torbox", "TorBox"),
-    ("alldebrid", "AllDebrid"),
-    ("premiumize", "Premiumize"),
-    ("debridlink", "Debrid-Link"),
-    ("torrin", "Torrin"),
-];
-
-/// Supported Indexer families (`id`, display label).
-pub const INDEXER_TYPES: &[(&str, &str)] = &[
-    ("stremio", "Stremio"),
-    ("torznab", "Torznab"),
-    ("newznab", "Newznab"),
-    ("zilean", "Zilean"),
-    ("nyaa", "Nyaa"),
-];
-
-/// Supported Usenet HTTP bridge types (`id`, display label).
-pub const USENET_BRIDGE_TYPES: &[(&str, &str)] = &[
-    ("nzbdav", "NZBDav"),
-    ("altmount", "AltMount"),
-    ("sabnzbd", "SABnzbd"),
-];
-
-/// Supported max resolution preferences in descending quality order.
-pub const MAX_RESOLUTIONS: &[&str] = &["2160p", "1080p", "720p", "480p"];
-
-pub fn debrid_label(kind: &str) -> &'static str {
-    DEBRID_PROVIDERS
+fn lookup_label(table: &[(&str, &'static str)], kind: &str, fallback: &'static str) -> &'static str {
+    table
         .iter()
         .find(|(id, _)| id.eq_ignore_ascii_case(kind))
-        .map(|(_, lbl)| *lbl)
-        .unwrap_or("Debrid")
+        .map_or(fallback, |(_, lbl)| *lbl)
+}
+
+pub fn debrid_label(kind: &str) -> &'static str {
+    lookup_label(DEBRID_PROVIDERS, kind, "Debrid")
 }
 
 pub fn indexer_label(kind: &str) -> &'static str {
-    INDEXER_TYPES
-        .iter()
-        .find(|(id, _)| id.eq_ignore_ascii_case(kind))
-        .map(|(_, lbl)| *lbl)
-        .unwrap_or("Indexer")
-}
-
-// ---- External Provider Config (`GET/PUT /v1/external/config`) ----
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ExternalConfig {
-    #[allow(dead_code)]
-    pub version: u32,
-    pub allow_external_over_clearnet: bool,
-    pub share_magnet_index: bool,
-    #[allow(dead_code)]
-    pub has_tmdb_api_key: bool,
-    #[allow(dead_code)]
-    pub tmdb_api_key_preview: String,
-    pub debrid: Vec<DebridProviderView>,
-    pub indexers: Vec<IndexerView>,
-    pub usenet: UsenetConfigView,
-    pub torrent: TorrentConfigView,
-    pub home_relay: HomeRelayConfigView,
-    pub ranking: RankingConfigView,
-    pub capabilities: ExternalCapabilities,
-    #[allow(dead_code)]
-    pub updated_at: u64,
-}
-
-impl Default for ExternalConfig {
-    fn default() -> Self {
-        Self {
-            version: 0,
-            allow_external_over_clearnet: false,
-            share_magnet_index: true,
-            has_tmdb_api_key: false,
-            tmdb_api_key_preview: String::new(),
-            debrid: Vec::new(),
-            indexers: Vec::new(),
-            usenet: UsenetConfigView::default(),
-            torrent: TorrentConfigView::default(),
-            home_relay: HomeRelayConfigView::default(),
-            ranking: RankingConfigView::default(),
-            capabilities: ExternalCapabilities::default(),
-            updated_at: 0,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct DebridProviderView {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub provider_type: String,
-    pub name: String,
-    pub enabled: bool,
-    pub priority: i32,
-    pub base_url: String,
-    pub auto_clear_queue: bool,
-    pub has_api_key: bool,
-    pub api_key_preview: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct IndexerView {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub indexer_type: String,
-    pub preset: String,
-    pub name: String,
-    pub enabled: bool,
-    pub priority: i32,
-    pub url: String,
-    pub categories: String,
-    pub has_api_key: bool,
-    pub api_key_preview: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct UsenetConfigView {
-    pub servers: Vec<UsenetServerView>,
-    pub bridge: UsenetBridgeView,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct UsenetServerView {
-    pub id: String,
-    pub name: String,
-    pub enabled: bool,
-    pub host: String,
-    pub port: u16,
-    pub tls: bool,
-    pub username: String,
-    pub connections: u32,
-    pub has_password: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct UsenetBridgeView {
-    pub enabled: bool,
-    #[serde(rename = "type")]
-    pub bridge_type: String,
-    pub url: String,
-    pub has_api_key: bool,
-    #[allow(dead_code)]
-    pub api_key_preview: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct TorrentConfigView {
-    pub enabled: bool,
-    pub engine_url: String,
-    pub cache_max_mb: u32,
-    pub max_connections: u32,
-    pub seeding_enabled: bool,
-    pub max_upload_kbps: u32,
-    pub seed_ratio_limit: f64,
-    pub dht_enabled: bool,
-}
-
-impl Default for TorrentConfigView {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            engine_url: String::new(),
-            cache_max_mb: 2048,
-            max_connections: 64,
-            seeding_enabled: false,
-            max_upload_kbps: 0,
-            seed_ratio_limit: 1.0,
-            dht_enabled: true,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct HomeRelayConfigView {
-    pub enabled: bool,
-    pub url: String,
-    pub has_api_token: bool,
-    pub api_token_preview: String,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct RankingConfigView {
-    pub max_resolution: String,
-    pub prefer_cached: bool,
-    pub prefer_hdr: bool,
-    #[allow(dead_code)]
-    pub prefer_remux: bool,
-    #[allow(dead_code)]
-    pub max_size_gb: f64,
-    #[allow(dead_code)]
-    pub min_size_mb: f64,
-    pub exclude_cam: bool,
-    #[allow(dead_code)]
-    pub exclude_3d: bool,
-    #[allow(dead_code)]
-    pub preferred_terms: Vec<String>,
-    #[allow(dead_code)]
-    pub excluded_terms: Vec<String>,
-}
-
-impl Default for RankingConfigView {
-    fn default() -> Self {
-        Self {
-            max_resolution: "2160p".into(),
-            prefer_cached: true,
-            prefer_hdr: true,
-            prefer_remux: false,
-            max_size_gb: 0.0,
-            min_size_mb: 0.0,
-            exclude_cam: true,
-            exclude_3d: true,
-            preferred_terms: Vec::new(),
-            excluded_terms: Vec::new(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct TorrentStatusView {
-    pub available: bool,
-    pub mode: String,
-    #[allow(dead_code)]
-    pub enabled: bool,
-    #[allow(dead_code)]
-    pub engine_url: String,
-    pub active_torrents: u64,
-    pub cache_bytes: u64,
-    pub cache_max_bytes: u64,
-    pub seeding_enabled: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ExternalCapabilities {
-    pub debrid_count: usize,
-    pub indexer_count: usize,
-    pub usenet_ready: bool,
-    pub torrent: TorrentStatusView,
-    pub torrent_available: bool,
-    pub torrent_mode: String,
-    pub p2p_magnet_index: bool,
-    pub home_relay_configured: bool,
-    pub ready: bool,
+    lookup_label(INDEXER_TYPES, kind, "Indexer")
 }
 
 impl ExternalCapabilities {
@@ -284,121 +42,35 @@ impl ExternalCapabilities {
     }
 }
 
-// ---- Provider Test (`POST /v1/external/test`) ----
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ExternalTestResult {
-    pub ok: bool,
-    pub detail: String,
-}
-
-// ---- Search, Play Cascade, Resolve, Save ----
-
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExternalSearchRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub imdb_id: Option<String>,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    pub media_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub year: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub season: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub episode: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub query: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prefer_external: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub candidate_id: Option<String>,
-}
-
 impl ExternalSearchRequest {
-    pub fn for_movie(imdb_id: &str, title: &str, year: Option<u32>) -> Self {
+    fn for_imdb(imdb_id: &str, title: &str, year: Option<u32>, episode: Option<(u32, u32)>) -> Self {
         let clean = normalize_imdb_code(imdb_id)
             .unwrap_or_else(|| imdb_id.trim().trim_start_matches("imdb:").to_string());
+        let (id, media_type, season, ep) = match episode {
+            Some((s, e)) => (format!("imdb:{clean}:s{s:02}e{e:02}"), "series", Some(s), Some(e)),
+            None => (format!("imdb:{clean}"), "movie", None, None),
+        };
+        let t = title.trim().to_string();
         Self {
-            id: Some(format!("imdb:{clean}")),
+            id: Some(id),
             imdb_id: Some(clean),
-            media_type: Some("movie".into()),
-            title: Some(title.trim().to_string()),
+            media_type: Some(media_type.into()),
+            title: Some(t.clone()),
             year,
-            season: None,
-            episode: None,
-            query: Some(title.trim().to_string()),
-            prefer_external: None,
-            candidate_id: None,
+            season,
+            episode: ep,
+            query: Some(t),
+            ..Default::default()
         }
+    }
+
+    pub fn for_movie(imdb_id: &str, title: &str, year: Option<u32>) -> Self {
+        Self::for_imdb(imdb_id, title, year, None)
     }
 
     pub fn for_episode(imdb_id: &str, title: &str, year: Option<u32>, season: u32, episode: u32) -> Self {
-        let clean = normalize_imdb_code(imdb_id)
-            .unwrap_or_else(|| imdb_id.trim().trim_start_matches("imdb:").to_string());
-        Self {
-            id: Some(format!("imdb:{clean}:s{season:02}e{episode:02}")),
-            imdb_id: Some(clean),
-            media_type: Some("series".into()),
-            title: Some(title.trim().to_string()),
-            year,
-            season: Some(season),
-            episode: Some(episode),
-            query: Some(title.trim().to_string()),
-            prefer_external: None,
-            candidate_id: None,
-        }
+        Self::for_imdb(imdb_id, title, year, Some((season, episode)))
     }
-}
-
-fn deserialize_optional_file_idx<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw = Option::<i64>::deserialize(deserializer)?;
-    match raw {
-        None => Ok(None),
-        Some(v) if v < 0 => Ok(None),
-        Some(v) => u32::try_from(v)
-            .map(Some)
-            .map_err(|_| serde::de::Error::custom("fileIdx out of u32 range")),
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ExternalCandidate {
-    pub id: String,
-    pub title: String,
-    pub kind: String,
-    pub source_kind: String,
-    pub provider_type: String,
-    pub playable: Option<bool>,
-    pub badges: Vec<String>,
-    pub cached: bool,
-    pub cached_providers: Vec<String>,
-    pub size_bytes: u64,
-    pub seeders: u64,
-    pub relays: u32,
-    pub indexers: Vec<String>,
-    pub trackers: Vec<String>,
-    pub resolution: String,
-    pub quality: String,
-    #[serde(default, deserialize_with = "deserialize_optional_file_idx")]
-    pub file_idx: Option<u32>,
-    pub info_hash: String,
-    pub imdb_id: String,
-    #[allow(dead_code)]
-    pub score: i64,
-    pub rejected: bool,
-    pub rejected_reason: String,
-    #[allow(dead_code)]
-    pub filename: String,
 }
 
 impl ExternalCandidate {
@@ -409,107 +81,6 @@ impl ExternalCandidate {
     pub fn is_p2p_magnet(&self) -> bool {
         self.source_kind == "p2p-magnet"
     }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ExternalLibraryEntry {
-    pub key: String,
-    pub id: String,
-    pub title: String,
-    pub size: u64,
-    pub sha256: String,
-    pub local: bool,
-    pub cached_bytes: u64,
-    #[serde(rename = "private")]
-    pub is_private: bool,
-    pub epoch: u64,
-    pub locked: bool,
-    pub stream_url: String,
-    pub magnet_url: String,
-    pub source: String,
-    pub source_kind: String,
-    pub relays: u32,
-    pub season: Option<u32>,
-    pub episode: Option<u32>,
-    pub series_key: String,
-    pub base_title: String,
-    pub year: Option<String>,
-    pub download_url: Option<String>,
-}
-
-impl ExternalLibraryEntry {
-    pub fn into_entry(self, client: &ApiClient) -> Entry {
-        let resolved_url = client.resolve_api_url(&self.stream_url);
-        let base_title = if self.base_title.is_empty() {
-            self.title.clone()
-        } else {
-            self.base_title
-        };
-        Entry {
-            key: self.key,
-            id: self.id,
-            title: self.title,
-            size: self.size,
-            sha256: self.sha256,
-            local: self.local,
-            cached_bytes: self.cached_bytes,
-            is_private: self.is_private,
-            epoch: self.epoch,
-            locked: self.locked,
-            stream_url: resolved_url,
-            magnet_url: self.magnet_url,
-            source: self.source,
-            source_kind: self.source_kind,
-            season: self.season,
-            episode: self.episode,
-            series_key: self.series_key,
-            base_title,
-            year: self.year,
-            download_url: self.download_url,
-            music: None,
-            swarm_state: String::new(),
-            playable: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ExternalGlobalMatch {
-    pub key: String,
-    pub id: String,
-    pub title: String,
-    pub size: u64,
-    pub relays: u32,
-    pub magnet_url: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ExternalPearTubeHit {
-    pub key: String,
-    pub id: String,
-    pub title: String,
-    pub size: u64,
-    pub sha256: String,
-    pub local: bool,
-    pub cached_bytes: u64,
-    #[serde(rename = "private")]
-    pub is_private: bool,
-    pub epoch: u64,
-    pub locked: bool,
-    pub stream_url: String,
-    pub magnet_url: String,
-    pub source: String,
-    pub source_kind: String,
-    pub relays: u32,
-    pub season: Option<u32>,
-    pub episode: Option<u32>,
-    pub series_key: String,
-    pub base_title: String,
-    pub year: Option<String>,
-    pub download_url: Option<String>,
 }
 
 impl ExternalPearTubeHit {
@@ -524,12 +95,7 @@ impl ExternalPearTubeHit {
     }
 
     pub fn into_entry(self, client: &ApiClient) -> Entry {
-        let resolved_url = client.resolve_api_url(&self.stream_url);
-        let base_title = if self.base_title.is_empty() {
-            self.title.clone()
-        } else {
-            self.base_title
-        };
+        let base_title = if self.base_title.is_empty() { self.title.clone() } else { self.base_title };
         Entry {
             key: self.key,
             id: self.id,
@@ -541,7 +107,7 @@ impl ExternalPearTubeHit {
             is_private: self.is_private,
             epoch: self.epoch,
             locked: self.locked,
-            stream_url: resolved_url,
+            stream_url: client.resolve_api_url(&self.stream_url),
             magnet_url: self.magnet_url,
             source: self.source,
             source_kind: self.source_kind,
@@ -551,87 +117,9 @@ impl ExternalPearTubeHit {
             base_title,
             year: self.year,
             download_url: self.download_url,
-            music: None,
-            swarm_state: String::new(),
-            playable: None,
+            ..Entry::default()
         }
     }
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ExternalPearTubeMatches {
-    pub library: Vec<ExternalLibraryEntry>,
-    pub global: Vec<ExternalGlobalMatch>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct IndexerSearchError {
-    pub indexer: String,
-    #[serde(rename = "type")]
-    #[allow(dead_code)]
-    pub indexer_type: String,
-    pub error: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ExternalSearchCounts {
-    pub peartube: usize,
-    pub p2p_magnets: usize,
-    pub external_indexers: usize,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ExternalSearchResult {
-    #[allow(dead_code)]
-    pub id: String,
-    #[allow(dead_code)]
-    pub imdb_id: String,
-    #[serde(rename = "type")]
-    #[allow(dead_code)]
-    pub media_type: String,
-    #[allow(dead_code)]
-    pub season: Option<u32>,
-    #[allow(dead_code)]
-    pub episode: Option<u32>,
-    pub query: String,
-    pub peartube: ExternalPearTubeMatches,
-    pub peartube_hits: Vec<ExternalPearTubeHit>,
-    pub candidates: Vec<ExternalCandidate>,
-    pub counts: ExternalSearchCounts,
-    pub errors: Vec<IndexerSearchError>,
-    pub warnings: Vec<String>,
-    pub home_relay_configured: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ExternalPlayResult {
-    pub mode: String,
-    pub kind: String,
-    #[allow(dead_code)]
-    pub source: Option<String>,
-    pub entry: Option<ExternalLibraryEntry>,
-    pub stream_url: String,
-    pub direct_url: String,
-    pub token: Option<String>,
-    pub stream_token: Option<String>,
-    pub filename: Option<String>,
-    pub size_bytes: u64,
-    pub provider: Option<String>,
-    pub cached: bool,
-    pub candidate: Option<ExternalCandidate>,
-    #[allow(dead_code)]
-    pub candidates: Vec<ExternalCandidate>,
-    #[serde(default, rename = "canSaveToPearTube")]
-    pub can_save_to_peartube: bool,
-    pub can_save: bool,
-    #[allow(dead_code)]
-    pub errors: Vec<IndexerSearchError>,
-    pub home_relay_configured: bool,
 }
 
 /// Active external playback metadata carried by `PlayScreen` so the top bar can
@@ -710,20 +198,9 @@ impl ExternalPlayResult {
         self.stream_into_playable(meta, client)
     }
 
-    fn peartube_fallback_into_playable(
-        self,
-        meta: &PlayTargetMeta,
-        client: &ApiClient,
-    ) -> Result<(Entry, Option<ExternalPlayContext>), String> {
-        if self.stream_url.trim().is_empty() {
-            return Err("PearTube entry has no playable stream URL".into());
-        }
-        let resolved_url = client.resolve_api_url(&self.stream_url);
-        if resolved_url.trim().is_empty() {
-            return Err("PearTube entry has no playable stream URL".into());
-        }
+    fn resolve_title_and_size(&self, meta: &PlayTargetMeta) -> (String, String, u64) {
         let display_title = if !meta.title.trim().is_empty() {
-            meta.title.clone()
+            meta.title.trim().to_string()
         } else if let Some(cand) = &self.candidate {
             cand.title.clone()
         } else {
@@ -739,35 +216,57 @@ impl ExternalPlayResult {
         } else {
             self.candidate.as_ref().map_or(0, |c| c.size_bytes)
         };
-        let source = self
-            .source
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "peartube".into());
-        let entry = Entry {
-            key: String::new(),
+        (display_title, series_key, size)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_stream_entry(
+        key: String,
+        meta: &PlayTargetMeta,
+        display_title: String,
+        series_key: String,
+        size: u64,
+        stream_url: String,
+        source: String,
+        source_kind: &'static str,
+    ) -> Entry {
+        Entry {
+            key,
             id: meta.id.clone(),
             title: display_title.clone(),
             size,
-            sha256: String::new(),
-            local: false,
-            cached_bytes: 0,
-            is_private: false,
-            epoch: 0,
-            locked: false,
-            stream_url: resolved_url,
-            magnet_url: String::new(),
+            stream_url,
             source,
-            source_kind: "peartube".into(),
+            source_kind: source_kind.into(),
             season: meta.season,
             episode: meta.episode,
             series_key,
             base_title: display_title,
             year: meta.year.map(|y| y.to_string()),
-            download_url: None,
-            music: None,
-            swarm_state: String::new(),
-            playable: None,
-        };
+            ..Entry::default()
+        }
+    }
+
+    fn peartube_fallback_into_playable(
+        self,
+        meta: &PlayTargetMeta,
+        client: &ApiClient,
+    ) -> Result<(Entry, Option<ExternalPlayContext>), String> {
+        if self.stream_url.trim().is_empty() {
+            return Err("PearTube entry has no playable stream URL".into());
+        }
+        let resolved_url = client.resolve_api_url(&self.stream_url);
+        if resolved_url.trim().is_empty() {
+            return Err("PearTube entry has no playable stream URL".into());
+        }
+        let (display_title, series_key, size) = self.resolve_title_and_size(meta);
+        let source = self
+            .source
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "peartube".into());
+        let entry = Self::build_stream_entry(
+            String::new(), meta, display_title, series_key, size, resolved_url, source, "peartube",
+        );
         Ok((entry, None))
     }
 
@@ -785,7 +284,6 @@ impl ExternalPlayResult {
         if resolved_url.trim().is_empty() {
             return Err("External stream returned an empty URL".into());
         }
-
         let token = self.effective_token().unwrap_or_default().to_string();
         let can_save = self.effective_can_save();
         let provider = self
@@ -793,50 +291,10 @@ impl ExternalPlayResult {
             .clone()
             .filter(|p| !p.trim().is_empty())
             .unwrap_or_else(|| "external".into());
-        let size = if self.size_bytes > 0 {
-            self.size_bytes
-        } else {
-            self.candidate.as_ref().map_or(0, |c| c.size_bytes)
-        };
-        let display_title = if !meta.title.trim().is_empty() {
-            meta.title.trim().to_string()
-        } else if let Some(cand) = &self.candidate {
-            cand.title.clone()
-        } else {
-            self.filename.clone().unwrap_or_else(|| "Stream".into())
-        };
-        let series_key = if meta.season.is_some() {
-            meta.id.split(":s").next().unwrap_or(&meta.id).to_string()
-        } else {
-            String::new()
-        };
-
-        let entry = Entry {
-            key: format!("ext:{token}"),
-            id: meta.id.clone(),
-            title: display_title.clone(),
-            size,
-            sha256: String::new(),
-            local: false,
-            cached_bytes: 0,
-            is_private: false,
-            epoch: 0,
-            locked: false,
-            stream_url: resolved_url,
-            magnet_url: String::new(),
-            source: provider.clone(),
-            source_kind: "external".into(),
-            season: meta.season,
-            episode: meta.episode,
-            series_key,
-            base_title: display_title.clone(),
-            year: meta.year.map(|y| y.to_string()),
-            download_url: None,
-            music: None,
-            swarm_state: String::new(),
-            playable: None,
-        };
-
+        let (display_title, series_key, size) = self.resolve_title_and_size(meta);
+        let entry = Self::build_stream_entry(
+            format!("ext:{token}"), meta, display_title.clone(), series_key, size, resolved_url, provider.clone(), "external",
+        );
         let ctx = ExternalPlayContext {
             token,
             media_id: meta.id.clone(),
@@ -851,32 +309,8 @@ impl ExternalPlayResult {
             saved_notice: None,
             save_error: None,
         };
-
         Ok((entry, Some(ctx)))
     }
-}
-
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExternalSaveRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stream_token: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub candidate_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub year: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub season: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub episode: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target: Option<String>,
 }
 
 fn parse_sxxeyy_token(tok: &str) -> Option<(u32, u32)> {
@@ -945,174 +379,55 @@ fn find_word_episode_tag(trimmed: &str) -> Option<(u32, u32)> {
 pub fn parse_unified_search_query(raw: &str) -> (ExternalSearchRequest, PlayTargetMeta) {
     let trimmed = raw.trim();
     if let Some((tt, ep)) = parse_imdb_query(trimmed) {
-        if let Some((s, e)) = ep {
-            let mut req = ExternalSearchRequest::for_episode(&tt, &tt, None, s, e);
-            req.query = Some(trimmed.to_string());
-            let meta = PlayTargetMeta {
-                id: format!("imdb:{tt}:s{s:02}e{e:02}"),
-                title: tt,
-                year: None,
-                season: Some(s),
-                episode: Some(e),
-            };
-            return (req, meta);
-        }
-        let req = ExternalSearchRequest {
-            id: Some(format!("imdb:{tt}")),
-            imdb_id: Some(tt.clone()),
-            title: Some(tt.clone()),
-            query: Some(trimmed.to_string()),
-            ..Default::default()
+        let (req, id, season, episode) = match ep {
+            Some((s, e)) => {
+                let mut r = ExternalSearchRequest::for_episode(&tt, &tt, None, s, e);
+                r.query = Some(trimmed.to_string());
+                (r, format!("imdb:{tt}:s{s:02}e{e:02}"), Some(s), Some(e))
+            }
+            None => (
+                ExternalSearchRequest {
+                    id: Some(format!("imdb:{tt}")),
+                    imdb_id: Some(tt.clone()),
+                    title: Some(tt.clone()),
+                    query: Some(trimmed.to_string()),
+                    ..Default::default()
+                },
+                format!("imdb:{tt}"),
+                None,
+                None,
+            ),
         };
-        let meta = PlayTargetMeta {
-            id: format!("imdb:{tt}"),
-            title: tt,
-            year: None,
-            season: None,
-            episode: None,
-        };
-        return (req, meta);
+        return (req, PlayTargetMeta { id, title: tt, year: None, season, episode });
     }
-
-    if let Some((s, e)) = find_word_episode_tag(trimmed) {
-        let req = ExternalSearchRequest {
-            media_type: Some("series".into()),
-            title: Some(trimmed.to_string()),
-            query: Some(trimmed.to_string()),
-            season: Some(s),
-            episode: Some(e),
-            ..Default::default()
-        };
-        let meta = PlayTargetMeta {
-            id: String::new(),
-            title: trimmed.to_string(),
-            year: None,
-            season: Some(s),
-            episode: Some(e),
-        };
-        return (req, meta);
-    }
-
+    let ep = find_word_episode_tag(trimmed);
     let req = ExternalSearchRequest {
+        media_type: ep.map(|_| "series".into()),
         title: Some(trimmed.to_string()),
         query: Some(trimmed.to_string()),
+        season: ep.map(|(s, _)| s),
+        episode: ep.map(|(_, e)| e),
         ..Default::default()
     };
     let meta = PlayTargetMeta {
         id: String::new(),
         title: trimmed.to_string(),
         year: None,
-        season: None,
-        episode: None,
+        season: ep.map(|(s, _)| s),
+        episode: ep.map(|(_, e)| e),
     };
     (req, meta)
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ExternalSaveResult {
-    pub target: String,
-    #[allow(dead_code)]
-    pub job: Value,
-    #[allow(dead_code)]
-    pub id: String,
-    pub title: String,
-}
-
-// ---- Catalog Browse & Title Details (`/v1/catalog/*`) ----
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct CatalogBrowseItem {
-    pub imdb_id: String,
-    #[allow(dead_code)]
-    pub id: String,
-    #[serde(rename = "type")]
-    pub media_type: String,
-    pub title: String,
-    pub year: Option<u32>,
-    pub rating: String,
-    #[allow(dead_code)]
-    pub runtime: String,
-    #[allow(dead_code)]
-    pub genres: Vec<String>,
-    #[allow(dead_code)]
-    pub description: String,
-    pub poster: String,
-    #[allow(dead_code)]
-    pub backdrop: String,
-    pub in_library: bool,
-    pub saved_locally: bool,
-    #[allow(dead_code)]
-    pub library_copies: usize,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct CatalogBrowseResult {
-    pub items: Vec<CatalogBrowseItem>,
-    #[allow(dead_code)]
-    pub source: String,
-    pub note: Option<String>,
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct CatalogEpisode {
-    pub season: u32,
-    pub episode: u32,
-    #[allow(dead_code)]
-    pub id: String,
-    pub title: String,
-    pub overview: String,
-    #[allow(dead_code)]
-    pub released: String,
-    #[allow(dead_code)]
-    pub thumbnail: String,
-    pub in_library: bool,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct CatalogTitleDetail {
-    pub imdb_id: String,
-    #[allow(dead_code)]
-    pub id: String,
-    #[serde(rename = "type")]
-    pub media_type: String,
-    pub title: String,
-    pub year: Option<u32>,
-    pub rating: String,
-    pub runtime: String,
-    pub genres: Vec<String>,
-    pub description: String,
-    pub cast: Vec<String>,
-    #[allow(dead_code)]
-    pub director: Vec<String>,
-    pub poster: String,
-    #[allow(dead_code)]
-    pub backdrop: String,
-    #[allow(dead_code)]
-    pub source: String,
-    pub in_library: bool,
-    pub saved_locally: bool,
-    #[allow(dead_code)]
-    pub library_copies: usize,
-    pub episodes: Vec<CatalogEpisode>,
 }
 
 // ---- ApiClient Methods ----
 
 impl ApiClient {
     pub fn external_get_config(&self) -> Result<ExternalConfig, String> {
-        let val = self.get("/v1/external/config")?;
-        serde_json::from_value(val).map_err(|e| format!("Parse external config: {e}"))
+        self.get_json("/v1/external/config", "external config")
     }
 
     pub fn external_update_config(&self, patch: &Value) -> Result<ExternalConfig, String> {
-        let val = self.put("/v1/external/config", patch)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse updated external config: {e}"))
+        self.put_json("/v1/external/config", patch, "updated external config")
     }
 
     pub fn external_test(
@@ -1130,20 +445,17 @@ impl ApiClient {
                 obj.insert("config".into(), cfg.clone());
             }
         }
-        let val = self.post("/v1/external/test", &payload, DEFAULT_TIMEOUT)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse external test reply: {e}"))
+        self.post_json("/v1/external/test", &payload, DEFAULT_TIMEOUT, "external test reply")
     }
 
     pub fn external_search(&self, req: &ExternalSearchRequest) -> Result<ExternalSearchResult, String> {
         let payload = serde_json::to_value(req).map_err(|e| format!("Encode search request: {e}"))?;
-        let val = self.post("/v1/external/search", &payload, LONG_TIMEOUT)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse external search reply: {e}"))
+        self.post_json("/v1/external/search", &payload, LONG_TIMEOUT, "external search reply")
     }
 
     pub fn external_play(&self, req: &ExternalSearchRequest) -> Result<ExternalPlayResult, String> {
         let payload = serde_json::to_value(req).map_err(|e| format!("Encode play request: {e}"))?;
-        let val = self.post("/v1/external/play", &payload, LONG_TIMEOUT)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse external play reply: {e}"))
+        self.post_json("/v1/external/play", &payload, LONG_TIMEOUT, "external play reply")
     }
 
     pub fn external_prewarm(&self, req: &ExternalSearchRequest) -> Result<Value, String> {
@@ -1152,15 +464,12 @@ impl ApiClient {
     }
 
     pub fn external_resolve(&self, candidate_id: &str) -> Result<ExternalPlayResult, String> {
-        let payload = json!({ "candidateId": candidate_id });
-        let val = self.post("/v1/external/resolve", &payload, LONG_TIMEOUT)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse external resolve reply: {e}"))
+        self.post_json("/v1/external/resolve", &json!({ "candidateId": candidate_id }), LONG_TIMEOUT, "external resolve reply")
     }
 
     pub fn external_save(&self, req: &ExternalSaveRequest) -> Result<ExternalSaveResult, String> {
         let payload = serde_json::to_value(req).map_err(|e| format!("Encode save request: {e}"))?;
-        let val = self.post("/v1/external/save", &payload, LONG_TIMEOUT)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse external save reply: {e}"))
+        self.post_json("/v1/external/save", &payload, LONG_TIMEOUT, "external save reply")
     }
 
     pub fn catalog_browse_path(
@@ -1210,8 +519,7 @@ impl ApiClient {
         skip: u32,
     ) -> Result<CatalogBrowseResult, String> {
         let path = Self::catalog_browse_path(media_type, list, genre, query, skip);
-        let val = self.get(&path)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse catalog browse reply: {e}"))
+        self.get_json(&path, "catalog browse reply")
     }
 
     pub fn catalog_similar_path(
@@ -1252,8 +560,7 @@ impl ApiClient {
         limit: u32,
     ) -> Result<CatalogBrowseResult, String> {
         let path = Self::catalog_similar_path(imdb_id, media_type, skip, limit);
-        let val = self.get_with_timeout(&path, LONG_TIMEOUT)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse catalog similar reply: {e}"))
+        self.get_json_with_timeout(&path, LONG_TIMEOUT, "catalog similar reply")
     }
 
     pub fn catalog_title(
@@ -1267,8 +574,174 @@ impl ApiClient {
             Some(t) => format!("/v1/catalog/title/{enc}?type={}", percent_encode_component(t)),
             None => format!("/v1/catalog/title/{enc}"),
         };
-        let val = self.get(&path)?;
-        serde_json::from_value(val).map_err(|e| format!("Parse catalog title reply: {e}"))
+        self.get_json(&path, "catalog title reply")
+    }
+}
+
+pub const KEEP_SECRET: &str = "__KEEP__";
+
+pub fn serialize_debrid_item(d: &DebridProviderView) -> Value {
+    json!({
+        "id": d.id,
+        "type": d.provider_type,
+        "name": d.name,
+        "enabled": d.enabled,
+        "priority": d.priority,
+        "apiKey": KEEP_SECRET,
+        "baseUrl": d.base_url,
+        "autoClearQueue": d.auto_clear_queue,
+    })
+}
+
+pub fn serialize_indexer_item(ix: &IndexerView) -> Value {
+    json!({
+        "id": ix.id,
+        "type": ix.indexer_type,
+        "preset": ix.preset,
+        "name": ix.name,
+        "enabled": ix.enabled,
+        "priority": ix.priority,
+        "url": ix.url,
+        "apiKey": KEEP_SECRET,
+        "categories": ix.categories,
+    })
+}
+
+pub fn serialize_usenet_server(s: &UsenetServerView) -> Value {
+    json!({
+        "id": s.id,
+        "name": s.name,
+        "enabled": s.enabled,
+        "host": s.host,
+        "port": s.port,
+        "tls": s.tls,
+        "username": s.username,
+        "password": KEEP_SECRET,
+        "connections": s.connections,
+    })
+}
+
+fn map_items<T>(
+    items: Option<&[T]>,
+    skip_id: Option<&str>,
+    id_of: impl Fn(&T) -> &str,
+    ser: impl Fn(&T) -> Value,
+) -> Vec<Value> {
+    items
+        .map(|slice| slice.iter().filter(|x| skip_id.is_none_or(|id| id_of(x) != id)).map(ser).collect())
+        .unwrap_or_default()
+}
+
+pub fn patch_add_debrid(cfg: Option<&ExternalConfig>, provider_type: &str, name: &str, api_key: &str, base_url: &str) -> Value {
+    let mut list = map_items(cfg.map(|c| c.debrid.as_slice()), None, |d| &d.id, serialize_debrid_item);
+    list.push(json!({
+        "type": provider_type,
+        "name": if name.is_empty() { debrid_label(provider_type) } else { name },
+        "enabled": true,
+        "apiKey": api_key,
+        "baseUrl": base_url,
+    }));
+    json!({ "debrid": list })
+}
+
+pub fn patch_remove_debrid(cfg: Option<&ExternalConfig>, id: &str) -> Value {
+    json!({ "debrid": map_items(cfg.map(|c| c.debrid.as_slice()), Some(id), |d| &d.id, serialize_debrid_item) })
+}
+
+pub fn patch_add_indexer(cfg: Option<&ExternalConfig>, indexer_type: &str, name: &str, url: &str, api_key: &str) -> Value {
+    let mut list = map_items(cfg.map(|c| c.indexers.as_slice()), None, |i| &i.id, serialize_indexer_item);
+    list.push(json!({
+        "type": indexer_type,
+        "name": if name.is_empty() { indexer_label(indexer_type) } else { name },
+        "enabled": true,
+        "url": url,
+        "apiKey": api_key,
+    }));
+    json!({ "indexers": list })
+}
+
+pub fn patch_remove_indexer(cfg: Option<&ExternalConfig>, id: &str) -> Value {
+    json!({ "indexers": map_items(cfg.map(|c| c.indexers.as_slice()), Some(id), |i| &i.id, serialize_indexer_item) })
+}
+
+pub fn patch_add_usenet_server(
+    cfg: Option<&ExternalConfig>,
+    host: &str,
+    port: u16,
+    tls: bool,
+    username: &str,
+    password: &str,
+) -> Value {
+    let mut servers = map_items(
+        cfg.map(|c| c.usenet.servers.as_slice()),
+        None,
+        |s| &s.id,
+        serialize_usenet_server,
+    );
+    servers.push(json!({
+        "name": host,
+        "enabled": true,
+        "host": host,
+        "port": port,
+        "tls": tls,
+        "username": username,
+        "password": password,
+        "connections": 4,
+    }));
+    json!({ "usenet": { "servers": servers } })
+}
+
+pub fn patch_remove_usenet_server(cfg: Option<&ExternalConfig>, id: &str) -> Value {
+    let servers = map_items(
+        cfg.map(|c| c.usenet.servers.as_slice()),
+        Some(id),
+        |s| &s.id,
+        serialize_usenet_server,
+    );
+    json!({ "usenet": { "servers": servers } })
+}
+
+pub fn patch_usenet_bridge(enabled: bool, bridge_type: &str, url: &str, raw_key: &str) -> Value {
+    let key = if raw_key.is_empty() { KEEP_SECRET } else { raw_key };
+    json!({ "usenet": { "bridge": { "enabled": enabled, "type": bridge_type, "url": url, "apiKey": key } } })
+}
+
+pub fn patch_home_relay(enabled: bool, url: &str, raw_token: &str) -> Value {
+    let tok = if raw_token.is_empty() { KEEP_SECRET } else { raw_token };
+    json!({ "homeRelay": { "enabled": enabled, "url": url, "apiToken": tok } })
+}
+
+pub fn patch_ranking(
+    allow_clearnet: bool,
+    max_resolution: &str,
+    prefer_cached: bool,
+    prefer_hdr: bool,
+    exclude_cam: bool,
+) -> Value {
+    json!({
+        "allowExternalOverClearnet": allow_clearnet,
+        "ranking": {
+            "maxResolution": max_resolution,
+            "preferCached": prefer_cached,
+            "preferHdr": prefer_hdr,
+            "excludeCam": exclude_cam,
+        }
+    })
+}
+
+pub fn format_test_reply(reply: &ExternalTestResult) -> Result<String, String> {
+    if reply.ok {
+        Ok(if reply.detail.is_empty() {
+            "Connection succeeded.".into()
+        } else {
+            format!("Test passed: {}", reply.detail)
+        })
+    } else {
+        Err(if reply.detail.is_empty() {
+            "Connection test failed.".into()
+        } else {
+            reply.detail.clone()
+        })
     }
 }
 
@@ -1486,7 +959,7 @@ mod tests {
             );
             stream.write_all(header.as_bytes()).expect("write header");
             stream.write_all(&body).expect("write body");
-            let _ = stream.flush();
+            stream.flush().expect("flush");
             req_line
         });
 

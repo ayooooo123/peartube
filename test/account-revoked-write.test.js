@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
+import { until } from './helpers/common.mjs'
 
 const dirs = []
 const tmp = (label) => {
@@ -16,16 +17,6 @@ const tmp = (label) => {
 after(() => {
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 })
-
-async function until(fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise((resolve) => setTimeout(resolve, 150))
-  }
-}
 
 const watch = (id, positionMs) => ({
   key: id,

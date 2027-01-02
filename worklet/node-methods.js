@@ -2,6 +2,7 @@ import { join } from 'node:path'
 import { generateRecoveryPhrase } from '../src/mnemonic.js'
 import { purgeDirContentsSafe } from '../src/node/safe-dir-scan.js'
 import { removeEntries } from '../src/http.js'
+import { logQuiet } from '../src/node/runtime-guards.js'
 
 // Only the save jobs of these providers write `<name>-work` (src/providers/youtube.js, rumble.js, soundcloud.js).
 // Acquire jobs use their own `ubit-dl-*` folders, and Soulseek uses `.slsk-job-*`, so neither of them holds these.
@@ -42,6 +43,28 @@ export function createNodeMethods({
     }
     check()
     return controller[method](params, check)
+  }
+
+  async function withUpdate(fn) {
+    const res = await fn(await current())
+    update()
+    return res
+  }
+
+  async function vaultMutate(fn, statusOf = (n) => n.vaultStatus()) {
+    const n = await current()
+    const res = fn(n)
+    send({ event: 'vault', vault: statusOf(n, res) })
+    update()
+    return res
+  }
+
+  async function accountMutate(fn) {
+    const n = await current()
+    const res = await fn(n)
+    if (res?.queued) send({ event: 'vault', vault: n.vaultStatus() })
+    else send({ event: 'account' })
+    return res
   }
 
   return {
@@ -89,50 +112,26 @@ export function createNodeMethods({
     },
     identity: async ({ revealMnemonic = false } = {}) =>
       (await current()).identity({ revealMnemonic }),
-    ensureVault: async () => {
-      const n = await current()
-      const res = n.ensureVault()
-      update()
-      return res
-    },
+    ensureVault: () => withUpdate((n) => n.ensureVault()),
     vaultStatus: async () => (await current()).vaultStatus(),
-    vaultSetup: async (params) => {
-      const n = await current()
-      const res = n.setupVault(params)
-      send({ event: 'vault', vault: res.status })
-      update()
-      return res
-    },
-    vaultUnlock: async (params) => {
-      const n = await current()
-      const res = n.unlockVault(params)
-      send({ event: 'vault', vault: res.status })
-      update()
-      return res
-    },
-    vaultLock: async () => {
-      const n = await current()
-      const st = n.lockVault()
-      send({ event: 'vault', vault: st })
-      update()
-      return st
-    },
-    vaultAddSlot: async (params) => {
-      const n = await current()
-      const slot = n.addVaultSlot(params)
-      send({ event: 'vault', vault: n.vaultStatus() })
-      update()
-      return slot
-    },
-    vaultRemoveSlot: async ({ id, force = false } = {}) => {
-      const n = await current()
-      const res = n.removeVaultSlot(id, { force })
-      send({ event: 'vault', vault: n.vaultStatus() })
-      update()
-      return res
-    },
-    // `owner`: the vault's seal key when the app sent the refused write that it now retries ('': not known). After an
-    // account switch the vault seals for the new account, whose unlock would replay the record into that account.
+    vaultSetup: (params) =>
+      vaultMutate(
+        (n) => n.setupVault(params),
+        (_n, r) => r.status
+      ),
+    vaultUnlock: (params) =>
+      vaultMutate(
+        (n) => n.unlockVault(params),
+        (_n, r) => r.status
+      ),
+    vaultLock: () =>
+      vaultMutate(
+        (n) => n.lockVault(),
+        (_n, st) => st
+      ),
+    vaultAddSlot: (params) => vaultMutate((n) => n.addVaultSlot(params)),
+    vaultRemoveSlot: ({ id, force = false } = {}) =>
+      vaultMutate((n) => n.removeVaultSlot(id, { force })),
     vaultSealPending: async ({ record, owner = '' } = {}) => {
       const n = await current()
       if (owner && owner !== n.vaultStatus().sealPublicKey)
@@ -144,20 +143,8 @@ export function createNodeMethods({
     accountGet: async ({ key } = {}) => (await current()).accountGet(key),
     accountMergePlan: async ({ localSnapshot, local } = {}) =>
       (await current()).accountMergePlan(localSnapshot ?? local ?? {}),
-    accountPut: async ({ key, value } = {}) => {
-      const n = await current()
-      const res = await n.accountPut(key, value)
-      if (res?.queued) send({ event: 'vault', vault: n.vaultStatus() })
-      else send({ event: 'account' })
-      return res
-    },
-    accountDelete: async ({ key } = {}) => {
-      const n = await current()
-      const res = await n.accountDelete(key)
-      if (res?.queued) send({ event: 'vault', vault: n.vaultStatus() })
-      else send({ event: 'account' })
-      return res
-    },
+    accountPut: ({ key, value } = {}) => accountMutate((n) => n.accountPut(key, value)),
+    accountDelete: ({ key } = {}) => accountMutate((n) => n.accountDelete(key)),
     pairStart: async (params) => (await current()).pairStart(params),
     pairCancel: async ({ reason = 'cancelled' } = {}) => (await current()).pairCancel(reason),
     pairStatus: async () => (await current()).pairStatus(),
@@ -167,26 +154,22 @@ export function createNodeMethods({
     pairJoin: async (params) => (await current()).pairJoin(params),
     pairAccept: async (params) => (await current()).pairAccept(params),
     generateRecoveryPhrase: async ({ wordCount = 12 } = {}) => generateRecoveryPhrase(wordCount),
-    claimDevice: async ({ masterSeed = '', mnemonic = '', alias = '' } = {}) => {
-      const n = await current()
-      const res = masterSeed
-        ? await n.claimWithSeed(masterSeed, { alias })
-        : await n.claimWithMnemonic(mnemonic, { alias })
-      if (!res.reopenNeeded) await n.accountClaimDevice(alias).catch(() => {})
-      update()
-      return res
-    },
+    claimDevice: ({ masterSeed = '', mnemonic = '', alias = '' } = {}) =>
+      withUpdate(async (n) => {
+        const res = masterSeed
+          ? await n.claimWithSeed(masterSeed, { alias })
+          : await n.claimWithMnemonic(mnemonic, { alias })
+        if (!res.reopenNeeded) {
+          await n.accountClaimDevice(alias).catch(logQuiet('worklet accountClaimDevice failed:'))
+        }
+        return res
+      }),
     migrateLocalLibrary: async ({ legacyDirs = [], cleanupGhosts = true, force = false } = {}) => {
       const n = await current()
-      const res = await n.migrateLocalLibrary({
-        legacyDirs,
-        cleanupGhosts,
-        force
-      })
+      const res = await n.migrateLocalLibrary({ legacyDirs, cleanupGhosts, force })
       if (res.migrated > 0 || res.cleanedSources.length > 0) update()
       return res
     },
-    // Copies owned media out of pre-unification store folders. The folders stay.
     reclaimLegacyStorage: async ({ legacyDirs = [] } = {}) => {
       const res = await (
         await current()
@@ -197,52 +180,37 @@ export function createNodeMethods({
       if (res.migrated > 0) update()
       return res
     },
-    renameWriter: async ({ writer, name = '', alias = '' }) => {
-      const res = await (await current()).renameWriter(writer, name || alias)
-      update()
-      return res
-    },
-    revokeWriter: async ({ writer, purgeEntries = false }) => {
-      const res = await (await current()).revokeWriter(writer, { purgeEntries })
-      update()
-      return res
-    },
-    rotateEpoch: async () => {
-      const res = await (await current()).rotateEpoch()
-      update()
-      return res
-    },
-    clearCache: async ({ key = null } = {}) => {
-      const n = await current()
-      const res = await n.clearCache(key)
-      let extraReclaimed = 0
-      if (!key) {
-        const api = getPeerApi()
-        const ext = await api?.external?.clearCache?.().catch(() => ({ reclaimedBytes: 0 }))
-        extraReclaimed += Number(ext?.reclaimedBytes) || 0
-        extraReclaimed += clearIdleWorkDirs(api?.storage, api)
-      }
-      update()
-      return {
-        clearedBytes: Number(res?.clearedBytes) || 0,
-        reclaimedBytes: (Number(res?.reclaimedBytes) || 0) + extraReclaimed
-      }
-    },
-    pin: async ({ key, on = true } = {}) => {
-      const res = await (await current()).pin(key, on)
-      update()
-      return res
-    },
+    renameWriter: ({ writer, name = '', alias = '' }) =>
+      withUpdate((n) => n.renameWriter(writer, name || alias)),
+    revokeWriter: ({ writer, purgeEntries = false }) =>
+      withUpdate((n) => n.revokeWriter(writer, { purgeEntries })),
+    rotateEpoch: () => withUpdate((n) => n.rotateEpoch()),
+    clearCache: ({ key = null } = {}) =>
+      withUpdate(async (n) => {
+        const res = await n.clearCache(key)
+        let extraReclaimed = 0
+        if (!key) {
+          const api = getPeerApi()
+          const ext = await api?.external
+            ?.clearCache?.()
+            .catch(logQuiet('worklet external clearCache failed:', { reclaimedBytes: 0 }))
+          extraReclaimed += Number(ext?.reclaimedBytes) || 0
+          extraReclaimed += clearIdleWorkDirs(api?.storage, api)
+        }
+        return {
+          clearedBytes: Number(res?.clearedBytes) || 0,
+          reclaimedBytes: (Number(res?.reclaimedBytes) || 0) + extraReclaimed
+        }
+      }),
+    pin: ({ key, on = true } = {}) => withUpdate((n) => n.pin(key, on)),
     pins: async () => (await current()).pins(),
     storageBreakdown: async () => (await current()).storageBreakdown(getStorageContext?.() || {}),
-    setCacheMax: async ({ maxBytes = 0 } = {}) => {
-      const cacheMaxBytes = (await current()).setCacheMaxBytes(maxBytes)
-      getPeerApi()
-        ?.external?.applyNodeState?.()
-        .catch(() => {})
-      update()
-      return { cacheMaxBytes }
-    },
+    setCacheMax: ({ maxBytes = 0 } = {}) =>
+      withUpdate((n) => {
+        const cacheMaxBytes = n.setCacheMaxBytes(maxBytes)
+        getPeerApi()?.external?.applyNodeState?.().catch(logQuiet('worklet applyNodeState failed:'))
+        return { cacheMaxBytes }
+      }),
     castStatus: async () => (await ensureCast()).status(),
     // The cast status plus `pairedId`, the saved receiver the pairing produced.
     castPair: async (params) => {

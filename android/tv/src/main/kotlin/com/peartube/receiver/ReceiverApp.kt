@@ -41,7 +41,7 @@ class ReceiverApp : Application() {
         runCatching {
             val tmpDir = File(cacheDir, "tmp").apply { mkdirs() }
             Os.setenv("TMPDIR", tmpDir.absolutePath, true)
-        }
+        }.onFailure { err -> Log.w("PearTubeTV", "Failed to set TMPDIR: ${err.message}") }
         val engine = ReceiverWorker(this) { availability.backgroundAllowed }
         val startedAtMs = SystemClock.elapsedRealtime()
         appScope.launch {

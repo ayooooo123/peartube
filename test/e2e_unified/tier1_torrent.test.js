@@ -18,7 +18,7 @@ import { startRelay } from './lib/relay-harness.mjs'
 const RUNTIME = process.env.PEARTUBE_E2E_RUNTIME === 'rust' ? 'rust' : 'js'
 const testCleanups = new WeakMap()
 
-async function drainCleanups (stack) {
+async function drainCleanups(stack) {
   const errs = []
   while (stack.length) {
     const cleanup = stack.pop()
@@ -32,7 +32,7 @@ async function drainCleanups (stack) {
   if (errs.length > 1) throw new AggregateError(errs, 'test cleanup failed')
 }
 
-function onCleanup (t, fn) {
+function onCleanup(t, fn) {
   let stack = testCleanups.get(t)
   if (!stack) {
     stack = []
@@ -42,11 +42,11 @@ function onCleanup (t, fn) {
   stack.push(fn)
 }
 
-function sha256Hex (buf) {
+function sha256Hex(buf) {
   return createHash('sha256').update(buf).digest('hex')
 }
 
-function isPidAlive (pid) {
+function isPidAlive(pid) {
   try {
     process.kill(pid, 0)
     return true
@@ -55,7 +55,7 @@ function isPidAlive (pid) {
   }
 }
 
-function encodePercent (buf) {
+function encodePercent(buf) {
   let out = ''
   for (let i = 0; i < buf.length; i++) {
     out += '%' + buf[i].toString(16).padStart(2, '0')
@@ -63,7 +63,7 @@ function encodePercent (buf) {
   return out
 }
 
-async function fetchStream (relay, streamUrl, init = {}) {
+async function fetchStream(relay, streamUrl, init = {}) {
   const res = await fetch(`${relay.url}${streamUrl}`, {
     method: init.method || 'GET',
     headers: init.headers || {},
@@ -73,7 +73,7 @@ async function fetchStream (relay, streamUrl, init = {}) {
   return { status: res.status, headers: res.headers, buf }
 }
 
-async function queryTrackerNonSeederPeers (swarm, infoHash) {
+async function queryTrackerNonSeederPeers(swarm, infoHash) {
   const rawHash = Buffer.from(infoHash, 'hex')
   const rawPeer = Buffer.from('-PT0001-0123456789ab', 'ascii')
   const url = `${swarm.trackerUrl}?info_hash=${encodePercent(rawHash)}&peer_id=${encodePercent(rawPeer)}&port=0&compact=1`
@@ -91,7 +91,7 @@ async function queryTrackerNonSeederPeers (swarm, infoHash) {
   return out
 }
 
-async function setupStremioTorrentRelay (t, { torrents, torrentConfig = {} }) {
+async function setupStremioTorrentRelay(t, { torrents, torrentConfig = {} }) {
   const eco = await startMockEcosystem({ torrents })
   onCleanup(t, () => eco.close())
 
@@ -102,14 +102,16 @@ async function setupStremioTorrentRelay (t, { torrents, torrentConfig = {} }) {
     method: 'PUT',
     body: {
       torrent: { enabled: true, dhtEnabled: false, ...torrentConfig },
-      indexers: [{ id: 'ix-stremio', type: 'stremio', name: 'MockStremio', url: `${eco.baseUrl}/stremio` }]
+      indexers: [
+        { id: 'ix-stremio', type: 'stremio', name: 'MockStremio', url: `${eco.baseUrl}/stremio` }
+      ]
     }
   })
   assert.equal(cfgRes.status, 200)
   return { eco, relay }
 }
 
-async function setupTorznabTorrentRelay (t, { torrents, torrentConfig = {} }) {
+async function setupTorznabTorrentRelay(t, { torrents, torrentConfig = {} }) {
   const eco = await startMockEcosystem({ torrents })
   onCleanup(t, () => eco.close())
 
@@ -120,14 +122,22 @@ async function setupTorznabTorrentRelay (t, { torrents, torrentConfig = {} }) {
     method: 'PUT',
     body: {
       torrent: { enabled: true, dhtEnabled: false, ...torrentConfig },
-      indexers: [{ id: 'ix-torz', type: 'torznab', name: 'MockTorznab', url: `${eco.baseUrl}/torznab`, apiKey: 'k1' }]
+      indexers: [
+        {
+          id: 'ix-torz',
+          type: 'torznab',
+          name: 'MockTorznab',
+          url: `${eco.baseUrl}/torznab`,
+          apiKey: 'k1'
+        }
+      ]
     }
   })
   assert.equal(cfgRes.status, 200)
   return { eco, relay }
 }
 
-function assertEmbeddedCapabilities (caps) {
+function assertEmbeddedCapabilities(caps) {
   assert.ok(caps && typeof caps === 'object', 'expected capabilities object')
   assert.ok(caps.torrent && typeof caps.torrent === 'object', 'expected capabilities.torrent')
   assert.equal(caps.torrent.available, true)
@@ -136,12 +146,13 @@ function assertEmbeddedCapabilities (caps) {
   assert.equal(caps.ready, true)
 }
 
-function normalizePlayResult (data) {
+function normalizePlayResult(data) {
   assert.ok(data && typeof data === 'object', 'expected play/resolve response object')
   const mode = data.mode ?? (data.kind === 'stream' ? 'external' : data.kind)
   const streamUrl = data.streamUrl || data.entry?.streamUrl || ''
   const token = data.token ?? data.streamToken ?? ''
-  const canSave = typeof data.canSaveToPearTube === 'boolean' ? data.canSaveToPearTube : data.canSave
+  const canSave =
+    typeof data.canSaveToPearTube === 'boolean' ? data.canSaveToPearTube : data.canSave
   return {
     mode,
     streamUrl,
@@ -152,12 +163,15 @@ function normalizePlayResult (data) {
   }
 }
 
-async function findTrackerPeersWithin (swarm, infoHash, timeoutMs) {
+async function findTrackerPeersWithin(swarm, infoHash, timeoutMs) {
   try {
-    return await waitFor(async () => {
-      const list = await queryTrackerNonSeederPeers(swarm, infoHash)
-      return list.length > 0 ? list : null
-    }, { timeoutMs, intervalMs: 150, label: 'non-seeder peer on tracker' })
+    return await waitFor(
+      async () => {
+        const list = await queryTrackerNonSeederPeers(swarm, infoHash)
+        return list.length > 0 ? list : null
+      },
+      { timeoutMs, intervalMs: 150, label: 'non-seeder peer on tracker' }
+    )
   } catch {
     return []
   }
@@ -167,7 +181,7 @@ async function findTrackerPeersWithin (swarm, infoHash, timeoutMs) {
 // F1: Embedded BitTorrent Engine Capabilities & Config (/v1/external/config)
 // ============================================================================
 
-test('F1.T1: default relay reports embedded torrent engine ready without external sidecar', async t => {
+test('F1.T1: default relay reports embedded torrent engine ready without external sidecar', async (t) => {
   const relay = await startRelay({ runtime: RUNTIME })
   onCleanup(t, () => relay.close())
 
@@ -180,7 +194,7 @@ test('F1.T1: default relay reports embedded torrent engine ready without externa
   assert.ok(res.data.capabilities.torrent.cacheMaxBytes > 0)
 })
 
-test('F1.T2: PUT /v1/external/config updates and reflects embedded torrent knobs', async t => {
+test('F1.T2: PUT /v1/external/config updates and reflects embedded torrent knobs', async (t) => {
   const relay = await startRelay({ runtime: RUNTIME })
   onCleanup(t, () => relay.close())
 
@@ -211,7 +225,7 @@ test('F1.T2: PUT /v1/external/config updates and reflects embedded torrent knobs
   assert.equal(putRes.data.capabilities.torrent.seedingEnabled, true)
 })
 
-test('F1.T3: POST /v1/external/test kind=torrent succeeds for embedded engine', async t => {
+test('F1.T3: POST /v1/external/test kind=torrent succeeds for embedded engine', async (t) => {
   const relay = await startRelay({ runtime: RUNTIME })
   onCleanup(t, () => relay.close())
 
@@ -223,10 +237,12 @@ test('F1.T3: POST /v1/external/test kind=torrent succeeds for embedded engine', 
   assert.equal(res.data.ok, true)
 })
 
-test('F1.T4: torrent config persists across relay restart with 0600 file permissions', async t => {
+test('F1.T4: torrent config persists across relay restart with 0600 file permissions', async (t) => {
   const storageDir = mkdtempSync(join(tmpdir(), 'peartube-e2e-persist-'))
   chmodSync(storageDir, 0o700)
-  onCleanup(t, () => rmSync(storageDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }))
+  onCleanup(t, () =>
+    rmSync(storageDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+  )
 
   const relay1 = await startRelay({
     runtime: RUNTIME,
@@ -270,7 +286,7 @@ test('F1.T4: torrent config persists across relay restart with 0600 file permiss
   assert.equal(getRes.data.torrent.seedRatioLimit, 2.0)
 })
 
-test('F1.T5: disabling and re-enabling torrent toggles capabilities.torrent.mode cleanly', async t => {
+test('F1.T5: disabling and re-enabling torrent toggles capabilities.torrent.mode cleanly', async (t) => {
   const relay = await startRelay({ runtime: RUNTIME })
   onCleanup(t, () => relay.close())
 
@@ -295,7 +311,7 @@ test('F1.T5: disabling and re-enabling torrent toggles capabilities.torrent.mode
 // F2: Magnet Resolution & Multi-File Selection (fileIdx / SxxEyy)
 // ============================================================================
 
-test('F2.T1: resolves single-file MKV magnet via Stremio indexer and streams exact bytes', async t => {
+test('F2.T1: resolves single-file MKV magnet via Stremio indexer and streams exact bytes', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -306,17 +322,19 @@ test('F2.T1: resolves single-file MKV magnet via Stremio indexer and streams exa
   })
 
   const { relay } = await setupStremioTorrentRelay(t, {
-    torrents: [{
-      source: 'stremio',
-      imdbId: 'tt0133093',
-      title: 'Single.Film.2024.1080p',
-      filename: 'Single.Film.2024.1080p.mkv',
-      infoHash: fixture.infoHash,
-      fileIdx: 0,
-      sizeBytes: mkv.length,
-      seeders: 25,
-      trackers: [swarm.trackerUrl]
-    }]
+    torrents: [
+      {
+        source: 'stremio',
+        imdbId: 'tt0133093',
+        title: 'Single.Film.2024.1080p',
+        filename: 'Single.Film.2024.1080p.mkv',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mkv.length,
+        seeders: 25,
+        trackers: [swarm.trackerUrl]
+      }
+    ]
   })
 
   const searchRes = await relay.apiJson('/v1/external/search', {
@@ -343,7 +361,7 @@ test('F2.T1: resolves single-file MKV magnet via Stremio indexer and streams exa
   assert.equal(sha256Hex(stream.buf), fixture.files[0].sha256)
 })
 
-test('F2.T2: selects explicit fileIdx inside multi-file season pack', async t => {
+test('F2.T2: selects explicit fileIdx inside multi-file season pack', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -360,24 +378,32 @@ test('F2.T2: selects explicit fileIdx inside multi-file season pack', async t =>
   })
 
   const { relay } = await setupStremioTorrentRelay(t, {
-    torrents: [{
-      source: 'stremio',
-      imdbId: 'tt0903747',
-      season: 1,
-      episode: 2,
-      title: 'SeasonPack.S01E02.1080p',
-      filename: 'Ep02.mkv',
-      infoHash: fixture.infoHash,
-      fileIdx: 1,
-      sizeBytes: ep2.length,
-      seeders: 19,
-      trackers: [swarm.trackerUrl]
-    }]
+    torrents: [
+      {
+        source: 'stremio',
+        imdbId: 'tt0903747',
+        season: 1,
+        episode: 2,
+        title: 'SeasonPack.S01E02.1080p',
+        filename: 'Ep02.mkv',
+        infoHash: fixture.infoHash,
+        fileIdx: 1,
+        sizeBytes: ep2.length,
+        seeders: 19,
+        trackers: [swarm.trackerUrl]
+      }
+    ]
   })
 
   const searchRes = await relay.apiJson('/v1/external/search', {
     method: 'POST',
-    body: { id: 'imdb:tt0903747:s01e02', type: 'series', season: 1, episode: 2, title: 'Breaking Bad' }
+    body: {
+      id: 'imdb:tt0903747:s01e02',
+      type: 'series',
+      season: 1,
+      episode: 2,
+      title: 'Breaking Bad'
+    }
   })
   assert.equal(searchRes.status, 200)
   assert.ok(searchRes.data.candidates.length >= 1)
@@ -397,7 +423,7 @@ test('F2.T2: selects explicit fileIdx inside multi-file season pack', async t =>
   assert.equal(sha256Hex(stream.buf), fixture.files[1].sha256)
 })
 
-test('F2.T3: auto-selects SxxEyy episode inside multi-file torrent when fileIdx is omitted', async t => {
+test('F2.T3: auto-selects SxxEyy episode inside multi-file torrent when fileIdx is omitted', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -414,17 +440,19 @@ test('F2.T3: auto-selects SxxEyy episode inside multi-file torrent when fileIdx 
   })
 
   const { relay } = await setupTorznabTorrentRelay(t, {
-    torrents: [{
-      source: 'torznab',
-      imdbId: 'tt0903747',
-      season: 1,
-      episode: 2,
-      title: 'Show.S01.Complete.1080p',
-      infoHash: fixture.infoHash,
-      magnet: fixture.magnet,
-      sizeBytes: ep1.length + ep2.length + ep3.length,
-      seeders: 30
-    }]
+    torrents: [
+      {
+        source: 'torznab',
+        imdbId: 'tt0903747',
+        season: 1,
+        episode: 2,
+        title: 'Show.S01.Complete.1080p',
+        infoHash: fixture.infoHash,
+        magnet: fixture.magnet,
+        sizeBytes: ep1.length + ep2.length + ep3.length,
+        seeders: 30
+      }
+    ]
   })
 
   const playRes = await relay.apiJson('/v1/external/play', {
@@ -443,7 +471,7 @@ test('F2.T3: auto-selects SxxEyy episode inside multi-file torrent when fileIdx 
   assert.equal(sha256Hex(stream.buf), fixture.files[1].sha256)
 })
 
-test('F2.T4: selects largest video file (skipping sample & text) for movie magnet without fileIdx', async t => {
+test('F2.T4: selects largest video file (skipping sample & text) for movie magnet without fileIdx', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -460,15 +488,17 @@ test('F2.T4: selects largest video file (skipping sample & text) for movie magne
   })
 
   const { relay } = await setupTorznabTorrentRelay(t, {
-    torrents: [{
-      source: 'torznab',
-      imdbId: 'tt0133093',
-      title: 'Movie.2024.1080p',
-      infoHash: fixture.infoHash,
-      magnet: fixture.magnet,
-      sizeBytes: sample.length + readme.length + feature.length,
-      seeders: 44
-    }]
+    torrents: [
+      {
+        source: 'torznab',
+        imdbId: 'tt0133093',
+        title: 'Movie.2024.1080p',
+        infoHash: fixture.infoHash,
+        magnet: fixture.magnet,
+        sizeBytes: sample.length + readme.length + feature.length,
+        seeders: 44
+      }
+    ]
   })
 
   const searchRes = await relay.apiJson('/v1/external/search', {
@@ -493,7 +523,7 @@ test('F2.T4: selects largest video file (skipping sample & text) for movie magne
   assert.equal(sha256Hex(stream.buf), fixture.files[2].sha256)
 })
 
-test('F2.T5: POST /v1/external/play resolves magnet directly in cascade without debrid', async t => {
+test('F2.T5: POST /v1/external/play resolves magnet directly in cascade without debrid', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -504,17 +534,19 @@ test('F2.T5: POST /v1/external/play resolves magnet directly in cascade without 
   })
 
   const { relay } = await setupStremioTorrentRelay(t, {
-    torrents: [{
-      source: 'stremio',
-      imdbId: 'tt0133093',
-      title: 'The.Matrix.1999.1080p',
-      filename: 'The.Matrix.1999.1080p.mkv',
-      infoHash: fixture.infoHash,
-      fileIdx: 0,
-      sizeBytes: mkv.length,
-      seeders: 35,
-      trackers: [swarm.trackerUrl]
-    }]
+    torrents: [
+      {
+        source: 'stremio',
+        imdbId: 'tt0133093',
+        title: 'The.Matrix.1999.1080p',
+        filename: 'The.Matrix.1999.1080p.mkv',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mkv.length,
+        seeders: 35,
+        trackers: [swarm.trackerUrl]
+      }
+    ]
   })
 
   const playRes = await relay.apiJson('/v1/external/play', {
@@ -535,7 +567,7 @@ test('F2.T5: POST /v1/external/play resolves magnet directly in cascade without 
 // F3: Byte-Range Seekable Streaming & Performance Targets (HTTP 206 / HEAD)
 // ============================================================================
 
-test('F3.T1: HEAD on resolved torrent stream returns 200, Accept-Ranges, Content-Length, Content-Type', async t => {
+test('F3.T1: HEAD on resolved torrent stream returns 200, Accept-Ranges, Content-Length, Content-Type', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -546,17 +578,19 @@ test('F3.T1: HEAD on resolved torrent stream returns 200, Accept-Ranges, Content
   })
 
   const { relay } = await setupStremioTorrentRelay(t, {
-    torrents: [{
-      source: 'stremio',
-      imdbId: 'tt0133093',
-      title: 'HeadProbe.2024',
-      filename: 'HeadProbe.2024.mp4',
-      infoHash: fixture.infoHash,
-      fileIdx: 0,
-      sizeBytes: mp4.length,
-      seeders: 15,
-      trackers: [swarm.trackerUrl]
-    }]
+    torrents: [
+      {
+        source: 'stremio',
+        imdbId: 'tt0133093',
+        title: 'HeadProbe.2024',
+        filename: 'HeadProbe.2024.mp4',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mp4.length,
+        seeders: 15,
+        trackers: [swarm.trackerUrl]
+      }
+    ]
   })
 
   const playRes = await relay.apiJson('/v1/external/play', {
@@ -565,7 +599,9 @@ test('F3.T1: HEAD on resolved torrent stream returns 200, Accept-Ranges, Content
   })
   assert.equal(playRes.status, 200)
 
-  const headRes = await fetchStream(relay, normalizePlayResult(playRes.data).streamUrl, { method: 'HEAD' })
+  const headRes = await fetchStream(relay, normalizePlayResult(playRes.data).streamUrl, {
+    method: 'HEAD'
+  })
   assert.equal(headRes.status, 200)
   assert.equal(headRes.headers.get('accept-ranges'), 'bytes')
   assert.equal(Number(headRes.headers.get('content-length')), mp4.length)
@@ -573,7 +609,7 @@ test('F3.T1: HEAD on resolved torrent stream returns 200, Accept-Ranges, Content
   assert.equal(headRes.buf.length, 0)
 })
 
-test('F3.T2: header, trailer, and suffix HTTP 206 Range reads return bit-exact slices', async t => {
+test('F3.T2: header, trailer, and suffix HTTP 206 Range reads return bit-exact slices', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -584,17 +620,19 @@ test('F3.T2: header, trailer, and suffix HTTP 206 Range reads return bit-exact s
   })
 
   const { relay } = await setupStremioTorrentRelay(t, {
-    torrents: [{
-      source: 'stremio',
-      imdbId: 'tt0133093',
-      title: 'RangeSlices.2024',
-      filename: 'RangeSlices.2024.mkv',
-      infoHash: fixture.infoHash,
-      fileIdx: 0,
-      sizeBytes: mkv.length,
-      seeders: 20,
-      trackers: [swarm.trackerUrl]
-    }]
+    torrents: [
+      {
+        source: 'stremio',
+        imdbId: 'tt0133093',
+        title: 'RangeSlices.2024',
+        filename: 'RangeSlices.2024.mkv',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mkv.length,
+        seeders: 20,
+        trackers: [swarm.trackerUrl]
+      }
+    ]
   })
 
   const playRes = await relay.apiJson('/v1/external/play', {
@@ -626,7 +664,7 @@ test('F3.T2: header, trailer, and suffix HTTP 206 Range reads return bit-exact s
   verifyByteSlices(suffixSlice.buf, mkv, 260_096)
 })
 
-test('F3.T3: multi-piece backward and forward mid-file seeks return bit-exact slices', async t => {
+test('F3.T3: multi-piece backward and forward mid-file seeks return bit-exact slices', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -637,17 +675,19 @@ test('F3.T3: multi-piece backward and forward mid-file seeks return bit-exact sl
   })
 
   const { relay } = await setupStremioTorrentRelay(t, {
-    torrents: [{
-      source: 'stremio',
-      imdbId: 'tt0133093',
-      title: 'SeekJump.2024',
-      filename: 'SeekJump.2024.mkv',
-      infoHash: fixture.infoHash,
-      fileIdx: 0,
-      sizeBytes: mkv.length,
-      seeders: 20,
-      trackers: [swarm.trackerUrl]
-    }]
+    torrents: [
+      {
+        source: 'stremio',
+        imdbId: 'tt0133093',
+        title: 'SeekJump.2024',
+        filename: 'SeekJump.2024.mkv',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mkv.length,
+        seeders: 20,
+        trackers: [swarm.trackerUrl]
+      }
+    ]
   })
 
   const playRes = await relay.apiJson('/v1/external/play', {
@@ -674,7 +714,7 @@ test('F3.T3: multi-piece backward and forward mid-file seeks return bit-exact sl
   }
 })
 
-test('F3.T4: full sequential GET stream matches fixture SHA-256', async t => {
+test('F3.T4: full sequential GET stream matches fixture SHA-256', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -685,17 +725,19 @@ test('F3.T4: full sequential GET stream matches fixture SHA-256', async t => {
   })
 
   const { relay } = await setupStremioTorrentRelay(t, {
-    torrents: [{
-      source: 'stremio',
-      imdbId: 'tt0133093',
-      title: 'Sequential.2024',
-      filename: 'Sequential.2024.mp4',
-      infoHash: fixture.infoHash,
-      fileIdx: 0,
-      sizeBytes: mp4.length,
-      seeders: 22,
-      trackers: [swarm.trackerUrl]
-    }]
+    torrents: [
+      {
+        source: 'stremio',
+        imdbId: 'tt0133093',
+        title: 'Sequential.2024',
+        filename: 'Sequential.2024.mp4',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mp4.length,
+        seeders: 22,
+        trackers: [swarm.trackerUrl]
+      }
+    ]
   })
 
   const playRes = await relay.apiJson('/v1/external/play', {
@@ -710,7 +752,7 @@ test('F3.T4: full sequential GET stream matches fixture SHA-256', async t => {
   assert.equal(sha256Hex(stream.buf), fixture.files[0].sha256)
 })
 
-test('F3.T5: startup latency, seek latency, and sequential throughput meet local swarm SLA', async t => {
+test('F3.T5: startup latency, seek latency, and sequential throughput meet local swarm SLA', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 32768 })
   onCleanup(t, () => swarm.close())
 
@@ -722,17 +764,19 @@ test('F3.T5: startup latency, seek latency, and sequential throughput meet local
   })
 
   const { relay } = await setupStremioTorrentRelay(t, {
-    torrents: [{
-      source: 'stremio',
-      imdbId: 'tt0133093',
-      title: 'PerfSla.2024',
-      filename: 'PerfSla.2024.mkv',
-      infoHash: fixture.infoHash,
-      fileIdx: 0,
-      sizeBytes,
-      seeders: 30,
-      trackers: [swarm.trackerUrl]
-    }]
+    torrents: [
+      {
+        source: 'stremio',
+        imdbId: 'tt0133093',
+        title: 'PerfSla.2024',
+        filename: 'PerfSla.2024.mkv',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes,
+        seeders: 30,
+        trackers: [swarm.trackerUrl]
+      }
+    ]
   })
 
   const startup = await measureTiming(async () => {
@@ -749,7 +793,10 @@ test('F3.T5: startup latency, seek latency, and sequential throughput meet local
     verifyByteSlices(first.buf, mkv, 0)
     return streamUrl
   })
-  assert.ok(startup.elapsedMs < 10_000, `Expected startup < 10000ms, got ${startup.elapsedMs.toFixed(1)}ms`)
+  assert.ok(
+    startup.elapsedMs < 10_000,
+    `Expected startup < 10000ms, got ${startup.elapsedMs.toFixed(1)}ms`
+  )
 
   const seek = await measureTiming(async () => {
     const res = await fetchStream(relay, startup.result, {
@@ -766,7 +813,7 @@ test('F3.T5: startup latency, seek latency, and sequential throughput meet local
     assert.equal(full.buf.length, sizeBytes)
     assert.equal(sha256Hex(full.buf), fixture.files[0].sha256)
   })
-  const mbps = (sizeBytes / (1024 * 1024)) / Math.max(seq.elapsedMs / 1000, 0.001)
+  const mbps = sizeBytes / (1024 * 1024) / Math.max(seq.elapsedMs / 1000, 0.001)
   assert.ok(mbps >= 1.0, `Expected sequential throughput >= 1.0 MB/s, got ${mbps.toFixed(2)} MB/s`)
 })
 
@@ -774,7 +821,7 @@ test('F3.T5: startup latency, seek latency, and sequential throughput meet local
 // F4: Bounded Cache, Seeding/Upload Limits & Clean Session Teardown
 // ============================================================================
 
-test('F4.T1: capabilities().torrent tracks activeTorrents and bounds cacheBytes <= cacheMaxBytes', async t => {
+test('F4.T1: capabilities().torrent tracks activeTorrents and bounds cacheBytes <= cacheMaxBytes', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -786,17 +833,19 @@ test('F4.T1: capabilities().torrent tracks activeTorrents and bounds cacheBytes 
 
   const { relay } = await setupStremioTorrentRelay(t, {
     torrentConfig: { cacheMaxMb: 64 },
-    torrents: [{
-      source: 'stremio',
-      imdbId: 'tt0133093',
-      title: 'CacheBound.2024',
-      filename: 'CacheBound.2024.mkv',
-      infoHash: fixture.infoHash,
-      fileIdx: 0,
-      sizeBytes: mkv.length,
-      seeders: 18,
-      trackers: [swarm.trackerUrl]
-    }]
+    torrents: [
+      {
+        source: 'stremio',
+        imdbId: 'tt0133093',
+        title: 'CacheBound.2024',
+        filename: 'CacheBound.2024.mkv',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mkv.length,
+        seeders: 18,
+        trackers: [swarm.trackerUrl]
+      }
+    ]
   })
 
   const playRes = await relay.apiJson('/v1/external/play', {
@@ -818,7 +867,7 @@ test('F4.T1: capabilities().torrent tracks activeTorrents and bounds cacheBytes 
   assert.ok(tCaps.cacheBytes <= tCaps.cacheMaxBytes)
 })
 
-test('F4.T2: seedingEnabled=true allows tracker-discovered peer to leech verified pieces from relay', async t => {
+test('F4.T2: seedingEnabled=true allows tracker-discovered peer to leech verified pieces from relay', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -830,17 +879,19 @@ test('F4.T2: seedingEnabled=true allows tracker-discovered peer to leech verifie
 
   const { relay } = await setupStremioTorrentRelay(t, {
     torrentConfig: { seedingEnabled: true, maxUploadKbps: 0, seedRatioLimit: 2.0 },
-    torrents: [{
-      source: 'stremio',
-      imdbId: 'tt0133093',
-      title: 'SeedOn.2024',
-      filename: 'SeedOn.2024.mkv',
-      infoHash: fixture.infoHash,
-      fileIdx: 0,
-      sizeBytes: mkv.length,
-      seeders: 18,
-      trackers: [swarm.trackerUrl]
-    }]
+    torrents: [
+      {
+        source: 'stremio',
+        imdbId: 'tt0133093',
+        title: 'SeedOn.2024',
+        filename: 'SeedOn.2024.mkv',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mkv.length,
+        seeders: 18,
+        trackers: [swarm.trackerUrl]
+      }
+    ]
   })
 
   const playRes = await relay.apiJson('/v1/external/play', {
@@ -853,10 +904,13 @@ test('F4.T2: seedingEnabled=true allows tracker-discovered peer to leech verifie
   assert.equal(stream.status, 200)
   assert.equal(sha256Hex(stream.buf), fixture.files[0].sha256)
 
-  const relayPeer = await waitFor(async () => {
-    const peers = await queryTrackerNonSeederPeers(swarm, fixture.infoHash)
-    return peers[0] || null
-  }, { timeoutMs: 10_000, intervalMs: 150, label: 'relay peer announcement on tracker' })
+  const relayPeer = await waitFor(
+    async () => {
+      const peers = await queryTrackerNonSeederPeers(swarm, fixture.infoHash)
+      return peers[0] || null
+    },
+    { timeoutMs: 10_000, intervalMs: 150, label: 'relay peer announcement on tracker' }
+  )
 
   const leech = await swarm.createLeecher(fixture.magnet, {
     peerAddr: relayPeer,
@@ -865,7 +919,7 @@ test('F4.T2: seedingEnabled=true allows tracker-discovered peer to leech verifie
   assert.equal(leech.selectedFile.sha256, fixture.files[0].sha256)
 })
 
-test('F4.T3: seedingEnabled=false prevents relay from uploading pieces to external leecher', async t => {
+test('F4.T3: seedingEnabled=false prevents relay from uploading pieces to external leecher', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -877,17 +931,19 @@ test('F4.T3: seedingEnabled=false prevents relay from uploading pieces to extern
 
   const { relay } = await setupStremioTorrentRelay(t, {
     torrentConfig: { seedingEnabled: false },
-    torrents: [{
-      source: 'stremio',
-      imdbId: 'tt0133093',
-      title: 'SeedOff.2024',
-      filename: 'SeedOff.2024.mkv',
-      infoHash: fixture.infoHash,
-      fileIdx: 0,
-      sizeBytes: mkv.length,
-      seeders: 18,
-      trackers: [swarm.trackerUrl]
-    }]
+    torrents: [
+      {
+        source: 'stremio',
+        imdbId: 'tt0133093',
+        title: 'SeedOff.2024',
+        filename: 'SeedOff.2024.mkv',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mkv.length,
+        seeders: 18,
+        trackers: [swarm.trackerUrl]
+      }
+    ]
   })
 
   const playRes = await relay.apiJson('/v1/external/play', {
@@ -908,7 +964,8 @@ test('F4.T3: seedingEnabled=false prevents relay from uploading pieces to extern
   const peers = await findTrackerPeersWithin(swarm, fixture.infoHash, 1_500)
   if (peers.length > 0) {
     await assert.rejects(
-      () => swarm.createLeecher(fixture.magnet, { peerAddr: peers[0], maxBytes: 1, timeoutMs: 3_000 }),
+      () =>
+        swarm.createLeecher(fixture.magnet, { peerAddr: peers[0], maxBytes: 1, timeoutMs: 3_000 }),
       /timed out|closed|choked|reset|ECONNREFUSED|EOF|metadata/i
     )
   } else {
@@ -917,7 +974,7 @@ test('F4.T3: seedingEnabled=false prevents relay from uploading pieces to extern
   }
 })
 
-test('F4.T4: live PUT /v1/external/config updates maxUploadKbps without breaking active stream', async t => {
+test('F4.T4: live PUT /v1/external/config updates maxUploadKbps without breaking active stream', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -929,17 +986,19 @@ test('F4.T4: live PUT /v1/external/config updates maxUploadKbps without breaking
 
   const { relay } = await setupStremioTorrentRelay(t, {
     torrentConfig: { seedingEnabled: true, maxUploadKbps: 0 },
-    torrents: [{
-      source: 'stremio',
-      imdbId: 'tt0133093',
-      title: 'LiveKnob.2024',
-      filename: 'LiveKnob.2024.mkv',
-      infoHash: fixture.infoHash,
-      fileIdx: 0,
-      sizeBytes: mkv.length,
-      seeders: 18,
-      trackers: [swarm.trackerUrl]
-    }]
+    torrents: [
+      {
+        source: 'stremio',
+        imdbId: 'tt0133093',
+        title: 'LiveKnob.2024',
+        filename: 'LiveKnob.2024.mkv',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mkv.length,
+        seeders: 18,
+        trackers: [swarm.trackerUrl]
+      }
+    ]
   })
 
   const playRes = await relay.apiJson('/v1/external/play', {
@@ -969,7 +1028,7 @@ test('F4.T4: live PUT /v1/external/config updates maxUploadKbps without breaking
   verifyByteSlices(midSlice.buf, mkv, 32_768)
 })
 
-test('F4.T5: relay.close() cleanly tears down torrent sessions, processes, and storageDir', async t => {
+test('F4.T5: relay.close() cleanly tears down torrent sessions, processes, and storageDir', async (t) => {
   const swarm = await createLocalSwarm({ pieceLength: 16384 })
   onCleanup(t, () => swarm.close())
 
@@ -980,17 +1039,19 @@ test('F4.T5: relay.close() cleanly tears down torrent sessions, processes, and s
   })
 
   const eco = await startMockEcosystem({
-    torrents: [{
-      source: 'stremio',
-      imdbId: 'tt0133093',
-      title: 'Teardown.2024',
-      filename: 'Teardown.2024.mkv',
-      infoHash: fixture.infoHash,
-      fileIdx: 0,
-      sizeBytes: mkv.length,
-      seeders: 18,
-      trackers: [swarm.trackerUrl]
-    }]
+    torrents: [
+      {
+        source: 'stremio',
+        imdbId: 'tt0133093',
+        title: 'Teardown.2024',
+        filename: 'Teardown.2024.mkv',
+        infoHash: fixture.infoHash,
+        fileIdx: 0,
+        sizeBytes: mkv.length,
+        seeders: 18,
+        trackers: [swarm.trackerUrl]
+      }
+    ]
   })
   onCleanup(t, () => eco.close())
 
@@ -1004,7 +1065,9 @@ test('F4.T5: relay.close() cleanly tears down torrent sessions, processes, and s
     method: 'PUT',
     body: {
       torrent: { enabled: true, dhtEnabled: false },
-      indexers: [{ id: 'ix-stremio', type: 'stremio', name: 'MockStremio', url: `${eco.baseUrl}/stremio` }]
+      indexers: [
+        { id: 'ix-stremio', type: 'stremio', name: 'MockStremio', url: `${eco.baseUrl}/stremio` }
+      ]
     }
   })
   assert.equal(cfgRes.status, 200)

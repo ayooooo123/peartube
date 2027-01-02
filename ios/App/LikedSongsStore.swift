@@ -1,12 +1,12 @@
 import Foundation
 
-private let songFeatParenRegex = try? NSRegularExpression(
-    pattern: #"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\b[^\)\]]*[\)\]]"#,
+private let songFeatParenRegex = SharedMediaUtil.compileRegex(
+    #"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring)\b[^\)\]]*[\)\]]"#,
     options: [.caseInsensitive]
 )
 
-private let songFeatTailRegex = try? NSRegularExpression(
-    pattern: #"\s+(?:feat\.?|ft\.?|featuring)\b.*$"#,
+private let songFeatTailRegex = SharedMediaUtil.compileRegex(
+    #"\s+(?:feat\.?|ft\.?|featuring)\b.*$"#,
     options: [.caseInsensitive]
 )
 
@@ -24,7 +24,6 @@ private func normalizeCanonicalSongTitle(_ title: String) -> String {
     return CatalogText.fold(stripped.isEmpty ? title : stripped)
 }
 
-/// Canonical cross-source song identity matching Android's `LikedSongsStore.kt`.
 /// Strips `(feat. ...)`, `[ft. ...]`, and trailing `feat.` credits so streamed tracks and
 /// local/swarm library copies unify seamlessly.
 func canonicalSongId(
@@ -72,10 +71,6 @@ struct SavedSongRecord: Identifiable, Hashable, Codable {
 
     var monogramText: String {
         CatalogText.monogram(album.isEmpty ? title : album)
-    }
-
-    var isExternalOnly: Bool {
-        entryKey.isEmpty || entryKey.hasPrefix("disc:") || entryKey.hasPrefix("ext:")
     }
 
     init(
@@ -178,12 +173,6 @@ struct SavedSongRecord: Identifiable, Hashable, Codable {
         return best?.withFallbackArt(artUrl)
     }
 
-    /// Returns whether any copy of this song currently exists in the user's synced library.
-    func isInLibrary(catalog: LibraryCatalog) -> Bool {
-        resolvePlayableTrack(in: catalog) != nil
-    }
-
-    /// Builds a `SourceCandidate` for on-demand stream resolution when no local copy exists.
     func toSourceCandidate() -> (candidate: SourceCandidate, source: MediaSourceKind)? {
         let lowerSrc = externalSource.lowercased()
         let kind: MediaSourceKind = lowerSrc == "soundcloud" ? .soundcloud : .youtube
@@ -284,7 +273,6 @@ struct SavedSongRecord: Identifiable, Hashable, Codable {
     }
 }
 
-/// Pure immutable operations on liked songs and recent plays, shared by UI and unit tests.
 enum SongCollectionReducer {
     static func toggleLiked(
         current: [SavedSongRecord],
@@ -335,7 +323,6 @@ enum SongCollectionReducer {
     }
 }
 
-/// Atomic JSON persistence store for `liked-songs.json` and `recent-songs.json` inside `dataDir`.
 final class SongCollectionStore {
     private struct Envelope: Codable {
         var version: Int = 1
@@ -349,15 +336,14 @@ final class SongCollectionStore {
     }
 
     func load() -> [SavedSongRecord] {
-        guard let data = try? Data(contentsOf: fileURL) else { return [] }
-        let decoder = JSONDecoder()
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
+        let data: Data
+        do { data = try Data(contentsOf: fileURL) } catch { return [] }
         let rawItems: [SavedSongRecord]
-        if let envelope = try? decoder.decode(Envelope.self, from: data) {
+        if let envelope: Envelope = SharedShelfLogic.decodeJSON(data, fallback: nil) {
             rawItems = envelope.items
-        } else if let direct = try? decoder.decode([SavedSongRecord].self, from: data) {
-            rawItems = direct
         } else {
-            return []
+            rawItems = SharedShelfLogic.decodeJSON(data, fallback: [])
         }
         var seen = Set<String>()
         var out: [SavedSongRecord] = []

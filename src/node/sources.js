@@ -4,7 +4,13 @@ import { createCatalogCache } from './catalog-cache.js'
 import { createKeyOrder } from './key-order.js'
 import { openSourceBee } from './sources-open.js'
 import { logger } from '#logger'
-import { createDebouncedLock, createSyncLimiter } from './runtime-guards.js'
+import {
+  broadcastWakeupUpdate,
+  closeQuiet,
+  createDebouncedLock,
+  createSyncLimiter,
+  logQuiet
+} from './runtime-guards.js'
 import {
   applyDiffChanges,
   diffChannelView,
@@ -67,23 +73,11 @@ export async function createSources(ctx) {
       if (src.hydrated && Date.now() - lastSwarmFlushAt > 10_000) {
         lastSwarmFlushAt = Date.now()
         await Promise.race([
-          ctx.net.swarm.flush().catch(() => {}),
+          ctx.net.swarm.flush().catch(logQuiet('sources swarm flush failed:')),
           new Promise((r) => setTimeout(r, 3_000))
         ])
       }
-      for (const session of ctx.replication.getWakeupSessions(`channel:${src.key}`, src.bee.key, {
-        discoveryKey: src.bee.discoveryKey
-      })) {
-        try {
-          session.broadcastLookup()
-        } catch (err) {
-          void err
-        }
-      }
-      await Promise.race([
-        src.bee.update().catch(() => {}),
-        new Promise((r) => setTimeout(r, 2_000))
-      ])
+      await broadcastWakeupUpdate(ctx, { scope: `channel:${src.key}`, bee: src.bee })
     } else if (waitSync) {
       await applied(src.bee)
     }
@@ -159,7 +153,7 @@ export async function createSources(ctx) {
         src.viewFork !== fork
       commitSync(src, revSnap, head, bumped)
     } finally {
-      await snap.close().catch(() => {})
+      await closeQuiet(snap, 'sources snapshot close failed:')
     }
   }
 
@@ -227,31 +221,36 @@ export async function createSources(ctx) {
             src.viewVersion !== headVersion ||
             src.viewFork !== headFork
           if (!ctx.life.closing && stale)
-            await refreshSourceCache(src, { waitSync: false }).catch(() => {})
+            await refreshSourceCache(src, { waitSync: false }).catch(
+              logQuiet('sources hibernate refresh failed:')
+            )
         } finally {
           const oldBee = src.bee
           src.bee = null
           activeSources.delete(src.key)
-          ctx.net.leaveOverlayTopic(`channel:${src.key}`).catch(() => {})
-          if (oldBee) await oldBee.close().catch(() => {})
+          ctx.net
+            .leaveOverlayTopic(`channel:${src.key}`)
+            .catch(logQuiet('sources hibernate leaveOverlayTopic failed:'))
+          await closeQuiet(oldBee, 'sources hibernate bee close failed:')
           ctx.replication.destroyWakeup(`channel:${src.key}`)
-          // The landing follows the Autobee: a sleeping channel keeps none of its landed cores open, and
-          // an unfollowed one purges them (the view and system cores go back to the peers that serve them).
-          await ctx.channel.releaseLanding(src.key, { purge }).catch(() => {})
+          await ctx.channel
+            .releaseLanding(src.key, { purge })
+            .catch(logQuiet('sources hibernate releaseLanding failed:'))
           src.closing = null
         }
       })()
       return src.closing
     }
-    if (src.closing) await src.closing.catch(() => {})
-    // Hibernated already (or closed while this call waited): only a purge has anything left to do.
-    await ctx.channel.releaseLanding(src.key, { purge }).catch(() => {})
+    if (src.closing) await src.closing.catch(logQuiet('sources pending hibernate failed:'))
+    await ctx.channel
+      .releaseLanding(src.key, { purge })
+      .catch(logQuiet('sources releaseLanding failed:'))
   }
 
   let poolGate = Promise.resolve()
   const withPoolLock = (fn) => {
     const next = poolGate.then(fn, fn)
-    poolGate = next.catch(() => {})
+    poolGate = next.catch(logQuiet('sources pool lock failed:'))
     return next
   }
 
@@ -316,10 +315,10 @@ export async function createSources(ctx) {
               src.cachedRev = -1
               refreshSourceCache(src)
                 .then(() => ctx.update())
-                .catch(() => {})
+                .catch(logQuiet('sources wake refreshSourceCache failed:'))
             }
           })
-          .catch(() => {})
+          .catch(logQuiet('sources wake bee.update failed:'))
         return bee
       } finally {
         src.opening = null
@@ -395,7 +394,7 @@ export async function createSources(ctx) {
       src.refreshLock.destroy()
       catalogCache.deleteChannel(k)
       scheduleCatalogSave()
-      if (src.opening) await src.opening.catch(() => {})
+      if (src.opening) await src.opening.catch(logQuiet('sources remove pending open failed:'))
       await hibernateSource(src, { purge: true })
       await ctx.net.leaveOverlayTopic(`channel:${k}`)
       ctx.update()
@@ -493,9 +492,9 @@ export async function createSources(ctx) {
     for (const s of extraSources.values()) s.refreshLock.destroy()
     await catalogCache.close()
     for (const s of extraSources.values()) {
-      if (s.opening) await s.opening.catch(() => {})
-      if (s.closing) await s.closing.catch(() => {})
-      if (s.bee) await s.bee.close().catch(() => {})
+      if (s.opening) await s.opening.catch(logQuiet('sources close pending open failed:'))
+      if (s.closing) await s.closing.catch(logQuiet('sources close pending hibernate failed:'))
+      await closeQuiet(s.bee, 'sources close bee failed:')
     }
     extraSources.clear()
     activeSources.clear()

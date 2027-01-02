@@ -149,7 +149,8 @@ final class NativePlayer: ObservableObject {
     func close(deactivateAudioSession: Bool = true) {
         retire(); entry = nil; state = PlaybackState(); pendingPosition = nil; suspended = false
         if deactivateAudioSession {
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            do { try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
+            catch { print("AVAudioSession deactivation failed: \(error.localizedDescription)") }
         }
     }
     private func retire() {

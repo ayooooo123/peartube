@@ -1,17 +1,19 @@
-//! Root application controller: unified Listen and Watch rooms, music queue &
-//! audio player handoff (Rules 1-4), watch-history persistence, TVs dialog, and
-//! fullscreen cinema playback.
-
 #![forbid(unsafe_code)]
 
+mod history;
+
+pub use history::{HISTORY_KIND, Place, entry_row, last_of, last_watched, resume_ms, watch_progress_for};
+use history::{add_saved_history, apply_watch_plan, load_watch_history, save_watch_history};
+#[cfg(test)]
+use history::normalize_loaded_watch_history;
+
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use futures_channel::mpsc::UnboundedReceiver;
 use futures_util::StreamExt;
@@ -25,7 +27,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use peartube::keychain;
 use peartube::library_reload::draw_each;
-use peartube::media_source::{DownloadName, DownloadSource, download_source};
+use peartube::media_source::{DownloadSource, download_source};
 use peartube::personal_files::{self, AccountCopy, normalize_meta_key, normalize_ts_ms};
 use peartube::refresh_pace::{RefreshPace, Usage};
 use peartube::settings::{Settings, SourceSpec};
@@ -87,8 +89,8 @@ use crate::playback_continuity::{
 use crate::settings_screen::SettingsForm;
 use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, DIM, INK, PEARL};
 use crate::video_queue::{
-    VideoQueueItem, VideoQueueSnapshot, VideoQueueSource, build_catalog_series_queue,
-    build_library_series_queue, extract_imdb_id, fisher_yates_shuffle, random_seed,
+    VideoQueueItem, VideoQueueSnapshot, VideoQueueSource, VideoQueueState, entry_external_fallback,
+    extract_imdb_id,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,7 +264,6 @@ pub struct DownloadNotice {
     pub saved_path: Option<PathBuf>,
 }
 
-/// A search across relays the app does not follow (src/search.js): the query, its rows, and when it was last asked.
 #[derive(Default)]
 pub struct GlobalSearch {
     pub query: String,
@@ -272,7 +273,6 @@ pub struct GlobalSearch {
     pub asked_at: Option<Instant>,
 }
 
-/// Unified search across local source providers (`Soulseek`, `YouTube`, `SoundCloud`, `Rumble`).
 pub struct SourceSearchState {
     pub query: String,
     pub enabled: HashSet<String>,
@@ -296,7 +296,6 @@ impl Default for SourceSearchState {
     }
 }
 
-/// Unified `/v1/external/search` state in `Room::Search` (PearTube P2P + P2P magnets + indexers).
 #[derive(Default)]
 pub struct UnifiedSearchState {
     pub query: String,
@@ -309,7 +308,6 @@ pub struct UnifiedSearchState {
     pub notice: Option<SharedString>,
 }
 
-/// Active Soulseek peer shelf browse state (`DetailView::Shelf`).
 #[derive(Default)]
 pub struct ShelfState {
     pub peer: String,
@@ -318,7 +316,6 @@ pub struct ShelfState {
     pub error: Option<SharedString>,
 }
 
-/// Library/download state for one Discover v2 card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiscoverItemStatus {
     Available,
@@ -342,7 +339,7 @@ pub struct PearTube {
     vault_epoch: u64,
     pub vault_busy: bool,
     pub vault_error: Option<SharedString>,
-    /// A vault setup failed and nobody could tell whether it saved a vault. The next answer of the engine ends this.
+    /// Setup can fail after saving the vault. Wait for the engine to confirm.
     pub vault_unknown: bool,
     /// The next sync pass says that the vault is on, and whether plain records are left.
     vault_notice_due: bool,
@@ -371,7 +368,6 @@ pub struct PearTube {
     history_loaded: bool,
     /// Plain records that the account took in this run. One that it stores in another form is not sent again.
     sealed_keys: HashSet<String>,
-    /// Counts the switches to another account.
     account_links: u64,
     last_synced_slsk_sig: String,
     pub entries: Vec<Entry>,
@@ -437,7 +433,6 @@ pub struct PearTube {
     _window_activation_sub: Subscription,
     _window_visibility_sub: Subscription,
     window_visible: bool,
-    /// Counts the reloads that brought a different library.
     library_revision: u64,
     idle_trim_task: Option<Task<()>>,
     discover_clear_input: bool,
@@ -471,13 +466,8 @@ pub struct PearTube {
     pub external_play_busy: bool,
     /// The part of `external_play_busy` that is a cast. A newer play does not replace it.
     pub external_cast_busy: bool,
-    pub video_queue: Vec<VideoQueueItem>,
-    pub video_queue_index: Option<usize>,
-    pub video_queue_shuffle: bool,
-    pub video_queue_label: String,
-    pub(crate) video_queue_play_seq: u64,
+    pub video_queue: VideoQueueState,
     pub watched_discover_urls: HashSet<String>,
-    pub(crate) last_prewarmed_queue_id: Option<String>,
     pub cinema_search_input: Entity<InputState>,
     _cinema_search_sub: Subscription,
     pub floating_pip: Option<FloatingPipHandle>,
@@ -557,189 +547,20 @@ pub struct PearTube {
     _rename_writer_sub: Subscription,
 }
 
-/// The row that counts out of several for one title: the last watched one. A row at 0 is one of a copy that never
-/// started, so it does not hide a place in another copy.
-pub fn last_of<'a>(rows: impl IntoIterator<Item = &'a WatchProgress>) -> Option<&'a WatchProgress> {
-    rows.into_iter().max_by_key(|p| (p.position_ms > 0, p.updated_at, p.position_ms, &p.entry_key))
-}
-
-/// The row of an entry: the last watched one of its key or its title. Every stream and every copy of a title has a key
-/// of its own.
-pub fn watch_progress_for<'a>(
-    history: &'a HashMap<String, WatchProgress>,
-    entry: &Entry,
-) -> Option<&'a WatchProgress> {
-    entry_row(history, entry, last_watched(history, &entry.id))
-}
-
-/// `watch_progress_for`, for a caller that has the last watched row of the title.
-pub fn entry_row<'a>(
-    history: &'a HashMap<String, WatchProgress>,
-    entry: &Entry,
-    title: Option<&'a WatchProgress>,
-) -> Option<&'a WatchProgress> {
-    last_of(history.get(&entry.key).into_iter().chain(title)).or_else(|| history.get(&entry.id))
-}
-
-/// The last watched row of a film or an episode. Only an IMDb id names one: two clips can have the same id.
-pub fn last_watched<'a>(history: &'a HashMap<String, WatchProgress>, id: &str) -> Option<&'a WatchProgress> {
-    normalize_imdb_code(id)?;
-    last_of(history.values().filter(|p| p.id == id))
-}
-
-/// The `source_kind` of an entry that is made from a history row. The engine does not know its key, so it is looked up
-/// again before it plays.
-pub const HISTORY_KIND: &str = "history";
-
-/// Where a title starts again: 0 when it is hardly begun or nearly finished.
-pub fn resume_ms(prog: &WatchProgress) -> u64 {
-    if prog.duration_ms == 0 || prog.position_ms < 15_000 {
-        return 0;
-    }
-    let ratio = prog.position_ms as f64 / prog.duration_ms as f64;
-    if (0.03..0.93).contains(&ratio) {
-        prog.position_ms
-    } else {
-        0
-    }
-}
-
-/// Where a title was left, and the key of the copy it was saved for. Taken at the click, because the history can change
-/// while a stream is looked up.
-pub struct Place {
-    key: String,
-    ms: u64,
-}
-
-impl Place {
-    pub fn of(prog: &WatchProgress) -> Option<Self> {
-        let ms = resume_ms(prog);
-        (ms > 0).then(|| Self { key: prog.entry_key.clone(), ms })
-    }
-
-    /// The start position for `entry`, and whether it was saved for another copy.
-    pub fn start(place: Option<&Self>, entry: &Entry) -> (u64, bool) {
-        place.map_or((0, false), |p| (p.ms, p.key != entry.key))
-    }
-
-    /// Where a TV starts `entry`. A TV does not check a place against the length of the file, so it starts another copy
-    /// at the beginning.
-    pub fn on_tv(place: Option<&Self>, entry: &Entry) -> u64 {
-        let (ms, other_copy) = Self::start(place, entry);
-        if other_copy { 0 } else { ms }
-    }
-}
-
-fn normalize_loaded_watch_history(
-    raw: HashMap<String, WatchProgress>,
-) -> HashMap<String, WatchProgress> {
-    let mut out: HashMap<String, WatchProgress> = HashMap::with_capacity(raw.len());
-    for (map_key, mut prog) in raw {
-        let canonical = if !prog.entry_key.trim().is_empty() {
-            prog.entry_key.trim().to_string()
-        } else {
-            map_key.trim().to_string()
-        };
-        if canonical.is_empty() {
-            continue;
-        }
-        if prog.id.trim().is_empty() {
-            prog.id = map_key.trim().to_string();
-        }
-        prog.entry_key = canonical.clone();
-        prog.updated_at = normalize_ts_ms(prog.updated_at);
-        let replace = out
-            .get(&canonical)
-            .is_none_or(|cur| prog.updated_at >= cur.updated_at);
-        if replace {
-            out.insert(canonical, prog);
-        }
-    }
-    out
-}
-
-fn load_watch_history(dir: &Path) -> HashMap<String, WatchProgress> {
-    normalize_loaded_watch_history(personal_files::load_file(&dir.join("watch-history.json")).unwrap_or_default())
-}
-
-fn save_watch_history(dir: &Path, map: &HashMap<String, WatchProgress>) {
-    let _ = personal_files::save_file(&dir.join("watch-history.json"), map);
-}
-
-/// Applies the merge plan that was made for `sent`, the watch rows of the snapshot. A row that was watched here since
-/// then stays. Returns whether anything changed.
-fn apply_watch_plan(history: &mut HashMap<String, WatchProgress>, plan: AccountWatchHistoryPlan, sent: &Value) -> bool {
-    let mut changed = false;
-    for item in plan.put {
-        if item.entry_key.is_empty() || item.duration_ms == 0 {
-            continue;
-        }
-        let updated_at = normalize_ts_ms(item.updated_at);
-        if history.get(&item.entry_key).is_some_and(|cur| normalize_ts_ms(cur.updated_at) > updated_at) {
-            continue;
-        }
-        let prev = history
-            .get(&item.entry_key)
-            .or_else(|| (!item.id.is_empty()).then(|| history.get(&item.id)).flatten())
-            .or_else(|| last_watched(history, &item.id))
-            .cloned();
-        if !item.id.is_empty() && item.id != item.entry_key {
-            history.remove(&item.id);
-        }
-        history.insert(
-            item.entry_key.clone(),
-            WatchProgress {
-                entry_key: item.entry_key,
-                id: item.id,
-                position_ms: item.position_ms,
-                duration_ms: item.duration_ms,
-                updated_at,
-                title: prev.as_ref().and_then(|p| p.title.clone()),
-                media_type: prev.as_ref().and_then(|p| p.media_type.clone()),
-                genres: prev.as_ref().map(|p| p.genres.clone()).unwrap_or_default(),
-                year: prev.as_ref().and_then(|p| p.year),
-            },
-        );
-        changed = true;
-    }
-    for key in plan.remove {
-        if history.get(&key).is_some_and(|p| personal_files::unchanged(sent, &key, p.updated_at)) {
-            history.remove(&key);
-            changed = true;
-        }
-    }
-    changed
-}
-
-/// Adds what the plain files hold to what is in memory. The newer watch entry of a title stays.
-fn add_saved_history(dir: &Path, watch: &mut HashMap<String, WatchProgress>, shelves: &mut Vec<VisitedShelf>) {
-    for (key, progress) in load_watch_history(dir) {
-        if watch.get(&key).is_none_or(|cur| cur.updated_at < progress.updated_at) {
-            watch.insert(key, progress);
-        }
-    }
-    for shelf in load_visited_shelves(dir) {
-        if !shelves.iter().any(|s| s.peer.eq_ignore_ascii_case(&shelf.peer)) {
-            shelves.push(shelf);
-        }
-    }
-}
-
-/// Whether the engine folder, or a folder of an older version, holds a vault.
 fn vault_on_disk(tracker: &str) -> AccountStorage {
     let trackers = DATA_DIR.join("trackers");
     let older = [tracker, "linked", "default", "local", "desktop"].into_iter().filter(|name| !name.is_empty());
-    let found: Vec<AccountStorage> = std::iter::once(node_storage_dir())
-        .chain(older.map(|name| trackers.join(name)))
-        .map(|dir| vault_storage(&dir))
-        .collect();
-    [AccountStorage::Present, AccountStorage::Unreadable]
-        .into_iter()
-        .find(|kind| found.contains(kind))
-        .unwrap_or(AccountStorage::Absent)
+    let mut status = AccountStorage::Absent;
+    for dir in std::iter::once(node_storage_dir()).chain(older.map(|name| trackers.join(name))) {
+        match vault_storage(&dir) {
+            AccountStorage::Present => return AccountStorage::Present,
+            AccountStorage::Unreadable => status = AccountStorage::Unreadable,
+            AccountStorage::Absent => {}
+        }
+    }
+    status
 }
 
-/// The engine's word on the vault, and the vault file on disk.
 async fn vault_evidence(tracker: &str) -> (Result<VaultStatus, String>, AccountStorage) {
     let status = match worker() {
         Ok(w) => w.vault_status().await,
@@ -788,12 +609,16 @@ impl PearTube {
             return;
         }
         cx.notify();
+        let client = self.api_client();
+        let p2p_only = self.is_p2p_only_metadata();
         let probe_q = q.clone();
         cx.spawn(async move |this, cx| {
-            let corrected = run_blocking(move || crate::api::fetch_spelling_correction(&probe_q))
-                .await
-                .ok()
-                .flatten();
+            let corrected = run_blocking(move || {
+                crate::api::fetch_spelling_correction(&probe_q, client.as_ref(), p2p_only)
+            })
+            .await
+            .ok()
+            .flatten();
             let _ = this.update(cx, |this, cx| {
                 if this.search_spell_seq != seq {
                     return;
@@ -846,7 +671,6 @@ impl PearTube {
                 self.open_uri_or_key(uri, cx);
             } else if !trimmed.is_empty() {
                 if in_cmdk {
-                    // Stay inside the Command Island and show live Music, Movies, Videos & Library results!
                     self.run_search_query_in_place(trimmed.to_string(), true, cx);
                 } else {
                     self.cmdk_open = false;
@@ -884,6 +708,28 @@ struct AppInputs {
 
 impl PearTube {
     fn build_app_inputs(window: &mut Window, cx: &mut Context<Self>) -> AppInputs {
+        let on_change = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            let sub = cx.subscribe_in(&input, window, |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
+            (input, sub)
+        };
+        let on_enter = |placeholder: &'static str,
+                        handler: fn(&mut Self, &mut Window, &mut Context<Self>),
+                        window: &mut Window,
+                        cx: &mut Context<Self>| {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            let sub = cx.subscribe_in(&input, window, move |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    handler(this, window, cx);
+                }
+            });
+            (input, sub)
+        };
+
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search — e.g. Blue Train"));
         let search_sub = cx.subscribe_in(&search, window, |this, state, event: &InputEvent, window, cx| match event {
             InputEvent::Change => {
@@ -909,28 +755,9 @@ impl PearTube {
             _ => {}
         });
 
-        let track_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tracks…"));
-        let track_filter_sub = cx.subscribe_in(&track_filter, window, |_this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
-
-        let liked_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter liked songs…"));
-        let liked_filter_sub = cx.subscribe_in(&liked_filter, window, |_this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        });
-
-        let ext_channel_filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter channel videos…"));
-        let ext_channel_filter_sub =
-            cx.subscribe_in(&ext_channel_filter, window, |_this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            });
+        let (track_filter, track_filter_sub) = on_change("Filter tracks…", window, cx);
+        let (liked_filter, liked_filter_sub) = on_change("Filter liked songs…", window, cx);
+        let (ext_channel_filter, ext_channel_filter_sub) = on_change("Filter channel videos…", window, cx);
 
         let discover_follow_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -944,102 +771,48 @@ impl PearTube {
                     let raw = state.read(cx).value().to_string();
                     this.trigger_creator_typeahead(raw, cx);
                 }
-                InputEvent::PressEnter { .. } => {
-                    this.submit_discover_follow_input(window, cx);
-                }
+                InputEvent::PressEnter { .. } => this.submit_discover_follow_input(window, cx),
                 _ => {}
             },
         );
 
-        let discover_music_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search artists, albums, or songs to preview & discover…")
-        });
-        let discover_music_sub = cx.subscribe_in(
-            &discover_music_input,
+        let (discover_music_input, discover_music_sub) = on_enter(
+            "Search artists, albums, or songs to preview & discover…",
+            |this, _, cx| this.search_music_discover_input(cx),
             window,
-            |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.search_music_discover_input(cx);
-                }
-            },
+            cx,
         );
-
-        let cinema_search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Search movies or series (e.g. Dune, Breaking Bad)…")
-        });
-        let cinema_search_sub = cx.subscribe_in(
-            &cinema_search_input,
+        let (cinema_search_input, cinema_search_sub) = on_enter(
+            "Search movies or series (e.g. Dune, Breaking Bad)…",
+            |this, _, cx| this.submit_cinema_search(cx),
             window,
-            |this, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_cinema_search(cx);
-                }
-            },
+            cx,
         );
-
-        let pair_code_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Paste peartube://pair/… link or PT-… invite code")
-        });
-        let pair_code_sub = cx.subscribe_in(
-            &pair_code_input,
+        let (pair_code_input, pair_code_sub) = on_enter(
+            "Paste peartube://pair/… link or PT-… invite code",
+            Self::submit_pair_join,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_pair_join(window, cx);
-                }
-            },
+            cx,
         );
-
-        let recovery_phrase_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Enter your 12-word recovery phrase")
-        });
-        let recovery_phrase_sub = cx.subscribe_in(
-            &recovery_phrase_input,
+        let (recovery_phrase_input, recovery_phrase_sub) = on_enter(
+            "Enter your 12-word recovery phrase",
+            Self::submit_recovery_phrase_link,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_recovery_phrase_link(window, cx);
-                }
-            },
+            cx,
         );
-
-        let rename_writer_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Device name (e.g. Living Room Mac)")
-        });
-        let rename_writer_sub = cx.subscribe_in(
-            &rename_writer_input,
+        let (rename_writer_input, rename_writer_sub) = on_enter(
+            "Device name (e.g. Living Room Mac)",
+            Self::confirm_rename_writer,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.confirm_rename_writer(window, cx);
-                }
-            },
+            cx,
         );
 
         AppInputs {
-            search,
-            search_sub,
-            track_filter,
-            track_filter_sub,
-            liked_filter,
-            liked_filter_sub,
-            ext_channel_filter,
-            ext_channel_filter_sub,
-            discover_follow_input,
-            discover_follow_sub,
-            discover_music_input,
-            discover_music_sub,
-            cinema_search_input,
-            cinema_search_sub,
-            pair_code_input,
-            pair_code_sub,
-            recovery_phrase_input,
-            recovery_phrase_sub,
-            rename_writer_input,
-            rename_writer_sub,
+            search, search_sub, track_filter, track_filter_sub, liked_filter, liked_filter_sub,
+            ext_channel_filter, ext_channel_filter_sub, discover_follow_input, discover_follow_sub,
+            discover_music_input, discover_music_sub, cinema_search_input, cinema_search_sub,
+            pair_code_input, pair_code_sub, recovery_phrase_input, recovery_phrase_sub,
+            rename_writer_input, rename_writer_sub,
         }
     }
 
@@ -1209,13 +982,8 @@ impl PearTube {
             sources_picker: None,
             external_play_busy: false,
             external_cast_busy: false,
-            video_queue: Vec::new(),
-            video_queue_index: None,
-            video_queue_shuffle: false,
-            video_queue_label: String::new(),
-            video_queue_play_seq: 0,
+            video_queue: VideoQueueState::default(),
             watched_discover_urls: HashSet::new(),
-            last_prewarmed_queue_id: None,
             cinema_search_input: inputs.cinema_search_input,
             _cinema_search_sub: inputs.cinema_search_sub,
             floating_pip: None,
@@ -1342,75 +1110,135 @@ impl PearTube {
         self.discover_thumbs_failed.insert(key, Instant::now());
     }
 
+    pub(crate) fn claim_thumb_pending(&mut self, key: &str, check_failed: bool) -> bool {
+        claim_thumb_pending_fields(
+            &self.discover_thumbs,
+            &mut self.discover_thumbs_pending,
+            &self.discover_thumbs_failed,
+            key,
+            check_failed,
+        )
+    }
+
+    pub(crate) fn spawn_thumb_prefetch<T, F>(
+        &mut self,
+        targets: Vec<T>,
+        chunk_size: usize,
+        max_workers: usize,
+        mark_failed: bool,
+        release_mem: bool,
+        fetch_one: F,
+        cx: &mut Context<Self>,
+    ) where
+        T: Clone + Send + Sync + 'static,
+        F: Fn(&T, SvgRenderer) -> (String, Option<Arc<RenderImage>>) + Send + Sync + 'static,
+    {
+        if targets.is_empty() {
+            return;
+        }
+        let svg_renderer = cx.svg_renderer();
+        let fetch_one = Arc::new(fetch_one);
+        cx.spawn(async move |this, cx| {
+            for chunk in targets.chunks(chunk_size) {
+                let batch = chunk.to_vec();
+                let svg_chunk = svg_renderer.clone();
+                let f = Arc::clone(&fetch_one);
+                let fetched = run_blocking(move || {
+                    run_parallel_batch(&batch, max_workers, |item| f(item, svg_chunk.clone()))
+                })
+                .await;
+                let Ok(results) = fetched else {
+                    break;
+                };
+                let ok = this
+                    .update(cx, |this, cx| {
+                        let mut changed = false;
+                        for (key, maybe_img) in results {
+                            this.discover_thumbs_pending.remove(&key);
+                            if let Some(img) = maybe_img {
+                                this.store_thumb(key, img, cx);
+                                changed = true;
+                            } else if mark_failed {
+                                this.mark_thumb_failed(key);
+                            }
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+            if release_mem {
+                std::thread::spawn(peartube::worker::release_unused_memory);
+            }
+        })
+        .detach();
+    }
+
     fn active_pinned_thumbs(&self) -> HashSet<String> {
         let mut pinned = HashSet::new();
-        let mut pin = |s: &str| {
-            if !s.is_empty() {
-                pinned.insert(s.to_string());
+        let mut pin = |key: String| {
+            if !key.is_empty() {
+                pinned.insert(key);
             }
         };
         if let Some(cur) = self.music_queue.current()
             && let Some(key) = album_cover_key(&cur.artist, &cur.album)
         {
-            pin(&key);
+            pin(key);
         }
-        match &self.detail {
-            Some(DetailView::CatalogTitle(imdb, _)) => {
-                pin(&format!("poster:{imdb}"));
-                pin(&format!("backdrop:{imdb}"));
-                pin(&format!("logo:{imdb}"));
-                for it in &self.external_catalog.detail_similar {
-                    pin(&format!("poster:{}", it.imdb_id));
-                }
+        let mut pin_title = |imdb: Option<&str>| {
+            if let Some(imdb) = imdb {
+                pin(format!("poster:{imdb}"));
+                pin(format!("backdrop:{imdb}"));
+                pin(format!("logo:{imdb}"));
             }
-            Some(DetailView::Title(t_key)) => {
-                if let Some(tile) = self
-                    .catalog
-                    .movies
-                    .iter()
+            for item in &self.external_catalog.detail_similar {
+                pin(format!("poster:{}", item.imdb_id));
+            }
+        };
+        match &self.detail {
+            Some(DetailView::CatalogTitle(imdb, _)) => pin_title(Some(imdb)),
+            Some(DetailView::Title(key)) => {
+                let tile = self.catalog.movies.iter()
                     .chain(self.catalog.series.iter())
-                    .find(|t| &t.key == t_key)
-                    && let Some(imdb) = tile.imdb.as_deref()
-                {
-                    pin(&format!("poster:{imdb}"));
-                    pin(&format!("backdrop:{imdb}"));
-                    pin(&format!("logo:{imdb}"));
-                }
-                for it in &self.external_catalog.detail_similar {
-                    pin(&format!("poster:{}", it.imdb_id));
-                }
+                    .find(|tile| &tile.key == key);
+                pin_title(tile.and_then(|tile| tile.imdb.as_deref()));
             }
             Some(DetailView::Album(a_key)) => {
                 if let Some(alb) = self.catalog.album_by_key(a_key)
                     && let Some(key) = album_cover_key(&alb.artist, &alb.album)
                 {
-                    pin(&key);
+                    pin(key);
                 }
             }
             Some(DetailView::CreatorChannel { .. }) => {
                 if let Some(ch) = self.ext_channel.as_ref() {
-                    pin(&ch.creator.avatar);
-                    pin(&ch.creator.banner);
+                    pin(ch.creator.avatar.clone());
+                    pin(ch.creator.banner.clone());
                     for it in ch.items.iter().take(16) {
-                        pin(&it.thumbnail);
+                        pin(it.thumbnail.clone());
                     }
                 }
             }
             Some(DetailView::ExternalVideo(_)) => {
                 if let Some(v) = self.ext_video.as_ref() {
-                    pin(&v.thumbnail);
-                    pin(&v.creator.avatar);
+                    pin(v.thumbnail.clone());
+                    pin(v.creator.avatar.clone());
                     for it in v.related.iter().take(12) {
-                        pin(&it.thumbnail);
+                        pin(it.thumbnail.clone());
                     }
                 }
             }
             _ => match &self.room {
                 Room::Home => {
                     if let Some(hero_imdb) = self.active_home_hero_imdb() {
-                        pin(&format!("backdrop:{hero_imdb}"));
-                        pin(&format!("logo:{hero_imdb}"));
-                        pin(&format!("poster:{hero_imdb}"));
+                        pin(format!("backdrop:{hero_imdb}"));
+                        pin(format!("logo:{hero_imdb}"));
+                        pin(format!("poster:{hero_imdb}"));
                     }
                     for shelf in self
                         .external_catalog
@@ -1420,12 +1248,12 @@ impl PearTube {
                         .filter(|s| !s.visible_items.is_empty())
                     {
                         for it in shelf.visible_items.iter().take(12) {
-                            pin(&format!("poster:{}", it.imdb_id));
+                            pin(format!("poster:{}", it.imdb_id));
                         }
                     }
                     if let Some(dm) = self.discover_music.as_ref() {
                         for s in dm.songs.iter().take(12) {
-                            pin(&s.art_url);
+                            pin(s.art_url.clone());
                         }
                     }
                 }
@@ -1445,39 +1273,39 @@ impl PearTube {
                         .take(3)
                     {
                         for it in shelf.visible_items.iter().take(14) {
-                            pin(&format!("poster:{}", it.imdb_id));
+                            pin(format!("poster:{}", it.imdb_id));
                         }
                     }
                     for it in self.external_catalog.watch_grid_items.iter().take(24) {
-                        pin(&format!("poster:{}", it.imdb_id));
+                        pin(format!("poster:{}", it.imdb_id));
                     }
                 }
                 Room::Discover => {
                     for c in self.discover_creators.iter().take(16) {
-                        pin(&c.avatar);
+                        pin(c.avatar.clone());
                     }
                     if let Some(f) = self.discover_feed.as_ref() {
                         for it in f.items.iter().take(16) {
-                            pin(&it.thumbnail);
+                            pin(it.thumbnail.clone());
                         }
                     }
                     if let Some(b) = self.discover_browse.as_ref() {
                         for it in b.items.iter().take(16) {
-                            pin(&it.thumbnail);
+                            pin(it.thumbnail.clone());
                         }
                     }
                 }
                 Room::Search => {
                     if let Some(b) = self.search_video_browse.as_ref() {
                         for it in b.items.iter().take(16) {
-                            pin(&it.thumbnail);
+                            pin(it.thumbnail.clone());
                         }
                     }
                 }
                 Room::Listen(_) => {
                     for alb in self.catalog.albums.iter().take(16) {
                         if let Some(key) = album_cover_key(&alb.artist, &alb.album) {
-                            pin(&key);
+                            pin(key);
                         }
                     }
                 }
@@ -1547,7 +1375,7 @@ impl PearTube {
             if self.discover_thumbs.len() <= max_items && self.discover_thumbs_bytes <= max_bytes {
                 break;
             }
-            if is_pinned && !drop_pinned_if_over && self.discover_thumbs_bytes <= max_bytes.saturating_mul(2) {
+            if is_pinned && self.discover_thumbs_bytes <= max_bytes.saturating_mul(2) {
                 break;
             }
             self.discover_thumbs_touched.remove(&key);
@@ -1577,8 +1405,6 @@ impl PearTube {
                 if matches!(this.screen, Screen::Play(_)) {
                     return;
                 }
-                // Gently trim only off-screen unpinned art when hidden/minimized for > 60s
-                // while keeping all Home posters warm so returning never flashes blank cards.
                 this.trim_thumb_cache(480, 120 * 1024 * 1024, false, cx);
                 cx.notify();
             });
@@ -1698,20 +1524,14 @@ impl PearTube {
                 self.discover_thumbs_bytes.saturating_sub(render_image_bytes(&prev));
             dropped.push(prev);
         }
-        // Pre-upload straight into the Metal SpriteAtlas and free the duplicate CPU BGRA buffer
-        // immediately (~100+ MB saved in Malloc Small while keeping every poster instant on GPU).
         cx.preupload_image(&img);
         self.discover_thumbs_seq = self.discover_thumbs_seq.wrapping_add(1);
         self.discover_thumbs_touched.insert(key.clone(), self.discover_thumbs_seq);
         self.discover_thumbs.insert(key, img);
         self.discover_thumbs_bytes = self.discover_thumbs_bytes.saturating_add(incoming_bytes);
 
-        if !dropped.is_empty() {
-            self.drop_render_images(dropped, cx);
-        }
-        if self.discover_thumbs.len() > MAX_THUMBS_ITEMS || self.discover_thumbs_bytes > MAX_THUMBS_BYTES {
-            self.trim_thumb_cache(MAX_THUMBS_ITEMS, MAX_THUMBS_BYTES, false, cx);
-        }
+        self.drop_render_images(dropped, cx);
+        self.trim_thumb_cache(MAX_THUMBS_ITEMS, MAX_THUMBS_BYTES, false, cx);
     }
 
     pub fn clear_failed_thumbs_and_prefetch(&mut self, cx: &mut Context<Self>) {
@@ -1726,6 +1546,32 @@ impl PearTube {
 
     pub fn failed_job_count(&self) -> usize {
         self.jobs.iter().filter(|j| j.is_failed()).count()
+    }
+
+    pub(crate) fn register_active_job(&mut self, job: AcquireJob, cx: &mut Context<Self>) {
+        self.jobs.retain(|j| j.job_id != job.job_id);
+        self.jobs.insert(0, job);
+        self.had_active_jobs = true;
+        self.ensure_jobs_poller(cx);
+    }
+
+    pub(crate) fn spawn_acquire_job(&mut self, req: AcquireRequest, notice: String, cx: &mut Context<Self>) {
+        let Some(client) = self.api_client() else {
+            self.fail("Local engine is still starting.".into(), cx);
+            return;
+        };
+        self.show_notice(notice.into(), cx);
+        cx.spawn(async move |this, cx| {
+            let outcome = run_blocking(move || client.acquire(&req)).await.and_then(|r| r);
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(job) => {
+                    this.register_active_job(job, cx);
+                    cx.notify();
+                }
+                Err(err) => this.fail(err, cx),
+            });
+        })
+        .detach();
     }
 
     pub fn merge_job(&mut self, job: AcquireJob) {
@@ -1812,7 +1658,6 @@ impl PearTube {
         cx.notify();
     }
 
-    /// Takes a status reply and redraws only if something on screen shows what changed.
     fn apply_status(&mut self, status: Status, cx: &mut Context<Self>) {
         // These draw the transfer rates and totals, which move on every reply.
         let draws_traffic = !matches!(self.screen, Screen::List)
@@ -1978,11 +1823,19 @@ impl PearTube {
         cx.notify();
     }
 
-    pub fn open_add_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_transient_overlays(&mut self, clear_sources_picker: bool) {
         self.hood_open = false;
         self.menu_drawer_open = false;
         self.cmdk_open = false;
         self.cast_modal = None;
+        self.add_modal = None;
+        if clear_sources_picker {
+            self.sources_picker = None;
+        }
+    }
+
+    pub fn open_add_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_transient_overlays(false);
         let form = AddModalForm::new(window, cx);
         window.focus(&form.input.read(cx).focus_handle(cx), cx);
         self.add_modal = Some(form);
@@ -1991,10 +1844,7 @@ impl PearTube {
     }
 
     pub fn open_add_modal_with_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.hood_open = false;
-        self.menu_drawer_open = false;
-        self.cmdk_open = false;
-        self.cast_modal = None;
+        self.clear_transient_overlays(false);
         let clean = extract_shared_url(&url).unwrap_or_else(|| url.trim().to_string());
         let form = AddModalForm::new(window, cx);
         form.input.update(cx, |inp, cx| inp.set_value(clean.clone(), window, cx));
@@ -2130,10 +1980,7 @@ impl PearTube {
                             form.identifying = false;
                             form.error = None;
                         }
-                        this.jobs.retain(|j| j.job_id != job.job_id);
-                        this.jobs.insert(0, job);
-                        this.had_active_jobs = true;
-                        this.ensure_jobs_poller(cx);
+                        this.register_active_job(job, cx);
                         this.show_notice(format!("Saving “{title}” to your library…").into(), cx);
                     }
                     Err(err) => {
@@ -2582,8 +2429,6 @@ impl PearTube {
         changed
     }
 
-    /// Returns up to `limit` most recently watched IMDb titles deduplicated by
-    /// canonical IMDb ID (collapsing multiple episodes of the same series).
     pub fn recent_watched_titles(&self, limit: usize) -> Vec<WatchedTitleMeta> {
         if limit == 0 {
             return Vec::new();
@@ -2653,9 +2498,7 @@ impl PearTube {
         list
     }
 
-    /// Lazily enriches up to 3 recently watched IMDb titles that are missing
-    /// `genres` via `/v1/catalog/title/:imdb` so `"Because you watched"` shelves
-    /// populate automatically even for legacy `watch-history.json` entries.
+    // Legacy history may lack genres needed for recommendations.
     pub fn ensure_recent_watched_enrichment(&mut self, cx: &mut Context<Self>) {
         if self.is_p2p_only_metadata() {
             return;
@@ -2807,8 +2650,6 @@ impl PearTube {
         }
     }
 
-    // ---- Music playback & Rules 1-4 handoff ----
-
     pub fn music_position_ms(&self) -> u64 {
         if let Some(drag) = self.music_dragging {
             return (drag.max(0.0) * 1000.0) as u64;
@@ -2856,8 +2697,6 @@ impl PearTube {
         self.push_account_put("music:state".to_string(), payload, cx);
     }
 
-    /// Rule 4: Starting music while a video is open closes the fullscreen video
-    /// (saving its progress) and pauses any floating PiP video.
     fn close_video_for_music(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Screen::Play(play) = &self.screen {
             let (id, key, pos, dur) = play.read(cx).progress_snapshot();
@@ -3022,6 +2861,30 @@ impl PearTube {
         }
     }
 
+    fn close_music_audio(&mut self, reset_scrub: bool) {
+        self.music_audio.close();
+        self.music_state = PlayerState::default();
+        self.music_seek = None;
+        self.music_tick = None;
+        if reset_scrub {
+            self.music_dragging = None;
+            self.scrub_drag_active = false;
+            self.scrub_fine_jog = false;
+            self.scrub_undo_pos_ms = None;
+            self.scrub_undo_task = None;
+        }
+    }
+
+    fn commit_music_seek(&mut self, pos_ms: u64, stamp: bool, cx: &mut Context<Self>) {
+        self.music_audio.seek(Duration::from_millis(pos_ms));
+        self.music_queue.saved_position_ms = pos_ms;
+        if stamp {
+            self.music_queue.stamp_updated_at();
+        }
+        self.music_queue.save();
+        self.push_music_state_to_account(true, cx);
+    }
+
     fn on_music_seek(
         &mut self,
         _: &Entity<SliderState>,
@@ -3033,18 +2896,12 @@ impl PearTube {
             SliderEvent::Change(at) => self.music_dragging = Some(at.start()),
             SliderEvent::Release(at) => {
                 self.music_dragging = None;
-                let secs = at.start().max(0.0);
-                self.music_audio.seek(Duration::from_secs_f32(secs));
-                self.music_queue.saved_position_ms = (secs * 1000.0) as u64;
-                self.music_queue.stamp_updated_at();
-                self.music_queue.save();
-                self.push_music_state_to_account(true, cx);
+                let pos_ms = (at.start().max(0.0) * 1000.0) as u64;
+                self.commit_music_seek(pos_ms, true, cx);
             }
         }
         cx.notify();
     }
-
-    // ---- Liked Songs & Signal-Weave Scrubber helpers ----
 
     pub fn is_liked(&self, title: &str, artist: &str, album: &str) -> bool {
         let id = canonical_song_id(title, artist, album);
@@ -3169,7 +3026,7 @@ impl PearTube {
         }
     }
 
-    /// Starts a Signal-Weave Scrubber drag with zero remote seeks until release (Law 4).
+    // Preview locally during the drag; seek only on release.
     pub fn begin_music_scrub(
         &mut self,
         click_x: f32,
@@ -3193,7 +3050,6 @@ impl PearTube {
         cx.notify();
     }
 
-    /// Updates local scrubber preview at 120fps; holding `Shift` engages `0.25x` Fine Jog.
     pub fn update_music_scrub(&mut self, current_x: f32, shift_held: bool, cx: &mut Context<Self>) {
         if !self.scrub_drag_active {
             return;
@@ -3215,8 +3071,6 @@ impl PearTube {
         cx.notify();
     }
 
-    /// Commits the single remote/player seek on pointer release (Law 4) and opens a
-    /// 4.5-second Overcast Seek-Undo pill when jumping `>= 15s` away.
     pub fn finish_music_scrub(&mut self, cx: &mut Context<Self>) {
         if !self.scrub_drag_active {
             return;
@@ -3224,14 +3078,9 @@ impl PearTube {
         self.scrub_drag_active = false;
         self.scrub_fine_jog = false;
         if let Some(secs) = self.music_dragging.take() {
-            let clean = secs.max(0.0);
-            let new_ms = (clean * 1000.0) as u64;
+            let new_ms = (secs.max(0.0) * 1000.0) as u64;
             let prev_ms = self.scrub_pre_drag_pos_ms;
-            self.music_audio.seek(Duration::from_secs_f32(clean));
-            self.music_queue.saved_position_ms = new_ms;
-            self.music_queue.stamp_updated_at();
-            self.music_queue.save();
-            self.push_music_state_to_account(true, cx);
+            self.commit_music_seek(new_ms, true, cx);
 
             if new_ms.abs_diff(prev_ms) >= 15_000 {
                 self.scrub_undo_pos_ms = Some(prev_ms);
@@ -3248,21 +3097,15 @@ impl PearTube {
         cx.notify();
     }
 
-    /// Snaps playback back to the pre-scrub timestamp in 1 click.
     pub fn undo_music_scrub(&mut self, cx: &mut Context<Self>) {
         let Some(prev_ms) = self.scrub_undo_pos_ms.take() else {
             return;
         };
         self.scrub_undo_task = None;
-        self.music_audio.seek(Duration::from_millis(prev_ms));
-        self.music_queue.saved_position_ms = prev_ms;
-        self.music_queue.stamp_updated_at();
-        self.music_queue.save();
-        self.push_music_state_to_account(true, cx);
+        self.commit_music_seek(prev_ms, true, cx);
         cx.notify();
     }
 
-    /// Fine scroll-wheel jog on the Signal-Weave Scrubber (`Shift` = 1s steps, normal = 5s).
     pub fn jog_music_scrub(&mut self, delta_steps: f32, shift_held: bool, cx: &mut Context<Self>) {
         let dur_secs = (self.music_duration_ms() as f32 / 1000.0).max(0.0);
         if dur_secs <= 0.0 {
@@ -3270,12 +3113,8 @@ impl PearTube {
         }
         let step_secs = if shift_held { 1.0 } else { 5.0 };
         let cur_secs = self.music_position_ms() as f32 / 1000.0;
-        let next = (cur_secs + delta_steps * step_secs).clamp(0.0, dur_secs);
-        self.music_audio.seek(Duration::from_secs_f32(next));
-        self.music_queue.saved_position_ms = (next * 1000.0) as u64;
-        self.music_queue.stamp_updated_at();
-        self.music_queue.save();
-        self.push_music_state_to_account(true, cx);
+        let next_ms = ((cur_secs + delta_steps * step_secs).clamp(0.0, dur_secs) * 1000.0) as u64;
+        self.commit_music_seek(next_ms, true, cx);
         cx.notify();
     }
 
@@ -3508,10 +3347,7 @@ impl PearTube {
         match self.music_queue.previous(pos) {
             PreviousAction::Restart => {
                 if self.music_audio.is_open() && self.music_state.error.is_none() {
-                    self.music_audio.seek(Duration::ZERO);
-                    self.music_queue.saved_position_ms = 0;
-                    self.music_queue.save();
-                    self.push_music_state_to_account(true, cx);
+                    self.commit_music_seek(0, false, cx);
                     cx.notify();
                 } else {
                     self.open_current_music_track(0, window, cx);
@@ -3559,15 +3395,7 @@ impl PearTube {
     }
 
     pub fn music_stop(&mut self, cx: &mut Context<Self>) {
-        self.music_audio.close();
-        self.music_state = PlayerState::default();
-        self.music_seek = None;
-        self.music_dragging = None;
-        self.scrub_drag_active = false;
-        self.scrub_fine_jog = false;
-        self.scrub_undo_pos_ms = None;
-        self.scrub_undo_task = None;
-        self.music_tick = None;
+        self.close_music_audio(true);
         self.music_queue.stop();
         self.music_queue.save();
         self.push_music_state_to_account(true, cx);
@@ -3576,8 +3404,6 @@ impl PearTube {
         }
         cx.notify();
     }
-
-    // ---- Sources, links, global search ----
 
     pub fn subscribe_discovered(&mut self, disc: DiscoveredSource, cx: &mut Context<Self>) {
         let uri = format!("peartube://{}/{}?name={}", disc.kind, disc.key, disc.title);
@@ -3881,7 +3707,7 @@ impl PearTube {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.unified_search.resolving_id = None;
-                if this.video_queue_play_seq != seq {
+                if this.video_queue.play_seq() != seq {
                     return cx.notify();
                 }
                 match outcome {
@@ -3964,8 +3790,6 @@ impl PearTube {
                 .asked_at
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
     }
-
-    // ---- Unified source search & Soulseek shelf browser ----
 
     pub fn toggle_source_chip(&mut self, source: String, cx: &mut Context<Self>) {
         if self.source_search.enabled.contains(&source) {
@@ -4091,6 +3915,37 @@ impl PearTube {
         .detach();
     }
 
+    fn spawn_mirror_job<F>(
+        &mut self,
+        notice: String,
+        label: String,
+        work: F,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(ApiClient) -> Result<Value, String> + Send + 'static,
+    {
+        let Some(client) = self.api_client() else {
+            self.fail("Local engine is not ready yet.".into(), cx);
+            return;
+        };
+        self.show_notice(notice.into(), cx);
+        cx.spawn(async move |this, cx| {
+            let res = run_blocking(move || work(client)).await;
+            let outcome = match res {
+                Ok(inner) => inner,
+                Err(err) => Err(err),
+            };
+            let _ = this.update(cx, |this, cx| match outcome {
+                Ok(reply) => this.on_mirror_queued(&label, reply, cx),
+                Err(err) => {
+                    this.clear_saving_notice();
+                    this.fail(err, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn mirror_soulseek_files(
         &mut self,
         peer: String,
@@ -4098,103 +3953,31 @@ impl PearTube {
         title: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.api_client() else {
-            self.fail("Local engine is not ready yet.".into(), cx);
-            return;
-        };
         let label = title.clone().unwrap_or_else(|| format!("files from {peer}"));
-        self.show_notice(format!("Queuing “{label}” from {peer}…").into(), cx);
-        cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.mirror_soulseek(&peer, &files, title.as_deref())).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update(cx, |this, cx| match outcome {
-                Ok(reply) => this.on_mirror_queued(&label, reply, cx),
-                Err(err) => {
-                    this.clear_saving_notice();
-                    this.fail(err, cx);
-                }
-            });
-        })
-        .detach();
+        let notice = format!("Queuing “{label}” from {peer}…");
+        self.spawn_mirror_job(notice, label, move |client| client.mirror_soulseek(&peer, &files, title.as_deref()), cx);
     }
 
     pub fn mirror_youtube_candidate(&mut self, cand: YoutubeCandidate, cx: &mut Context<Self>) {
-        let Some(client) = self.api_client() else {
-            self.fail("Local engine is not ready yet.".into(), cx);
-            return;
-        };
         let fallback_artist = self.source_search.query.clone();
         let label = cand.title.clone();
-        self.show_notice(format!("Saving “{label}” from YouTube…").into(), cx);
-        cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.mirror_youtube(&cand, &fallback_artist)).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update(cx, |this, cx| match outcome {
-                Ok(reply) => this.on_mirror_queued(&label, reply, cx),
-                Err(err) => {
-                    this.clear_saving_notice();
-                    this.fail(err, cx);
-                }
-            });
-        })
-        .detach();
+        let notice = format!("Saving “{label}” from YouTube…");
+        self.spawn_mirror_job(notice, label, move |client| client.mirror_youtube(&cand, &fallback_artist), cx);
     }
 
     pub fn mirror_soundcloud_candidate(&mut self, cand: SoundcloudCandidate, cx: &mut Context<Self>) {
-        let Some(client) = self.api_client() else {
-            self.fail("Local engine is not ready yet.".into(), cx);
-            return;
-        };
         let fallback_artist = self.source_search.query.clone();
         let label = cand.title.clone();
-        self.show_notice(format!("Saving “{label}” from SoundCloud…").into(), cx);
-        cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.mirror_soundcloud(&cand, &fallback_artist)).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update(cx, |this, cx| match outcome {
-                Ok(reply) => this.on_mirror_queued(&label, reply, cx),
-                Err(err) => {
-                    this.clear_saving_notice();
-                    this.fail(err, cx);
-                }
-            });
-        })
-        .detach();
+        let notice = format!("Saving “{label}” from SoundCloud…");
+        self.spawn_mirror_job(notice, label, move |client| client.mirror_soundcloud(&cand, &fallback_artist), cx);
     }
 
     pub fn mirror_rumble_candidate(&mut self, cand: RumbleCandidate, audio_only: bool, cx: &mut Context<Self>) {
-        let Some(client) = self.api_client() else {
-            self.fail("Local engine is not ready yet.".into(), cx);
-            return;
-        };
         let fallback_artist = self.source_search.query.clone();
         let label = cand.title.clone();
         let kind = if audio_only { "audio" } else { "video" };
-        self.show_notice(format!("Saving {kind} “{label}” from Rumble…").into(), cx);
-        cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.mirror_rumble(&cand, audio_only, &fallback_artist)).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update(cx, |this, cx| match outcome {
-                Ok(reply) => this.on_mirror_queued(&label, reply, cx),
-                Err(err) => {
-                    this.clear_saving_notice();
-                    this.fail(err, cx);
-                }
-            });
-        })
-        .detach();
+        let notice = format!("Saving {kind} “{label}” from Rumble…");
+        self.spawn_mirror_job(notice, label, move |client| client.mirror_rumble(&cand, audio_only, &fallback_artist), cx);
     }
 
     pub fn open_shelf(&mut self, peer: String, refresh_remote: bool, cx: &mut Context<Self>) {
@@ -4281,8 +4064,6 @@ impl PearTube {
         self.push_account_delete(format!("shelf:{peer}"), cx);
         cx.notify();
     }
-
-    // ---- Discover v2 (followed creators feed & topic browsing) ----
 
     pub fn discover_item_status(&self, item: &DiscoverItem) -> DiscoverItemStatus {
         let in_entries = !item.acquire_id.is_empty()
@@ -4623,10 +4404,6 @@ impl PearTube {
         audio_override: Option<bool>,
         cx: &mut Context<Self>,
     ) {
-        let Some(client) = self.api_client() else {
-            self.fail("Local engine is not ready yet.".into(), cx);
-            return;
-        };
         let audio = audio_override.unwrap_or(item.audio_only);
         let music = if audio {
             item.music.clone().or_else(|| {
@@ -4649,26 +4426,7 @@ impl PearTube {
             audio,
             music,
         };
-        self.show_notice(format!("Saving “{title}” to your library…").into(), cx);
-
-        cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.acquire(&req)).await;
-            let outcome = match res {
-                Ok(inner) => inner,
-                Err(err) => Err(err),
-            };
-            let _ = this.update(cx, |this, cx| match outcome {
-                Ok(job) => {
-                    this.jobs.retain(|j| j.job_id != job.job_id);
-                    this.jobs.insert(0, job);
-                    this.had_active_jobs = true;
-                    this.ensure_jobs_poller(cx);
-                    cx.notify();
-                }
-                Err(err) => this.fail(err, cx),
-            });
-        })
-        .detach();
+        self.spawn_acquire_job(req, format!("Saving “{title}” to your library…"), cx);
     }
 
     pub(crate) fn ensure_discover_thumb(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -4689,80 +4447,30 @@ impl PearTube {
         };
         let mut to_fetch = Vec::new();
         for path in paths {
-            if !path.starts_with("/v1/") {
+            if !path.starts_with("/v1/") || !self.claim_thumb_pending(&path, false) {
                 continue;
             }
-            if self.discover_thumbs.contains_key(&path) || self.discover_thumbs_pending.contains(&path) {
-                continue;
-            }
-            self.discover_thumbs_pending.insert(path.clone());
             to_fetch.push(path);
             if to_fetch.len() >= 24 {
                 break;
             }
         }
-        if to_fetch.is_empty() {
-            return;
-        }
-        let svg_renderer = cx.svg_renderer();
-        cx.spawn(async move |this, cx| {
-            for chunk in to_fetch.chunks(6) {
-                let batch = chunk.to_vec();
-                let client_chunk = client.clone();
-                let svg_chunk = svg_renderer.clone();
-                let fetched = run_blocking(move || {
-                    std::thread::scope(|s| {
-                        let handles: Vec<_> = batch
-                            .iter()
-                            .map(|path| {
-                                let p = path.clone();
-                                let c = client_chunk.clone();
-                                let svg = svg_chunk.clone();
-                                s.spawn(move || {
-                                    let img = c.get_bytes(&p).ok().and_then(|bytes| {
-                                        decode_art_image(bytes, ART_MAX_THUMB_PX, false, svg)
-                                    });
-                                    (p, img)
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .filter_map(|h| h.join().ok())
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .await;
-                let Ok(results) = fetched else {
-                    let _ = this.update(cx, |this, _| {
-                        for p in &to_fetch {
-                            this.discover_thumbs_pending.remove(p);
-                        }
-                    });
-                    break;
-                };
-                let updated = this.update(cx, |this, cx| {
-                    let mut changed = false;
-                    for (path, maybe_img) in results {
-                        this.discover_thumbs_pending.remove(&path);
-                        if let Some(img) = maybe_img {
-                            this.store_thumb(path, img, cx);
-                            changed = true;
-                        }
-                    }
-                    if changed {
-                        cx.notify();
-                    }
-                });
-                if updated.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        self.spawn_thumb_prefetch(
+            to_fetch,
+            6,
+            6,
+            false,
+            false,
+            move |path, svg| {
+                let img = client
+                    .get_bytes(path)
+                    .ok()
+                    .and_then(|bytes| decode_art_image(bytes, ART_MAX_THUMB_PX, false, svg));
+                (path.clone(), img)
+            },
+            cx,
+        );
     }
-
-    // ---- LUMEN v4.4 Discover tabs, live typeahead, music discovery & 30s previews ----
 
     pub fn set_discover_tab(&mut self, tab: DiscoverTab, cx: &mut Context<Self>) {
         if self.discover_tab == tab {
@@ -5000,8 +4708,6 @@ impl PearTube {
                 .is_some_and(|t| t.entry.key == format!("discover-song:{song_id}"))
     }
 
-    /// Immediately resolves and streams a full-length track from YouTube/SoundCloud
-    /// directly into the native `MusicAudio` player and floating Music Mini-Player.
     pub fn stream_full_discover_song(&mut self, song: SuggestedSong, window: &mut Window, cx: &mut Context<Self>) {
         let song_key = format!("discover-song:{}", song.id);
         if self
@@ -5193,20 +4899,10 @@ impl PearTube {
         }
         let bg_key = format!("backdrop:{imdb}");
         let logo_key = format!("logo:{imdb}");
-        let need_bg = !self.discover_thumbs.contains_key(&bg_key)
-            && !self.discover_thumbs_pending.contains(&bg_key)
-            && !self.is_thumb_recently_failed(&bg_key);
-        let need_logo = !self.discover_thumbs.contains_key(&logo_key)
-            && !self.discover_thumbs_pending.contains(&logo_key)
-            && !self.is_thumb_recently_failed(&logo_key);
+        let need_bg = self.claim_thumb_pending(&bg_key, true);
+        let need_logo = self.claim_thumb_pending(&logo_key, true);
         if !need_bg && !need_logo {
             return;
-        }
-        if need_bg {
-            self.discover_thumbs_pending.insert(bg_key.clone());
-        }
-        if need_logo {
-            self.discover_thumbs_pending.insert(logo_key.clone());
         }
         let client = self.api_client();
         let p2p_only = self.is_p2p_only_metadata();
@@ -5216,26 +4912,8 @@ impl PearTube {
         cx.spawn(async move |this, cx| {
             let imdb_req = imdb.clone();
             let res = run_blocking(move || {
-                let decode = |cache_k: &str, u: &str, max_px: u32, preserve_alpha: bool| {
-                    fetch_art_bytes(u, client.as_ref(), p2p_only).ok().and_then(|bytes| {
-                        decode_and_cache_art_image_with_bytes(
-                            cache_k,
-                            bytes,
-                            max_px,
-                            preserve_alpha,
-                            p2p_only,
-                            svg_renderer.clone(),
-                        )
-                    })
-                };
-                let bg = if need_bg {
-                    if let Some((hit, cached_bytes)) = read_cached_art_image_with_bytes(
-                        &bg_key_req,
-                        ART_MAX_BACKDROP_PX,
-                        false,
-                        p2p_only,
-                        svg_renderer.clone(),
-                    ) {
+                let bg = need_bg.then(|| {
+                    let writeback = |bytes: Vec<u8>, from_cache: bool| {
                         peartube::api::enqueue_meta_art_writeback(
                             client.as_ref(),
                             peartube::api::MetaCardWriteback {
@@ -5243,77 +4921,62 @@ impl PearTube {
                                 is_backdrop: true,
                                 ..Default::default()
                             },
-                            cached_bytes,
-                            true,
+                            bytes,
+                            from_cache,
                         );
-                        Some(hit)
-                    } else if let Some(api) = client.as_ref()
+                    };
+                    if let Some((hit, cached_bytes)) = read_cached_art_image_with_bytes(
+                        &bg_key_req, ART_MAX_BACKDROP_PX, false, p2p_only, svg_renderer.clone(),
+                    ) {
+                        writeback(cached_bytes, true);
+                        return Some(hit);
+                    }
+                    if let Some(api) = client.as_ref()
                         && let Ok(Some(card)) = api.meta_card_fast(&imdb_req)
                         && let Some(p2p_bg) = card.backdrop_url.as_deref()
                         && p2p_bg.starts_with("/v1/art/")
-                        && let Some((hit, _)) = decode(&bg_key_req, p2p_bg, ART_MAX_BACKDROP_PX, false)
+                        && let Some((hit, _)) = fetch_decode_and_cache_art_with_bytes(
+                            &bg_key_req, p2p_bg, ART_MAX_BACKDROP_PX, false, Some(api), p2p_only, svg_renderer.clone(),
+                        )
                     {
-                        Some(hit)
-                    } else {
-                        let fetched = backdrop_hint
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .and_then(|u| decode(&bg_key_req, u, ART_MAX_BACKDROP_PX, false))
-                            .or_else(|| {
-                                imdb_backdrop_url(&imdb_req)
-                                    .as_deref()
-                                    .and_then(|u| decode(&bg_key_req, u, ART_MAX_BACKDROP_PX, false))
-                            });
-                        if let Some((hit, resized_bytes)) = fetched {
-                            peartube::api::enqueue_meta_art_writeback(
-                                client.as_ref(),
-                                peartube::api::MetaCardWriteback {
-                                    imdb: imdb_req.clone(),
-                                    is_backdrop: true,
-                                    ..Default::default()
-                                },
-                                resized_bytes,
-                                false,
-                            );
-                            Some(hit)
-                        } else {
-                            None
-                        }
+                        return Some(hit);
                     }
-                } else {
-                    None
-                };
-                let logo = if need_logo {
+                    let fetched = backdrop_hint
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .and_then(|u| fetch_decode_and_cache_art_with_bytes(&bg_key_req, u, ART_MAX_BACKDROP_PX, false, client.as_ref(), p2p_only, svg_renderer.clone()))
+                        .or_else(|| {
+                            imdb_backdrop_url(&imdb_req).as_deref().and_then(|u| {
+                                fetch_decode_and_cache_art_with_bytes(&bg_key_req, u, ART_MAX_BACKDROP_PX, false, client.as_ref(), p2p_only, svg_renderer.clone())
+                            })
+                        });
+                    fetched.map(|(hit, resized)| {
+                        writeback(resized, false);
+                        hit
+                    })
+                }).flatten();
+                let logo = need_logo.then(|| {
                     read_cached_art_image(&logo_key_req, ART_MAX_LOGO_PX, true, p2p_only, svg_renderer.clone())
                         .or_else(|| {
-                            imdb_logo_url(&imdb_req)
-                                .as_deref()
-                                .and_then(|u| decode(&logo_key_req, u, ART_MAX_LOGO_PX, true).map(|(img, _)| img))
+                            imdb_logo_url(&imdb_req).as_deref().and_then(|u| {
+                                fetch_decode_and_cache_art_with_bytes(&logo_key_req, u, ART_MAX_LOGO_PX, true, client.as_ref(), p2p_only, svg_renderer.clone()).map(|(img, _)| img)
+                            })
                         })
-                } else {
-                    None
-                };
+                }).flatten();
                 (bg, logo)
             })
             .await;
 
             let _ = this.update(cx, |this, cx| {
-                if need_bg {
-                    this.discover_thumbs_pending.remove(&bg_key);
-                }
-                if need_logo {
-                    this.discover_thumbs_pending.remove(&logo_key);
-                }
-                if let Ok((bg, logo)) = res {
-                    if let Some(img) = bg {
-                        this.store_thumb(bg_key, img, cx);
-                    } else if need_bg {
-                        this.mark_thumb_failed(bg_key);
-                    }
-                    if let Some(img) = logo {
-                        this.store_thumb(logo_key, img, cx);
-                    } else if need_logo {
-                        this.mark_thumb_failed(logo_key);
+                let (bg, logo) = res.unwrap_or((None, None));
+                for (needed, key, img) in [(need_bg, bg_key, bg), (need_logo, logo_key, logo)] {
+                    if needed {
+                        this.discover_thumbs_pending.remove(&key);
+                        if let Some(img) = img {
+                            this.store_thumb(key, img, cx);
+                        } else {
+                            this.mark_thumb_failed(key);
+                        }
                     }
                 }
                 cx.notify();
@@ -5328,87 +4991,58 @@ impl PearTube {
         let mut seen = HashSet::new();
         let mut targets: Vec<(String, bool, peartube::api::MetaCardWriteback)> = Vec::new();
 
-        // 1. Prioritize unfinished/resume videos first so Home & Watch hero backdrops pop in immediately.
-        let mut ordered: Vec<&VideoTile> = Vec::new();
-        for res in self.unfinished_videos() {
-            if let Some(tile) = self
-                .catalog
-                .movies
-                .iter()
-                .chain(self.catalog.series.iter())
-                .find(|t| t.items.iter().any(|i| i.entry.key == res.entry.key || i.entry.id == res.entry.id))
-            {
-                ordered.push(tile);
-            }
-        }
-        // 2. Follow with movies + series merged and sorted A-Z, matching Home's "Movies and series" shelf
-        //    and Watch -> Rows -> All, so visible top-of-screen series are never queued behind 100+ movies.
-        let mut merged: Vec<&VideoTile> = self
-            .catalog
-            .movies
-            .iter()
-            .chain(self.catalog.series.iter())
+        let mut ordered: Vec<&VideoTile> = self
+            .unfinished_videos()
+            .into_iter()
+            .filter_map(|res| {
+                self.catalog
+                    .movies
+                    .iter()
+                    .chain(self.catalog.series.iter())
+                    .find(|t| t.items.iter().any(|i| i.entry.key == res.entry.key || i.entry.id == res.entry.id))
+            })
             .collect();
-        merged.sort_by(|a, b| {
-            a.title
-                .to_lowercase()
-                .cmp(&b.title.to_lowercase())
-                .then_with(|| a.key.cmp(&b.key))
-        });
+        let mut merged: Vec<&VideoTile> = self.catalog.movies.iter().chain(self.catalog.series.iter()).collect();
+        merged.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.key.cmp(&b.key)));
         ordered.extend(merged);
 
         for (idx, tile) in ordered.into_iter().enumerate() {
-            let Some(imdb) = tile.imdb.as_deref() else {
-                continue;
-            };
-            if !seen.insert(imdb.to_string()) {
-                continue;
-            }
-            let poster_key = format!("poster:{imdb}");
-            let want_bg = idx < 1;
-            let bg_key = format!("backdrop:{imdb}");
-            let need_poster = !self.discover_thumbs.contains_key(&poster_key)
-                && !self.discover_thumbs_pending.contains(&poster_key)
-                && !self.is_thumb_recently_failed(&poster_key);
-            let need_bg = want_bg
-                && !self.discover_thumbs.contains_key(&bg_key)
-                && !self.discover_thumbs_pending.contains(&bg_key)
-                && !self.is_thumb_recently_failed(&bg_key);
-            if !need_poster && !need_bg {
-                continue;
-            }
-            if need_poster {
-                self.discover_thumbs_pending.insert(poster_key);
-            }
-            if need_bg {
-                self.discover_thumbs_pending.insert(bg_key);
-            }
+            let Some(imdb) = tile.imdb.as_deref() else { continue };
+            if !seen.insert(imdb.to_string()) { continue; }
+            let need_poster = claim_thumb_pending_fields(
+                &self.discover_thumbs,
+                &mut self.discover_thumbs_pending,
+                &self.discover_thumbs_failed,
+                &format!("poster:{imdb}"),
+                true,
+            );
+            let need_bg = idx < 1
+                && claim_thumb_pending_fields(
+                    &self.discover_thumbs,
+                    &mut self.discover_thumbs_pending,
+                    &self.discover_thumbs_failed,
+                    &format!("backdrop:{imdb}"),
+                    true,
+                );
+            if !need_poster && !need_bg { continue; }
             let kind = match tile.kind {
                 crate::catalog::VideoKind::Series => Some("series".to_string()),
                 crate::catalog::VideoKind::Movie => Some("movie".to_string()),
                 _ => None,
             };
-            let year = tile
-                .year
-                .as_deref()
-                .and_then(|y| y.trim().parse::<u16>().ok());
             let meta_info = peartube::api::MetaCardWriteback {
                 imdb: imdb.to_string(),
                 kind,
                 title: (!tile.title.trim().is_empty()).then(|| tile.title.clone()),
-                year,
+                year: tile.year.as_deref().and_then(|y| y.trim().parse::<u16>().ok()),
                 rating_x10: None,
                 genres: Vec::new(),
                 is_backdrop: false,
             };
             targets.push((imdb.to_string(), need_bg, meta_info));
-            if targets.len() >= 64 {
-                break;
-            }
+            if targets.len() >= 64 { break; }
         }
-        if targets.is_empty() {
-            return;
-        }
+        if targets.is_empty() { return; }
 
         let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
@@ -5417,187 +5051,81 @@ impl PearTube {
                 let client_chunk = client.clone();
                 let svg_chunk = svg_renderer.clone();
                 let fetched = run_blocking(move || {
-                    std::thread::scope(|s| {
-                        let handles: Vec<_> = batch
-                            .iter()
-                            .map(|(imdb, want_bg, meta_info)| {
-                                let imdb = imdb.clone();
-                                let want_bg = *want_bg;
-                                let meta_info = meta_info.clone();
-                                let c = client_chunk.clone();
-                                let svg = svg_chunk.clone();
-                                s.spawn(move || {
-                                    let p_key = format!("poster:{imdb}");
-                                    let b_key = format!("backdrop:{imdb}");
-                                    let cached_poster = read_cached_art_image_with_bytes(
-                                        &p_key,
-                                        ART_MAX_POSTER_PX,
-                                        false,
-                                        p2p_only,
-                                        svg.clone(),
-                                    )
-                                    .map(|(img, bytes)| {
-                                        peartube::api::enqueue_meta_art_writeback(
-                                            c.as_ref(),
-                                            meta_info.clone(),
-                                            bytes,
-                                            true,
-                                        );
-                                        img
-                                    });
-                                    let cached_bg = if want_bg {
-                                        read_cached_art_image_with_bytes(
-                                            &b_key,
-                                            ART_MAX_BACKDROP_PX,
-                                            false,
-                                            p2p_only,
-                                            svg.clone(),
-                                        )
-                                        .map(|(img, bytes)| {
-                                            let mut bg_info = meta_info.clone();
-                                            bg_info.is_backdrop = true;
-                                            peartube::api::enqueue_meta_art_writeback(
-                                                c.as_ref(),
-                                                bg_info,
-                                                bytes,
-                                                true,
-                                            );
-                                            img
-                                        })
-                                    } else {
-                                        None
-                                    };
-                                    if cached_poster.is_some() && (!want_bg || cached_bg.is_some()) {
-                                        return (imdb, want_bg, cached_poster, cached_bg);
-                                    }
-                                    let resolved =
-                                        resolve_video_art_with_options(&imdb, c.as_ref(), p2p_only, want_bg);
-                                    let decode_url = |cache_k: &str, u: &str, max_px: u32| {
-                                        fetch_art_bytes(u, c.as_ref(), p2p_only).ok().and_then(|bytes| {
-                                            decode_and_cache_art_image_with_bytes(
-                                                cache_k,
-                                                bytes,
-                                                max_px,
-                                                false,
-                                                p2p_only,
-                                                svg.clone(),
-                                            )
-                                        })
-                                    };
-                                    let mut poster_img = cached_poster;
-                                    if poster_img.is_none()
-                                        && let Some(u) = resolved.poster_url.as_deref()
-                                        && let Some((img, resized)) = decode_url(&p_key, u, ART_MAX_POSTER_PX)
-                                    {
-                                        if !p2p_only && !u.starts_with("/v1/art/") {
-                                            peartube::api::enqueue_meta_art_writeback(
-                                                c.as_ref(),
-                                                meta_info.clone(),
-                                                resized,
-                                                false,
-                                            );
-                                        }
-                                        poster_img = Some(img);
-                                    }
-                                    if poster_img.is_none()
-                                        && !p2p_only
-                                        && let Some(fallback_url) = imdb_poster_url(&imdb)
-                                        && resolved.poster_url.as_deref() != Some(fallback_url.as_str())
-                                        && let Some((img, resized)) = decode_url(&p_key, &fallback_url, ART_MAX_POSTER_PX)
-                                    {
-                                        peartube::api::enqueue_meta_art_writeback(
-                                            c.as_ref(),
-                                            meta_info.clone(),
-                                            resized,
-                                            false,
-                                        );
-                                        poster_img = Some(img);
-                                    }
-                                    if poster_img.is_none()
-                                        && let Some(th) = resolved.thumb_hash.as_deref()
-                                        && let Some((w, h, rgba)) = peartube::thumbhash::decode_base64_thumbhash(th)
-                                        && let Some(png) = peartube::thumbhash::rgba_to_png(w, h, &rgba)
-                                    {
-                                        poster_img = decode_art_image(png, ART_MAX_POSTER_PX, false, svg.clone());
-                                    }
-                                    let mut bg_img = cached_bg;
-                                    if want_bg
-                                        && bg_img.is_none()
-                                        && let Some(u) = resolved.backdrop_url.as_deref()
-                                        && let Some((img, resized)) = decode_url(&b_key, u, ART_MAX_BACKDROP_PX)
-                                    {
-                                        if !p2p_only && !u.starts_with("/v1/art/") {
-                                            let mut bg_info = meta_info.clone();
-                                            bg_info.is_backdrop = true;
-                                            peartube::api::enqueue_meta_art_writeback(
-                                                c.as_ref(),
-                                                bg_info,
-                                                resized,
-                                                false,
-                                            );
-                                        }
-                                        bg_img = Some(img);
-                                    }
-                                    if want_bg
-                                        && bg_img.is_none()
-                                        && !p2p_only
-                                        && let Some(fallback_bg) = imdb_backdrop_url(&imdb)
-                                        && resolved.backdrop_url.as_deref() != Some(fallback_bg.as_str())
-                                        && let Some((img, resized)) = decode_url(&b_key, &fallback_bg, ART_MAX_BACKDROP_PX)
-                                    {
-                                        let mut bg_info = meta_info.clone();
-                                        bg_info.is_backdrop = true;
-                                        peartube::api::enqueue_meta_art_writeback(
-                                            c.as_ref(),
-                                            bg_info,
-                                            resized,
-                                            false,
-                                        );
-                                        bg_img = Some(img);
-                                    }
-                                    (imdb, want_bg, poster_img, bg_img)
-                                })
+                    run_parallel_batch(&batch, 6, |(imdb, want_bg, meta_info)| {
+                        let p_key = format!("poster:{imdb}");
+                        let b_key = format!("backdrop:{imdb}");
+                        let mut bg_info = meta_info.clone();
+                        bg_info.is_backdrop = true;
+                        let try_cached = |k: &str, max_px: u32, info: &peartube::api::MetaCardWriteback| {
+                            read_cached_art_image_with_bytes(k, max_px, false, p2p_only, svg_chunk.clone()).map(|(img, bytes)| {
+                                peartube::api::enqueue_meta_art_writeback(client_chunk.as_ref(), info.clone(), bytes, true);
+                                img
                             })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .filter_map(|h| h.join().ok())
-                            .collect::<Vec<_>>()
+                        };
+                        let mut poster_img = try_cached(&p_key, ART_MAX_POSTER_PX, meta_info);
+                        let mut bg_img = if *want_bg { try_cached(&b_key, ART_MAX_BACKDROP_PX, &bg_info) } else { None };
+                        if poster_img.is_some() && (!*want_bg || bg_img.is_some()) {
+                            return (imdb.clone(), *want_bg, poster_img, bg_img);
+                        }
+                        let resolved = resolve_video_art_with_options(imdb, client_chunk.as_ref(), p2p_only, *want_bg);
+                        let try_fetch = |k: &str, max_px: u32, primary: Option<&str>, fallback: Option<String>, info: &peartube::api::MetaCardWriteback| {
+                            if let Some(u) = primary
+                                && let Some((img, resized)) = fetch_decode_and_cache_art_with_bytes(k, u, max_px, false, client_chunk.as_ref(), p2p_only, svg_chunk.clone())
+                            {
+                                if !p2p_only && !u.starts_with("/v1/art/") {
+                                    peartube::api::enqueue_meta_art_writeback(client_chunk.as_ref(), info.clone(), resized, false);
+                                }
+                                return Some(img);
+                            }
+                            if !p2p_only
+                                && let Some(fb) = fallback
+                                && primary != Some(fb.as_str())
+                                && let Some((img, resized)) = fetch_decode_and_cache_art_with_bytes(k, &fb, max_px, false, client_chunk.as_ref(), p2p_only, svg_chunk.clone())
+                            {
+                                peartube::api::enqueue_meta_art_writeback(client_chunk.as_ref(), info.clone(), resized, false);
+                                return Some(img);
+                            }
+                            None
+                        };
+                        if poster_img.is_none() {
+                            poster_img = try_fetch(&p_key, ART_MAX_POSTER_PX, resolved.poster_url.as_deref(), imdb_poster_url(imdb), meta_info);
+                        }
+                        if poster_img.is_none()
+                            && let Some(th) = resolved.thumb_hash.as_deref()
+                            && let Some((w, h, rgba)) = peartube::thumbhash::decode_base64_thumbhash(th)
+                            && let Some(png) = peartube::thumbhash::rgba_to_png(w, h, &rgba)
+                        {
+                            poster_img = decode_art_image(png, ART_MAX_POSTER_PX, false, svg_chunk.clone());
+                        }
+                        if *want_bg && bg_img.is_none() {
+                            bg_img = try_fetch(&b_key, ART_MAX_BACKDROP_PX, resolved.backdrop_url.as_deref(), imdb_backdrop_url(imdb), &bg_info);
+                        }
+                        (imdb.clone(), *want_bg, poster_img, bg_img)
                     })
                 })
                 .await;
-                let Ok(results) = fetched else {
-                    break;
-                };
-                let updated = this.update(cx, |this, cx| {
+                let Ok(results) = fetched else { break };
+                let ok = this.update(cx, |this, cx| {
                     let mut changed = false;
                     for (imdb, want_bg, poster_img, bg_img) in results {
-                        let p_key = format!("poster:{imdb}");
-                        this.discover_thumbs_pending.remove(&p_key);
-                        if let Some(img) = poster_img {
-                            this.store_thumb(p_key, img, cx);
-                            changed = true;
-                        } else {
-                            this.mark_thumb_failed(p_key);
-                        }
-                        if want_bg {
-                            let b_key = format!("backdrop:{imdb}");
-                            this.discover_thumbs_pending.remove(&b_key);
-                            if let Some(img) = bg_img {
-                                this.store_thumb(b_key, img, cx);
-                                changed = true;
-                            } else {
-                                this.mark_thumb_failed(b_key);
+                        for (active, key, img) in [
+                            (true, format!("poster:{imdb}"), poster_img),
+                            (want_bg, format!("backdrop:{imdb}"), bg_img),
+                        ] {
+                            if active {
+                                this.discover_thumbs_pending.remove(&key);
+                                if let Some(img) = img {
+                                    this.store_thumb(key, img, cx);
+                                    changed = true;
+                                } else {
+                                    this.mark_thumb_failed(key);
+                                }
                             }
                         }
                     }
-                    if changed {
-                        cx.notify();
-                    }
-                });
-                if updated.is_err() {
-                    break;
-                }
+                    if changed { cx.notify(); }
+                }).is_ok();
+                if !ok { break; }
             }
         })
         .detach();
@@ -5657,59 +5185,41 @@ impl PearTube {
             Option<String>,
         )> = Vec::new();
 
-        // 1. Prioritize currently playing track's album first so the dock & Playing view update immediately.
-        let mut ordered_albums: Vec<usize> = Vec::with_capacity(self.catalog.albums.len());
-        if let Some(cur) = self.music_queue.current()
-            && let Some(idx) = self
-                .catalog
-                .albums
-                .iter()
-                .position(|a| a.key == cur.album_key)
-        {
-            ordered_albums.push(idx);
-        }
-        for idx in 0..self.catalog.albums.len() {
-            if !ordered_albums.contains(&idx) {
-                ordered_albums.push(idx);
-            }
-        }
-
-        for idx in ordered_albums {
+        let current = self.music_queue.current().and_then(|track| {
+            self.catalog.albums.iter().position(|album| album.key == track.album_key)
+        });
+        let remaining = (0..self.catalog.albums.len()).filter(|&idx| Some(idx) != current);
+        for idx in current.into_iter().chain(remaining) {
             let alb = &self.catalog.albums[idx];
-            let Some(cache_key) = album_cover_key(&alb.artist, &alb.album) else {
-                continue;
-            };
-            if !seen.insert(cache_key.clone()) {
-                continue;
-            }
-            if self.discover_thumbs.contains_key(&cache_key)
-                || self.discover_thumbs_pending.contains(&cache_key)
-                || self.is_thumb_recently_failed(&cache_key)
+            let Some(cache_key) = album_cover_key(&alb.artist, &alb.album) else { continue };
+            if !seen.insert(cache_key.clone())
+                || !claim_thumb_pending_fields(
+                    &self.discover_thumbs,
+                    &mut self.discover_thumbs_pending,
+                    &self.discover_thumbs_failed,
+                    &cache_key,
+                    true,
+                )
             {
                 continue;
             }
             let primary = primary_artist(&alb.artist);
-            let primary_key = if !primary.is_empty() && !primary.eq_ignore_ascii_case(alb.artist.trim()) {
-                album_cover_key(&primary, &alb.album).filter(|pk| pk != &cache_key)
-            } else {
-                None
-            };
+            let primary_key = (!primary.is_empty() && !primary.eq_ignore_ascii_case(alb.artist.trim()))
+                .then(|| album_cover_key(&primary, &alb.album))
+                .flatten()
+                .filter(|pk| pk != &cache_key);
             let synced_url = self
                 .synced_album_art
                 .get(&cache_key)
                 .or_else(|| primary_key.as_ref().and_then(|pk| self.synced_album_art.get(pk)))
                 .cloned();
             let local_stream_url = alb.items.iter().find_map(|t| {
-                if !is_saved(&t.entry) {
-                    return None;
-                }
+                if !is_saved(&t.entry) { return None; }
                 if peartube::media_source::is_p2p_entry(&t.entry) {
                     return Some(format!("ipc-p2p:{}", t.entry.key));
                 }
-                if t.entry.stream_url.is_empty() {
-                    return None;
-                }
                 let u = t.entry.stream_url.trim();
+                if u.is_empty() { return None; }
                 if u.starts_with("http://127.0.0.1:") || u.starts_with("http://localhost:") {
                     Some(u.to_string())
                 } else {
@@ -5717,15 +5227,8 @@ impl PearTube {
                 }
             });
             let album_year = alb.items.iter().find_map(|t| t.entry.year.clone());
-            let album_mbid = alb
-                .items
-                .iter()
-                .find_map(|t| t.entry.music.as_ref().and_then(|m| m.mbid.clone()));
-            let album_dz = alb
-                .items
-                .iter()
-                .find_map(|t| t.entry.music.as_ref().and_then(|m| m.dz_album.clone()));
-            self.discover_thumbs_pending.insert(cache_key.clone());
+            let album_mbid = alb.items.iter().find_map(|t| t.entry.music.as_ref().and_then(|m| m.mbid.clone()));
+            let album_dz = alb.items.iter().find_map(|t| t.entry.music.as_ref().and_then(|m| m.dz_album.clone()));
             targets.push((
                 cache_key,
                 primary_key,
@@ -5738,13 +5241,9 @@ impl PearTube {
                 local_stream_url,
                 synced_url,
             ));
-            if targets.len() >= 64 {
-                break;
-            }
+            if targets.len() >= 64 { break; }
         }
-        if targets.is_empty() {
-            return;
-        }
+        if targets.is_empty() { return; }
 
         let svg_renderer = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
@@ -5753,117 +5252,56 @@ impl PearTube {
                 let client_chunk = client.clone();
                 let svg_chunk = svg_renderer.clone();
                 let fetched = run_blocking(move || {
-                    std::thread::scope(|s| {
-                        let handles: Vec<_> = batch
-                            .iter()
-                            .map(|(cache_key, primary_key, artist, album, year, mbid, dz_album, release_keys, local_url, synced_url)| {
-                                let cache_key = cache_key.clone();
-                                let primary_key = primary_key.clone();
-                                let artist = artist.clone();
-                                let album = album.clone();
-                                let year = year.clone();
-                                let mbid = mbid.clone();
-                                let dz_album = dz_album.clone();
-                                let release_keys = release_keys.clone();
-                                let local_url = local_url.clone();
-                                let synced_url = synced_url.clone();
-                                let c = client_chunk.clone();
-                                let svg = svg_chunk.clone();
-                                s.spawn(move || {
-                                    let mut cover_img: Option<Arc<RenderImage>> = read_cached_art_image(
-                                        &cache_key,
-                                        ART_MAX_COVER_PX,
-                                        false,
-                                        p2p_only,
-                                        svg.clone(),
-                                    );
-                                    let mut resolved_sync_url: Option<String> = None;
+                    run_parallel_batch(&batch, 6, |(cache_key, primary_key, artist, album, year, mbid, dz_album, release_keys, local_url, synced_url)| {
+                        let mut cover_img = read_cached_art_image(cache_key, ART_MAX_COVER_PX, false, p2p_only, svg_chunk.clone());
+                        let mut resolved_sync_url: Option<String> = None;
 
-                                    if cover_img.is_none()
-                                        && !p2p_only
-                                        && let Some(su) = synced_url.as_deref()
-                                        && let Ok(bytes) = fetch_art_bytes(su, c.as_ref(), p2p_only)
-                                    {
-                                        cover_img = decode_and_cache_art_image(
-                                            &cache_key,
-                                            bytes,
-                                            ART_MAX_COVER_PX,
-                                            false,
-                                            p2p_only,
-                                            svg.clone(),
-                                        );
-                                    }
+                        if cover_img.is_none()
+                            && !p2p_only
+                            && let Some(su) = synced_url.as_deref()
+                        {
+                            cover_img = fetch_decode_and_cache_art_with_bytes(
+                                cache_key, su, ART_MAX_COVER_PX, false, client_chunk.as_ref(), p2p_only, svg_chunk.clone(),
+                            ).map(|(img, _)| img);
+                        }
 
-                                    if cover_img.is_none() {
-                                        let resolved = resolve_album_art_with_ids(
-                                            &artist,
-                                            &album,
-                                            year.as_deref(),
-                                            mbid.as_deref(),
-                                            dz_album.as_deref(),
-                                            &release_keys,
-                                            local_url.as_deref(),
-                                            c.as_ref(),
-                                            p2p_only,
-                                        );
-                                        cover_img = resolved.embedded_bytes.and_then(|bytes| {
-                                            decode_and_cache_art_image(
-                                                &cache_key,
-                                                bytes,
-                                                ART_MAX_COVER_PX,
-                                                false,
-                                                p2p_only,
-                                                svg.clone(),
-                                            )
-                                        });
-                                        if cover_img.is_none() {
-                                            for url in &resolved.cover_urls {
-                                                if let Ok(bytes) = fetch_art_bytes(url, c.as_ref(), p2p_only)
-                                                    && let Some(img) = decode_and_cache_art_image(
-                                                        &cache_key,
-                                                        bytes,
-                                                        ART_MAX_COVER_PX,
-                                                        false,
-                                                        p2p_only,
-                                                        svg.clone(),
-                                                    )
-                                                {
-                                                    cover_img = Some(img);
-                                                    if url.starts_with("https://") && is_allowed_image_url(url) {
-                                                        resolved_sync_url = Some(url.clone());
-                                                    }
-                                                    break;
-                                                }
-                                            }
+                        if cover_img.is_none() {
+                            let resolved = resolve_album_art_with_ids(
+                                artist, album, year.as_deref(), mbid.as_deref(), dz_album.as_deref(),
+                                release_keys, local_url.as_deref(), client_chunk.as_ref(), p2p_only,
+                            );
+                            cover_img = resolved.embedded_bytes.and_then(|bytes| {
+                                decode_and_cache_art_image(cache_key, bytes, ART_MAX_COVER_PX, false, p2p_only, svg_chunk.clone())
+                            });
+                            if cover_img.is_none() {
+                                for url in &resolved.cover_urls {
+                                    if let Some((img, _)) = fetch_decode_and_cache_art_with_bytes(
+                                        cache_key, url, ART_MAX_COVER_PX, false, client_chunk.as_ref(), p2p_only, svg_chunk.clone(),
+                                    ) {
+                                        cover_img = Some(img);
+                                        if url.starts_with("https://") && is_allowed_image_url(url) {
+                                            resolved_sync_url = Some(url.clone());
                                         }
-                                        if cover_img.is_none()
-                                            && let Some(th) = resolved.thumb_hash.as_deref()
-                                            && let Some((w, h, rgba)) = peartube::thumbhash::decode_base64_thumbhash(th)
-                                            && let Some(png) = peartube::thumbhash::rgba_to_png(w, h, &rgba)
-                                        {
-                                            cover_img = decode_art_image(png, ART_MAX_COVER_PX, false, svg.clone());
-                                        }
+                                        break;
                                     }
-                                    (cache_key, primary_key, artist, album, cover_img, resolved_sync_url)
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .filter_map(|h| h.join().ok())
-                            .collect::<Vec<_>>()
+                                }
+                            }
+                            if cover_img.is_none()
+                                && let Some(th) = resolved.thumb_hash.as_deref()
+                                && let Some((w, h, rgba)) = peartube::thumbhash::decode_base64_thumbhash(th)
+                                && let Some(png) = peartube::thumbhash::rgba_to_png(w, h, &rgba)
+                            {
+                                cover_img = decode_art_image(png, ART_MAX_COVER_PX, false, svg_chunk.clone());
+                            }
+                        }
+                        (cache_key.clone(), primary_key.clone(), artist.clone(), album.clone(), cover_img, resolved_sync_url)
                     })
                 })
                 .await;
-                let Ok(results) = fetched else {
-                    break;
-                };
-                let updated = this.update(cx, |this, cx| {
+                let Ok(results) = fetched else { break };
+                let ok = this.update(cx, |this, cx| {
                     let mut changed = false;
-                    let now_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
+                    let now_ms = now_epoch_ms();
                     for (cache_key, primary_key, artist, album, cover_img, resolved_sync_url) in results {
                         this.discover_thumbs_pending.remove(&cache_key);
                         if let Some(img) = cover_img {
@@ -5877,12 +5315,7 @@ impl PearTube {
                                 let raw_key = cache_key.strip_prefix("album:").unwrap_or(&cache_key);
                                 this.push_account_put(
                                     format!("art:{raw_key}"),
-                                    json!({
-                                        "artist": artist,
-                                        "album": album,
-                                        "url": sync_url,
-                                        "updatedAt": now_ms,
-                                    }),
+                                    json!({ "artist": artist, "album": album, "url": sync_url, "updatedAt": now_ms }),
                                     cx,
                                 );
                             }
@@ -5892,13 +5325,9 @@ impl PearTube {
                             this.mark_thumb_failed(cache_key);
                         }
                     }
-                    if changed {
-                        cx.notify();
-                    }
-                });
-                if updated.is_err() {
-                    break;
-                }
+                    if changed { cx.notify(); }
+                }).is_ok();
+                if !ok { break; }
             }
         })
         .detach();
@@ -5910,99 +5339,51 @@ impl PearTube {
         let mut to_fetch = Vec::new();
         for url in urls {
             let is_local = url.starts_with("/v1/")
-                || client
-                    .as_ref()
-                    .is_some_and(|c| c.local_path_for(&url).is_some());
-            if !is_local && (p2p_only || !url.starts_with("https://")) {
+                || client.as_ref().is_some_and(|c| c.local_path_for(&url).is_some());
+            if (!is_local && (p2p_only || !url.starts_with("https://"))) || !self.claim_thumb_pending(&url, true) {
                 continue;
             }
-            if self.discover_thumbs.contains_key(&url)
-                || self.discover_thumbs_pending.contains(&url)
-                || self.is_thumb_recently_failed(&url)
-            {
-                continue;
-            }
-            self.discover_thumbs_pending.insert(url.clone());
             to_fetch.push(url);
-            if to_fetch.len() >= 96 {
-                break;
-            }
+            if to_fetch.len() >= 96 { break; }
         }
-        if to_fetch.is_empty() {
-            return;
-        }
-        let svg_renderer = cx.svg_renderer();
-        cx.spawn(async move |this, cx| {
-            // Fetch in 12-wide parallel chunks and notify after each chunk so covers pop in
-            // progressively within ~200 ms instead of waiting for the whole catalog.
-            for chunk in to_fetch.chunks(12) {
-                let batch: Vec<String> = chunk.to_vec();
-                let client_chunk = client.clone();
-                let svg_chunk = svg_renderer.clone();
-                let fetched = run_blocking(move || {
-                    std::thread::scope(|s| {
-                        let handles: Vec<_> = batch
-                            .iter()
-                            .map(|u| {
-                                let url = u.clone();
-                                let c = client_chunk.clone();
-                                let svg = svg_chunk.clone();
-                                s.spawn(move || {
-                                    let img = read_cached_art_image(
-                                        &url,
-                                        ART_MAX_COVER_PX,
-                                        false,
-                                        p2p_only,
-                                        svg.clone(),
-                                    )
-                                    .or_else(|| {
-                                        fetch_art_bytes(&url, c.as_ref(), p2p_only).ok().and_then(|bytes| {
-                                            decode_and_cache_art_image(
-                                                &url,
-                                                bytes,
-                                                ART_MAX_COVER_PX,
-                                                false,
-                                                p2p_only,
-                                                svg,
-                                            )
-                                        })
-                                    });
-                                    (url, img)
-                                })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .filter_map(|h| h.join().ok())
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .await;
-                let Ok(results) = fetched else {
-                    let _ = this.update(cx, |this, _| {
-                        for p in &to_fetch {
-                            this.discover_thumbs_pending.remove(p);
-                        }
+        self.spawn_thumb_prefetch(
+            to_fetch,
+            12,
+            12,
+            true,
+            false,
+            move |url, svg| {
+                let img = read_cached_art_image(url, ART_MAX_COVER_PX, false, p2p_only, svg.clone())
+                    .or_else(|| {
+                        fetch_decode_and_cache_art_with_bytes(
+                            url, url, ART_MAX_COVER_PX, false, client.as_ref(), p2p_only, svg,
+                        ).map(|(img, _)| img)
                     });
-                    break;
-                };
-                let updated = this.update(cx, |this, cx| {
-                    let mut changed = false;
-                    for (url, maybe_img) in results {
-                        this.discover_thumbs_pending.remove(&url);
-                        if let Some(img) = maybe_img {
-                            this.store_thumb(url, img, cx);
-                            changed = true;
-                        } else {
-                            this.mark_thumb_failed(url);
-                        }
+                (url.clone(), img)
+            },
+            cx,
+        );
+    }
+
+    fn spawn_worker_op<F, Fut>(&self, always_refresh: bool, notice: Option<&'static str>, op: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce(&'static peartube::worker::Worker) -> Fut + 'static,
+        Fut: std::future::Future<Output = Result<(), String>> + 'static,
+    {
+        cx.spawn(async move |this, cx| {
+            let Ok(w) = worker() else { return };
+            match op(w).await {
+                Ok(()) => {
+                    if let Some(msg) = notice {
+                        let _ = this.update(cx, |this, cx| this.show_notice(msg.into(), cx));
                     }
-                    if changed {
-                        cx.notify();
+                    refresh(&this, cx).await;
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| this.fail(err, cx));
+                    if always_refresh {
+                        refresh(&this, cx).await;
                     }
-                });
-                if updated.is_err() {
-                    break;
                 }
             }
         })
@@ -6010,15 +5391,7 @@ impl PearTube {
     }
 
     pub fn clear_cache(&mut self, key: Option<String>, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
-                if let Err(err) = w.clear_cache(key.as_deref()).await {
-                    let _ = this.update(cx, |this, cx| this.fail(err, cx));
-                }
-                refresh(&this, cx).await;
-            }
-        })
-        .detach();
+        self.spawn_worker_op(true, None, move |w| async move { w.clear_cache(key.as_deref()).await }, cx);
     }
 
     pub fn set_cache_limit(&mut self, gb: u32, cx: &mut Context<Self>) {
@@ -6042,52 +5415,23 @@ impl PearTube {
     }
 
     pub fn remove_channel_entry(&mut self, key: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
-                if let Err(err) = w.remove_entry(&key).await {
-                    let _ = this.update(cx, |this, cx| this.fail(err, cx));
-                } else {
-                    refresh(&this, cx).await;
-                }
-            }
-        })
-        .detach();
+        self.spawn_worker_op(false, None, move |w| async move { w.remove_entry(&key).await }, cx);
     }
 
     pub fn rotate_subscriber_pass(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
-                match w.rotate_epoch().await {
-                    Ok(_) => refresh(&this, cx).await,
-                    Err(err) => {
-                        let _ = this.update(cx, |this, cx| this.fail(err, cx));
-                    }
-                }
-            }
-        })
-        .detach();
+        self.spawn_worker_op(false, None, |w| async move { w.rotate_epoch().await.map(drop) }, cx);
     }
 
     pub fn revoke_linked_writer(&mut self, writer_key: String, cx: &mut Context<Self>) {
         if self.rename_writer_target.as_deref() == Some(writer_key.as_str()) {
             self.rename_writer_target = None;
         }
-        cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
-                match w.revoke_writer(&writer_key, false).await {
-                    Ok(()) => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.show_notice("Removed. If someone else has this device, they may still get back in.".into(), cx)
-                        });
-                        refresh(&this, cx).await;
-                    }
-                    Err(err) => {
-                        let _ = this.update(cx, |this, cx| this.fail(err, cx));
-                    }
-                }
-            }
-        })
-        .detach();
+        self.spawn_worker_op(
+            false,
+            Some("Removed. If someone else has this device, they may still get back in."),
+            move |w| async move { w.revoke_writer(&writer_key, false).await },
+            cx,
+        );
     }
 
     pub fn start_rename_writer(
@@ -6126,17 +5470,7 @@ impl PearTube {
     }
 
     pub fn rename_linked_writer(&mut self, writer_key: String, name: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            if let Ok(w) = worker() {
-                match w.rename_writer(&writer_key, &name).await {
-                    Ok(()) => refresh(&this, cx).await,
-                    Err(err) => {
-                        let _ = this.update(cx, |this, cx| this.fail(err, cx));
-                    }
-                }
-            }
-        })
-        .detach();
+        self.spawn_worker_op(false, None, move |w| async move { w.rename_writer(&writer_key, &name).await }, cx);
     }
 
     fn set_vault(&mut self, vault: VaultStatus) {
@@ -6256,84 +5590,16 @@ impl PearTube {
                     if res.is_ok() {
                         // Migrate existing personal state into the encrypted Private Account Autobee.
                         // `sync_from_account` reads it back before it touches the plain files.
-                        let now_ms = now_epoch_ms();
-                        for src in &snapshot_sources {
-                            let k = src.key.to_ascii_lowercase();
-                            if k.len() == 64 {
-                                let _ = w
-                                    .account_put(
-                                        &format!("source:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "kind": "channel",
-                                            "alias": src.alias,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for raw_meta in &snapshot_meta {
-                            if let Some(k) = normalize_meta_key(raw_meta) {
-                                let _ = w
-                                    .account_put(
-                                        &format!("meta:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "uri": format!("peartube://meta/{k}"),
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for prog in snapshot_watch.values() {
-                            if !prog.entry_key.is_empty() && prog.duration_ms > 0 {
-                                let _ = w
-                                    .account_put(
-                                        &format!("watch:{}", prog.entry_key),
-                                        json!({
-                                            "key": prog.entry_key,
-                                            "id": prog.id,
-                                            "positionMs": prog.position_ms,
-                                            "durationMs": prog.duration_ms,
-                                            "updatedAt": normalize_ts_ms(prog.updated_at),
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for sh in &snapshot_shelves {
-                            if !sh.peer.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("shelf:{}", sh.peer),
-                                        json!({
-                                            "peer": sh.peer,
-                                            "label": sh.peer,
-                                            "visitedAt": sh.visited_at,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for c in &snapshot_creators {
-                            if !c.source.is_empty() && !c.id.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("discover:{}:{}", c.source, c.id),
-                                        json!({
-                                            "source": c.source,
-                                            "id": c.id,
-                                            "name": c.name,
-                                            "url": c.url,
-                                            "handle": c.handle,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
+                        push_account_snapshot(
+                            w,
+                            &snapshot_sources,
+                            None,
+                            &snapshot_meta,
+                            &snapshot_watch,
+                            &snapshot_shelves,
+                            &snapshot_creators,
+                        )
+                        .await;
                         let _ = w
                             .account_put(
                                 "prefs:network",
@@ -6515,12 +5781,7 @@ impl PearTube {
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.hood_open = false;
-        self.menu_drawer_open = false;
-        self.cmdk_open = false;
-        self.cast_modal = None;
-        self.add_modal = None;
-        self.sources_picker = None;
+        self.clear_transient_overlays(true);
         self.screen = Screen::Settings(Box::new(SettingsForm::new(&self.settings, window, cx)));
         self.load_soulseek_settings(window, cx);
         self.load_meta_sources(window, cx);
@@ -6562,8 +5823,6 @@ impl PearTube {
         self.screen = Screen::List;
         cx.notify();
     }
-
-    // ---- Onboarding, Device Pairing & Live Account Sync ----
 
     pub fn begin_new_channel_onboarding(&mut self, cx: &mut Context<Self>) {
         if self.pair_busy {
@@ -7153,84 +6412,17 @@ impl PearTube {
                         let _ = w.migrate_local_library().await;
                     }
                     if merge_local_data {
-                        let now_ms = now_epoch_ms();
-                        for src in &old_sources {
-                            let k = src.key.to_ascii_lowercase();
-                            if !k.is_empty() && k != st.channel.to_ascii_lowercase() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("source:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "kind": "channel",
-                                            "alias": src.alias,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for raw_meta in &old_meta {
-                            if let Some(k) = normalize_meta_key(raw_meta) {
-                                let _ = w
-                                    .account_put(
-                                        &format!("meta:{k}"),
-                                        json!({
-                                            "key": k,
-                                            "uri": format!("peartube://meta/{k}"),
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for prog in old_watch.values() {
-                            if !prog.entry_key.is_empty() && prog.duration_ms > 0 {
-                                let _ = w
-                                    .account_put(
-                                        &format!("watch:{}", prog.entry_key),
-                                        json!({
-                                            "key": prog.entry_key,
-                                            "id": prog.id,
-                                            "positionMs": prog.position_ms,
-                                            "durationMs": prog.duration_ms,
-                                            "updatedAt": normalize_ts_ms(prog.updated_at),
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for c in &old_creators {
-                            if !c.source.is_empty() && !c.id.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("discover:{}:{}", c.source, c.id),
-                                        json!({
-                                            "source": c.source,
-                                            "id": c.id,
-                                            "name": c.name,
-                                            "url": c.url,
-                                            "handle": c.handle,
-                                            "addedAt": now_ms,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
-                        for sh in &old_shelves {
-                            if !sh.peer.is_empty() {
-                                let _ = w
-                                    .account_put(
-                                        &format!("shelf:{}", sh.peer),
-                                        json!({
-                                            "peer": sh.peer,
-                                            "label": sh.peer,
-                                            "visitedAt": sh.visited_at,
-                                        }),
-                                    )
-                                    .await;
-                            }
-                        }
+                        let own_ch = st.channel.to_ascii_lowercase();
+                        push_account_snapshot(
+                            w,
+                            &old_sources,
+                            Some(&own_ch),
+                            &old_meta,
+                            &old_watch,
+                            &old_shelves,
+                            &old_creators,
+                        )
+                        .await;
                         if let Some(slsk) = old_slsk
                             && !slsk.user.is_empty()
                         {
@@ -7758,10 +6950,7 @@ impl PearTube {
         };
         if self.music_queue.apply_remote_music_state(&remote, &self.entries) {
             if self.music_audio.is_open() {
-                self.music_audio.close();
-                self.music_state = PlayerState::default();
-                self.music_seek = None;
-                self.music_tick = None;
+                self.close_music_audio(false);
             }
             self.music_queue.save();
         }
@@ -7941,8 +7130,6 @@ impl PearTube {
 
 
 
-    // ---- TVs / Cast ----
-
     pub fn pending_cast_for(&self, entry: &Entry, start_pos_ms: u64) -> CastPlayTarget {
         let raw_url = entry.stream_url.trim();
         let is_external = entry.source_kind == "external"
@@ -8056,7 +7243,6 @@ impl PearTube {
         self.mini_corner = target_corner;
         let target_pos = corner_anchor_pos(target_corner, bounds);
 
-        // Smooth ~200ms cubic ease-out glide at ~120Hz (cancels cleanly on a new drag).
         let started_at = Instant::now();
         let duration_secs = 0.20_f32;
         self.mini_pos = Some(start_pos);
@@ -8090,10 +7276,7 @@ impl PearTube {
     }
 
     pub fn open_cast_sheet(&mut self, pending_entry: Option<CastPlayTarget>, window: &mut Window, cx: &mut Context<Self>) {
-        self.hood_open = false;
-        self.menu_drawer_open = false;
-        self.cmdk_open = false;
-        self.add_modal = None;
+        self.clear_transient_overlays(false);
         self.cast_modal = Some(CastSheetForm::new(pending_entry, window, cx));
         let _ = self.status_poll_wake.unbounded_send(());
         if let Screen::Play(play) = &self.screen {
@@ -8422,49 +7605,40 @@ impl PearTube {
         .detach();
     }
 
-    // ---- Unified Video Queue & Next-Episode Prewarm ----
-
     pub fn video_queue_snapshot(&self) -> VideoQueueSnapshot {
-        VideoQueueSnapshot::build(
-            &self.video_queue,
-            self.video_queue_index,
-            self.video_queue_shuffle,
-            &self.video_queue_label,
-        )
+        self.video_queue.snapshot()
     }
 
     pub fn has_next_in_video_queue(&self) -> bool {
-        self.video_queue_index
-            .is_some_and(|idx| idx + 1 < self.video_queue.len())
+        self.video_queue.has_next()
     }
 
     pub(crate) fn reset_video_queue_state(&mut self) {
-        self.video_queue.clear();
-        self.video_queue_index = None;
-        self.video_queue_shuffle = false;
-        self.video_queue_label.clear();
-        self.last_prewarmed_queue_id = None;
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        self.video_queue.reset();
+    }
+
+    fn active_play_entity(&self, cx: &App) -> Option<Entity<PlayScreen>> {
+        if let Screen::Play(play) = &self.screen {
+            Some(play.clone())
+        } else if let Some(mini) = &self.minimized_video {
+            Some(mini.clone())
+        } else {
+            self.floating_pip.as_ref().map(|p| p.view.read(cx).play_entity())
+        }
     }
 
     pub fn sync_video_queue_to_player(&self, cx: &mut Context<Self>) {
-        let snap = self.video_queue_snapshot();
-        if let Screen::Play(play) = &self.screen {
-            play.update(cx, |p, cx| p.set_queue_snapshot(snap, cx));
-        } else if let Some(mini) = &self.minimized_video {
-            mini.update(cx, |p, cx| p.set_queue_snapshot(snap, cx));
-        } else if let Some(pip) = &self.floating_pip {
-            let play = pip.view.read(cx).play_entity();
+        if let Some(play) = self.active_play_entity(cx) {
+            let snap = self.video_queue_snapshot();
             play.update(cx, |p, cx| p.set_queue_snapshot(snap, cx));
         }
     }
 
-    /// Starts a play that was picked by hand. The one it replaces no longer shows as busy, since its answer is dropped.
     pub fn replace_pending_play(&mut self, cx: &mut Context<Self>) -> u64 {
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+        let seq = self.video_queue.bump_seq();
         self.external_play_busy = self.external_cast_busy;
         self.set_player_advancing(None, cx);
-        self.video_queue_play_seq
+        seq
     }
 
     pub fn set_player_advancing(&self, label: Option<String>, cx: &mut Context<Self>) {
@@ -8474,23 +7648,15 @@ impl PearTube {
     }
 
     pub fn prewarm_next_in_queue(&mut self, cx: &mut Context<Self>) {
-        let next_item = self
-            .video_queue_index
-            .and_then(|idx| self.video_queue.get(idx + 1))
-            .cloned();
-        let Some(item) = next_item else {
-            self.last_prewarmed_queue_id = None;
+        let Some(item) = self.video_queue.claim_next_prewarm() else {
             return;
         };
-        if self.last_prewarmed_queue_id.as_deref() == Some(item.id.as_str()) {
-            return;
-        }
         match item.source {
             VideoQueueSource::External(req, _) => {
                 let Some(client) = self.api_client() else {
+                    self.video_queue.last_prewarmed_id = None;
                     return;
                 };
-                self.last_prewarmed_queue_id = Some(item.id);
                 cx.background_executor()
                     .spawn(async move {
                         let _ = run_blocking(move || client.external_prewarm(&req)).await;
@@ -8498,7 +7664,6 @@ impl PearTube {
                     .detach();
             }
             VideoQueueSource::Library(entry) => {
-                self.last_prewarmed_queue_id = Some(item.id);
                 if !entry.locked && !entry.key.is_empty() {
                     let warm_key = entry.key;
                     cx.background_executor()
@@ -8510,90 +7675,34 @@ impl PearTube {
                         .detach();
                 }
             }
-            VideoQueueSource::DiscoverVideo { .. } => {}
+            VideoQueueSource::DiscoverVideo { .. } => {
+                self.video_queue.last_prewarmed_id = None;
+            }
         }
     }
 
-    pub fn set_standalone_single_video_queue(&mut self, item: VideoQueueItem) {
-        self.video_queue = vec![item];
-        self.video_queue_index = Some(0);
-        self.video_queue_shuffle = false;
-        self.video_queue_label.clear();
-        self.last_prewarmed_queue_id = None;
-    }
-
-    /// Populates a full multi-season series queue when playing an episode
-    /// (from local catalog tiles, active external detail, or async `/v1/catalog/title`),
-    /// or resets to a 1-item queue for standalone movies so they stop on end.
     pub fn populate_series_queue_for_playback(
         &mut self,
         entry: &Entry,
         meta: Option<&PlayTargetMeta>,
         cx: &mut Context<Self>,
     ) {
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        let seq = self.video_queue_play_seq;
         let ep_pos = entry
             .season
             .zip(entry.episode)
             .or_else(|| meta.and_then(|m| m.season.zip(m.episode)));
-
-        let Some((season, episode)) = ep_pos else {
-            self.set_standalone_single_video_queue(VideoQueueItem::from_entry(entry.clone()));
-            return;
-        };
-
         let imdb_id = extract_imdb_id(&entry.id)
             .or_else(|| meta.and_then(|m| extract_imdb_id(&m.id)));
-
-        if let Some(tt) = imdb_id.as_deref()
-            && let Some(detail) = self.external_catalog.detail.as_ref()
-            && detail.imdb_id.eq_ignore_ascii_case(tt)
-            && !detail.episodes.is_empty()
-        {
-            let (mut items, start_idx) = build_catalog_series_queue(detail, None, Some((season, episode)));
-            if !items.is_empty() {
-                if let Some(slot) = items.get_mut(start_idx) {
-                    *slot = VideoQueueItem::from_entry(entry.clone());
-                }
-                self.video_queue = items;
-                self.video_queue_index = Some(start_idx);
-                self.video_queue_shuffle = false;
-                self.video_queue_label = detail.title.clone();
-                self.last_prewarmed_queue_id = None;
-                return;
-            }
-        }
-
-        let local_tile = self
-            .catalog
-            .series
-            .iter()
-            .find(|t| {
-                t.items.iter().any(|i| i.entry.key == entry.key || i.entry.id == entry.id)
-                    || imdb_id
-                        .as_deref()
-                        .is_some_and(|tt| t.imdb.as_deref().is_some_and(|ti| ti.eq_ignore_ascii_case(tt)))
-                    || (!entry.series_key.is_empty()
-                        && t.items.iter().any(|i| i.entry.series_key == entry.series_key))
-            })
-            .cloned();
-
-        if let Some(tile) = local_tile {
-            let (items, start_idx) = build_library_series_queue(&tile, Some(entry));
-            self.video_queue = items;
-            self.video_queue_index = Some(start_idx);
-            self.video_queue_shuffle = false;
-            self.video_queue_label = tile.title;
-            self.last_prewarmed_queue_id = None;
-        } else {
-            self.set_standalone_single_video_queue(VideoQueueItem::from_entry(entry.clone()));
-        }
-
-        if let Some(tt) = imdb_id
-            && (meta.is_some() || self.video_queue.len() <= 1)
-        {
-            self.expand_series_queue_from_catalog(tt, (season, episode), Some(entry.clone()), seq, cx);
+        let (seq, expand) = self.video_queue.populate_for_entry(
+            entry,
+            ep_pos,
+            imdb_id,
+            self.external_catalog.detail.as_ref(),
+            &self.catalog.series,
+            meta.is_some(),
+        );
+        if let Some((tt, pos)) = expand {
+            self.expand_series_queue_from_catalog(tt, pos, Some(entry.clone()), seq, cx);
         }
     }
 
@@ -8609,31 +7718,18 @@ impl PearTube {
             return;
         };
         cx.spawn(async move |this, cx| {
-            let res = run_blocking(move || client.catalog_title(&imdb_id, Some("series"))).await;
-            let Ok(Ok(detail)) = res else {
+            let Ok(Ok(detail)) =
+                run_blocking(move || client.catalog_title(&imdb_id, Some("series"))).await
+            else {
                 return;
             };
-            if detail.episodes.is_empty() {
-                return;
-            }
-            let (mut items, start_idx) = build_catalog_series_queue(&detail, None, Some(episode_pos));
-            if items.len() <= 1 {
-                return;
-            }
             let _ = this.update(cx, |this, cx| {
-                if this.video_queue_play_seq != seq || items.len() <= this.video_queue.len() {
+                if !this
+                    .video_queue
+                    .apply_catalog_expansion(seq, &detail, episode_pos, current_entry)
+                {
                     return;
                 }
-                if let Some(entry) = current_entry
-                    && let Some(slot) = items.get_mut(start_idx)
-                {
-                    *slot = VideoQueueItem::from_entry(entry);
-                }
-                this.video_queue = items;
-                this.video_queue_index = Some(start_idx);
-                this.video_queue_shuffle = false;
-                this.video_queue_label = detail.title;
-                this.last_prewarmed_queue_id = None;
                 this.sync_video_queue_to_player(cx);
                 this.prewarm_next_in_queue(cx);
                 cx.notify();
@@ -8642,87 +7738,28 @@ impl PearTube {
         .detach();
     }
 
-    pub fn prepare_standalone_video_queue(&mut self, item: VideoQueueItem) {
-        if self.video_queue_index.is_none() && !self.video_queue.is_empty() {
-            self.video_queue.insert(0, item);
-            self.video_queue_index = Some(0);
-            if self.video_queue_label.is_empty() {
-                self.video_queue_label = "Up Next".to_string();
-            }
-        } else {
-            self.video_queue = vec![item];
-            self.video_queue_index = Some(0);
-            self.video_queue_shuffle = false;
-            self.video_queue_label.clear();
-        }
-        self.last_prewarmed_queue_id = None;
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn start_video_queue(
         &mut self,
-        mut items: Vec<VideoQueueItem>,
+        items: Vec<VideoQueueItem>,
         start_idx: usize,
         shuffle: bool,
         label: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if items.is_empty() {
-            return;
+        if let Some(idx) = self.video_queue.start(items, start_idx, shuffle, label) {
+            self.play_video_queue_index(idx, None, window, cx);
         }
-        let idx = if shuffle {
-            fisher_yates_shuffle(&mut items, random_seed());
-            0
-        } else {
-            start_idx.min(items.len() - 1)
-        };
-        self.video_queue = items;
-        self.video_queue_index = Some(idx);
-        self.video_queue_shuffle = shuffle;
-        self.video_queue_label = label;
-        self.last_prewarmed_queue_id = None;
-        self.play_video_queue_index(idx, None, window, cx);
     }
 
     pub fn enqueue_video(&mut self, item: VideoQueueItem, play_next: bool, cx: &mut Context<Self>) {
-        if self.video_queue.is_empty() {
-            let active_entry = match &self.screen {
-                Screen::Play(play) => Some(play.read(cx).entry().clone()),
-                _ => self
-                    .minimized_video
-                    .as_ref()
-                    .map(|m| m.read(cx).entry().clone())
-                    .or_else(|| self.floating_pip.as_ref().map(|p| p.view.read(cx).entry(cx))),
-            };
-            if let Some(cur) = active_entry {
-                self.video_queue.push(VideoQueueItem::from_entry(cur));
-                self.video_queue_index = Some(0);
-                self.video_queue_shuffle = false;
-                if self.video_queue_label.is_empty() {
-                    self.video_queue_label = "Up Next".to_string();
-                }
-            }
-        }
-
-        let added_label = item.display_label();
-        match self.video_queue_index {
-            Some(cur) if play_next => {
-                let pos = (cur + 1).min(self.video_queue.len());
-                self.video_queue.insert(pos, item);
-            }
-            None if play_next => {
-                self.video_queue.insert(0, item);
-            }
-            _ => {
-                self.video_queue.push(item);
-            }
-        }
-        if self.video_queue_label.is_empty() {
-            self.video_queue_label = "Up Next".to_string();
-        }
-
-        let upcoming = self.video_queue_snapshot().upcoming_count();
+        let active_entry = self
+            .video_queue
+            .is_empty()
+            .then(|| self.active_play_entity(cx).map(|p| p.read(cx).entry().clone()))
+            .flatten();
+        let (added_label, upcoming) = self.video_queue.enqueue(active_entry, item, play_next);
         let msg = if play_next {
             format!("Queued “{added_label}” to play next ({upcoming} up next).")
         } else {
@@ -8734,20 +7771,16 @@ impl PearTube {
     }
 
     pub fn play_next_in_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(cur) = self.video_queue_index else {
+        let Some(next_idx) = self.video_queue.next_index() else {
             return false;
         };
-        let next_idx = cur + 1;
-        if next_idx >= self.video_queue.len() {
-            return false;
-        }
         self.save_active_video_progress(cx);
         self.play_video_queue_index(next_idx, Some(0), window, cx);
         true
     }
 
     pub fn jump_to_queue_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if idx >= self.video_queue.len() || self.video_queue_index == Some(idx) {
+        if !self.video_queue.can_jump_to(idx) {
             return;
         }
         self.save_active_video_progress(cx);
@@ -8755,14 +7788,8 @@ impl PearTube {
     }
 
     pub fn remove_from_queue(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if idx >= self.video_queue.len() || self.video_queue_index == Some(idx) {
+        if !self.video_queue.remove(idx) {
             return;
-        }
-        self.video_queue.remove(idx);
-        if let Some(cur) = self.video_queue_index
-            && idx < cur
-        {
-            self.video_queue_index = Some(cur - 1);
         }
         self.sync_video_queue_to_player(cx);
         self.prewarm_next_in_queue(cx);
@@ -8770,38 +7797,22 @@ impl PearTube {
     }
 
     pub fn shuffle_upcoming(&mut self, cx: &mut Context<Self>) {
-        let start = self.video_queue_index.map_or(0, |cur| cur + 1);
-        if start + 1 >= self.video_queue.len() {
+        if !self.video_queue.shuffle_upcoming() {
             return;
         }
-        fisher_yates_shuffle(&mut self.video_queue[start..], random_seed());
-        self.video_queue_shuffle = true;
         self.sync_video_queue_to_player(cx);
         self.prewarm_next_in_queue(cx);
         cx.notify();
     }
 
     pub fn clear_upcoming_queue(&mut self, cx: &mut Context<Self>) {
-        match self.video_queue_index {
-            Some(cur) => self.video_queue.truncate(cur + 1),
-            None => self.video_queue.clear(),
-        }
-        self.video_queue_shuffle = false;
-        self.last_prewarmed_queue_id = None;
+        self.video_queue.clear_upcoming();
         self.sync_video_queue_to_player(cx);
         cx.notify();
     }
 
     fn save_active_video_progress(&mut self, cx: &mut Context<Self>) {
-        let snap = match &self.screen {
-            Screen::Play(play) => Some(play.read(cx).progress_snapshot()),
-            _ => self
-                .minimized_video
-                .as_ref()
-                .map(|m| m.read(cx).progress_snapshot())
-                .or_else(|| self.floating_pip.as_ref().map(|p| p.view.read(cx).progress_snapshot(cx))),
-        };
-        if let Some((id, key, pos, dur)) = snap
+        if let Some((id, key, pos, dur)) = self.active_play_entity(cx).map(|p| p.read(cx).progress_snapshot())
             && dur > 0
         {
             self.record_watch_progress(id, key, pos, dur, true, cx);
@@ -8809,66 +7820,7 @@ impl PearTube {
     }
 
     pub fn entry_external_fallback(entry: &Entry) -> Option<(ExternalSearchRequest, PlayTargetMeta)> {
-        if is_saved(entry) {
-            return None;
-        }
-        let imdb = entry
-            .id
-            .strip_prefix("imdb:")
-            .and_then(|rest| rest.split(':').next())
-            .filter(|tt| tt.starts_with("tt") && tt.len() > 2 && tt[2..].bytes().all(|b| b.is_ascii_digit()))
-            .map(str::to_string);
-        let is_series = entry.season.is_some() && entry.episode.is_some();
-        if imdb.is_none() && !is_series {
-            return None;
-        }
-        let title = if !entry.base_title.is_empty() {
-            entry.base_title.clone()
-        } else {
-            entry.title.clone()
-        };
-        let year = entry.year.as_deref().and_then(|y| y.parse::<u32>().ok());
-        if let (Some(s), Some(e)) = (entry.season, entry.episode) {
-            let req = match &imdb {
-                Some(tt) => ExternalSearchRequest::for_episode(tt, &title, year, s, e),
-                None => ExternalSearchRequest {
-                    id: Some(entry.id.clone()),
-                    media_type: Some("series".into()),
-                    title: Some(title.clone()),
-                    query: Some(title.clone()),
-                    year,
-                    season: Some(s),
-                    episode: Some(e),
-                    ..Default::default()
-                },
-            };
-            let id = imdb
-                .as_deref()
-                .map(|tt| format!("imdb:{tt}:s{s:02}e{e:02}"))
-                .unwrap_or_else(|| entry.id.clone());
-            Some((
-                req,
-                PlayTargetMeta {
-                    id,
-                    title,
-                    year,
-                    season: Some(s),
-                    episode: Some(e),
-                },
-            ))
-        } else {
-            let tt = imdb?;
-            Some((
-                ExternalSearchRequest::for_movie(&tt, &title, year),
-                PlayTargetMeta {
-                    id: format!("imdb:{tt}"),
-                    title,
-                    year,
-                    season: None,
-                    episode: None,
-                },
-            ))
-        }
+        entry_external_fallback(entry)
     }
 
     fn play_video_queue_index(
@@ -8878,13 +7830,10 @@ impl PearTube {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(item) = self.video_queue.get(idx).cloned() else {
+        let Some(item) = self.video_queue.select_index(idx) else {
             return;
         };
-        self.video_queue_index = Some(idx);
-        self.last_prewarmed_queue_id = None;
-        self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        let seq = self.video_queue_play_seq;
+        let seq = self.video_queue.bump_seq();
         self.sync_video_queue_to_player(cx);
         self.prewarm_next_in_queue(cx);
 
@@ -8957,19 +7906,19 @@ impl PearTube {
         }
         let is_movie = entry.season.is_none() && entry.id.starts_with("imdb:");
         if is_movie {
-            self.set_standalone_single_video_queue(VideoQueueItem::from_entry(entry.clone()));
-            self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
-        } else if self.video_queue_index.is_none() && !self.video_queue.is_empty() {
-            self.prepare_standalone_video_queue(VideoQueueItem::from_entry(entry.clone()));
-            self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+            self.video_queue.set_single(VideoQueueItem::from_entry(entry.clone()));
+            self.video_queue.bump_seq();
+        } else if self.video_queue.index.is_none() && !self.video_queue.is_empty() {
+            self.video_queue.prepare_standalone(VideoQueueItem::from_entry(entry.clone()));
+            self.video_queue.bump_seq();
         } else if entry.season.is_some() {
             self.populate_series_queue_for_playback(&entry, None, cx);
         } else {
-            self.prepare_standalone_video_queue(VideoQueueItem::from_entry(entry.clone()));
-            self.video_queue_play_seq = self.video_queue_play_seq.wrapping_add(1);
+            self.video_queue.prepare_standalone(VideoQueueItem::from_entry(entry.clone()));
+            self.video_queue.bump_seq();
         }
         let place = self.place_for(&entry);
-        self.start_entry(entry, place, self.video_queue_play_seq, window, cx);
+        self.start_entry(entry, place, self.video_queue.play_seq(), window, cx);
     }
 
     /// Plays or casts an entry, after a stream is found for it if it needs one. A TV finds one itself, but not for an
@@ -9004,28 +7953,18 @@ impl PearTube {
 
     pub fn cast_entry_or_sheet(&mut self, entry: Entry, start_pos_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.pending_cast_for(&entry, start_pos_ms);
-        if let Some(sess) = &self.cast.session {
-            let rec_id = sess.receiver_id.clone();
-            cx.spawn(async move |this, cx| {
-                let Ok(w) = worker() else { return };
-                match w.cast_play_target(&rec_id, &target, "auto").await {
-                    Ok(st) => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.cast = st;
-                            cx.notify();
-                        });
-                    }
-                    Err(err) => {
-                        let _ = this.update(cx, |this, cx| this.fail(err, cx));
-                    }
-                }
-            })
-            .detach();
-        } else if self.cast.receivers.len() == 1
-            && self.cast.receivers[0].online
-            && (self.cast.receivers[0].paired || self.cast.receivers[0].auth == "open")
-        {
-            let rec_id = self.cast.receivers[0].id.clone();
+        let auto_receiver = self
+            .cast
+            .session
+            .as_ref()
+            .map(|s| s.receiver_id.clone())
+            .or_else(|| {
+                (self.cast.receivers.len() == 1
+                    && self.cast.receivers[0].online
+                    && (self.cast.receivers[0].paired || self.cast.receivers[0].auth == "open"))
+                    .then(|| self.cast.receivers[0].id.clone())
+            });
+        if let Some(rec_id) = auto_receiver {
             cx.spawn(async move |this, cx| {
                 let Ok(w) = worker() else { return };
                 match w.cast_play_target(&rec_id, &target, "auto").await {
@@ -9046,10 +7985,14 @@ impl PearTube {
         }
     }
 
-    pub fn refresh_cast(&mut self, cx: &mut Context<Self>) {
+    fn spawn_cast_update<F, Fut>(&self, op: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce(&'static peartube::worker::Worker) -> Fut + 'static,
+        Fut: std::future::Future<Output = Result<CastStatus, String>> + 'static,
+    {
         cx.spawn(async move |this, cx| {
             let Ok(w) = worker() else { return };
-            if let Ok(st) = w.cast_status().await {
+            if let Ok(st) = op(w).await {
                 let _ = this.update(cx, |this, cx| {
                     this.cast = st;
                     cx.notify();
@@ -9057,6 +8000,10 @@ impl PearTube {
             }
         })
         .detach();
+    }
+
+    pub fn refresh_cast(&mut self, cx: &mut Context<Self>) {
+        self.spawn_cast_update(|w| async move { w.cast_status().await }, cx);
     }
 
     pub fn cast_to_receiver(&mut self, receiver_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -9100,47 +8047,18 @@ impl PearTube {
     }
 
     pub fn remove_cast_receiver(&mut self, id: String, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
-            if let Ok(st) = w.cast_remove(&id).await {
-                let _ = this.update(cx, |this, cx| {
-                    this.cast = st;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.spawn_cast_update(move |w| async move { w.cast_remove(&id).await }, cx);
     }
 
     pub fn send_cast_control(&mut self, params: serde_json::Value, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
-            if let Ok(st) = w.cast_control(params).await {
-                let _ = this.update(cx, |this, cx| {
-                    this.cast = st;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.spawn_cast_update(move |w| async move { w.cast_control(params).await }, cx);
     }
 
     pub fn stop_casting(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            let Ok(w) = worker() else { return };
-            if let Ok(st) = w.cast_stop(true).await {
-                let _ = this.update(cx, |this, cx| {
-                    this.cast = st;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        self.spawn_cast_update(|w| async move { w.cast_stop(true).await }, cx);
     }
 
-    /// Starts fullscreen video playback.
-    /// Rule 3: if music is open/playing, pause music (keeping track, position,
-    /// and queue) and mark `paused_for_video = true`; never auto-resume on close.
+    // Preserve the music queue, but never auto-resume music when video closes.
     pub fn play(&mut self, entry: Entry, start_pos_ms: u64, window: &mut Window, cx: &mut Context<Self>) {
         let launch = ExternalPlayLaunch { ctx: None, formats: None, chapters: Vec::new(), from_other_copy: false };
         self.play_with_external_formats(entry, start_pos_ms, launch, window, cx);
@@ -9167,12 +8085,7 @@ impl PearTube {
             self.player_events = None;
             self.player_observer = None;
         }
-        self.hood_open = false;
-        self.menu_drawer_open = false;
-        self.cmdk_open = false;
-        self.cast_modal = None;
-        self.add_modal = None;
-        self.sources_picker = None;
+        self.clear_transient_overlays(true);
         self.last_room_was_watch = true;
 
         if self.music_queue.has_list() && (self.music_is_playing() || self.music_audio.is_open()) {
@@ -9283,10 +8196,7 @@ impl PearTube {
                 } else {
                     None
                 };
-                if let Some(pos) = self.video_queue.iter().position(|q| q.id == target.id) {
-                    self.video_queue_index = Some(pos);
-                    self.last_prewarmed_queue_id = None;
-                }
+                self.video_queue.select_by_id(&target.id);
                 window.set_background_appearance(WindowBackgroundAppearance::Opaque);
                 self.player_events = None;
                 self.player_observer = None;
@@ -9354,33 +8264,8 @@ impl PearTube {
         self.player_observer = None;
         self.close_minimized_video(window, cx);
         let bound = self.settings.pip_bound_to_app;
-        // Both in-app mini-player (bound child window clamped strictly inside main PearTube window)
-        // and system PiP (free-floating window across Spaces) share the same hardware-composited
-        // 120fps FloatingPipPlayer with zero reload and zero corner snapping.
         self.open_floating_pip_from_existing(play, bound, was_fullscreen, window, cx);
         window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-        cx.notify();
-    }
-
-    pub fn dock_existing_play_in_app_mini(
-        &mut self,
-        play: Entity<PlayScreen>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings.pip_bound_to_app = true;
-        let _ = self.settings.save_for_vault(self.vault.configured);
-        self.close_floating_pip(cx);
-        play.update(cx, |p, cx| p.set_minimized(true, cx));
-        let sub = cx.subscribe_in(&play, window, |this, _, event: &PlayEvent, window, cx| {
-            this.handle_play_event(event, window, cx);
-        });
-        let obs = cx.observe(&play, |_, _, cx| cx.notify());
-        self.player_events = Some(sub);
-        self.player_observer = Some(obs);
-        self.minimized_video = Some(play);
-        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-        keychain::set_video_view_in_app_mini(true, 0.0, false);
         cx.notify();
     }
 
@@ -9456,12 +8341,7 @@ impl PearTube {
         cx: &mut Context<Self>,
     ) {
         self.close_minimized_video(window, cx);
-        self.hood_open = false;
-        self.menu_drawer_open = false;
-        self.cmdk_open = false;
-        self.cast_modal = None;
-        self.add_modal = None;
-        self.sources_picker = None;
+        self.clear_transient_overlays(true);
         play.update(cx, |p, cx| p.set_minimized(false, cx));
         let sub = cx.subscribe_in(&play, window, |this, _, event: &PlayEvent, window, cx| {
             this.handle_play_event(event, window, cx);
@@ -9474,112 +8354,6 @@ impl PearTube {
         cx.notify();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn open_floating_pip_with(
-        &mut self,
-        entry: Entry,
-        pos_ms: u64,
-        episodes: Vec<Entry>,
-        formats: Vec<Entry>,
-        external_ctx: Option<ExternalPlayContext>,
-        bound_to_app: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_floating_pip(cx);
-        let queue_snapshot = self.video_queue_snapshot();
-
-        // Bound PiP stays a sleek floating 16:9 PiP contained cleanly inside the app window;
-        // unbound PiP floats freely anywhere across the desktop.
-        let (pip_w, pip_h) = if bound_to_app {
-            (px(384.), px(216.))
-        } else {
-            (px(416.), px(234.))
-        };
-        let main_bounds = window.bounds();
-        let bottom_inset = if bound_to_app && self.music_queue.current().is_some() {
-            px(98.)
-        } else {
-            px(24.)
-        };
-        let min_x = main_bounds.origin.x + px(16.);
-        let min_y = main_bounds.origin.y + px(48.);
-        let origin_x = (main_bounds.origin.x + main_bounds.size.width - pip_w - px(24.)).max(min_x);
-        let origin_y = (main_bounds.origin.y + main_bounds.size.height - pip_h - bottom_inset).max(min_y);
-        let pip_bounds = Bounds::new(point(origin_x, origin_y), size(pip_w, pip_h));
-        let main_window = window.window_handle();
-        let parent_weak = cx.entity().downgrade();
-
-        let pip_options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(pip_bounds)),
-            titlebar: None,
-            focus: false,
-            show: true,
-            kind: if bound_to_app { WindowKind::Normal } else { WindowKind::Floating },
-            is_movable: true,
-            app_owns_titlebar_drag: true,
-            is_resizable: !bound_to_app,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_min_size: Some(size(px(288.), px(162.))),
-            app_id: Some("com.peartube.app.pip".into()),
-            ..Default::default()
-        };
-
-        let mut created_view: Option<Entity<FloatingPipPlayer>> = None;
-        if let Ok(pip_win) = cx.open_window(pip_options, |pip_window, cx| {
-            let pip_view = cx.new(|cx| {
-                FloatingPipPlayer::new(
-                    entry,
-                    pos_ms,
-                    episodes,
-                    formats,
-                    external_ctx,
-                    queue_snapshot,
-                    bound_to_app,
-                    parent_weak,
-                    main_window,
-                    pip_window,
-                    cx,
-                )
-            });
-            created_view = Some(pip_view.clone());
-            cx.new(|cx| gpui_kit::base::Root::new(pip_view, pip_window, cx).bg(transparent_black()))
-        }) && let Some(view) = created_view
-        {
-            self.floating_pip = Some(FloatingPipHandle { window: pip_win, view });
-            if bound_to_app {
-                // Attach the floating PiP window as an AppKit child of the main PearTube window
-                // at NSNormalWindowLevel so minimizing/hiding/moving PearTube moves/minimizes the PiP
-                // with it and disables system-wide floating PiP.
-                cx.spawn(async move |_, cx| {
-                    cx.background_executor().timer(Duration::from_millis(25)).await;
-                    let _ = cx.update(|_| keychain::bind_pip_window_to_app());
-                })
-                .detach();
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn reopen_pip_with_bind_mode(
-        &mut self,
-        entry: Entry,
-        pos_ms: u64,
-        episodes: Vec<Entry>,
-        formats: Vec<Entry>,
-        external_ctx: Option<ExternalPlayContext>,
-        bound_to_app: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings.pip_bound_to_app = bound_to_app;
-        let _ = self.settings.save_for_vault(self.vault.configured);
-        self.close_minimized_video(window, cx);
-        self.open_floating_pip_with(entry, pos_ms, episodes, formats, external_ctx, bound_to_app, window, cx);
-        cx.notify();
-    }
-
     pub fn unbind_mini_to_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.pip_bound_to_app = false;
         let _ = self.settings.save_for_vault(self.vault.configured);
@@ -9587,7 +8361,6 @@ impl PearTube {
             cx.notify();
             return;
         };
-        // Pop the existing live PlayScreen out to a floating macOS system PiP window with zero reload!
         self.player_events = None;
         self.player_observer = None;
         keychain::set_video_view_in_app_mini(false, 0.0, false);
@@ -9698,7 +8471,6 @@ impl PearTube {
                     this.finish_music_dock_drag(ev.position, window, cx);
                 }),
             )
-            // Top 36px draggable glass header bar
             .child(
                 h_flex()
                     .id("mini-video-header")
@@ -9796,7 +8568,6 @@ impl PearTube {
                             ),
                     ),
             )
-            // Middle 368x207 16:9 live hardware video surface (placed directly inside main window)
             .child(
                 div()
                     .id("mini-video-viewport")
@@ -9816,7 +8587,6 @@ impl PearTube {
                         .size_full(),
                     ),
             )
-            // 2px hairline progress track
             .child(
                 div()
                     .w_full()
@@ -9825,7 +8595,6 @@ impl PearTube {
                     .overflow_hidden()
                     .child(div().h_full().w(relative(ratio)).bg(rgb(BRAND))),
             )
-            // Bottom 38px glass playback bar
             .child(
                 h_flex()
                     .w_full()
@@ -9887,17 +8656,6 @@ impl PearTube {
                     )
                     .child(div().text_xs().text_color(rgb(DIM)).child(time_txt)),
             )
-    }
-
-    pub fn restore_from_floating_pip(
-        &mut self,
-        entry: Entry,
-        start_pos_ms: u64,
-        launch: ExternalPlayLaunch,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.play_with_external_formats(entry, start_pos_ms, launch, window, cx);
     }
 
     pub fn notify_pip_closed(&mut self, cx: &mut Context<Self>) {
@@ -10053,11 +8811,103 @@ impl Drop for PearTube {
     }
 }
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+use peartube::playback::now_epoch_ms;
+
+fn claim_thumb_pending_fields(
+    thumbs: &HashMap<String, Arc<RenderImage>>,
+    pending: &mut HashSet<String>,
+    failed: &HashMap<String, Instant>,
+    key: &str,
+    check_failed: bool,
+) -> bool {
+    if thumbs.contains_key(key)
+        || pending.contains(key)
+        || (check_failed && failed.get(key).is_some_and(|at| at.elapsed() < Duration::from_secs(10)))
+    {
+        return false;
+    }
+    pending.insert(key.to_string());
+    true
+}
+
+async fn push_account_snapshot(
+    w: &peartube::worker::Worker,
+    sources: &[SourceSpec],
+    skip_channel: Option<&str>,
+    meta_sources: &[String],
+    watch_history: &HashMap<String, WatchProgress>,
+    shelves: &[VisitedShelf],
+    creators: &[DiscoverCreator],
+) {
+    let now_ms = now_epoch_ms();
+    for src in sources {
+        let k = src.key.to_ascii_lowercase();
+        let valid = match skip_channel {
+            Some(own) => !k.is_empty() && k != own,
+            None => k.len() == 64,
+        };
+        if valid {
+            let _ = w
+                .account_put(
+                    &format!("source:{k}"),
+                    json!({ "key": k, "kind": "channel", "alias": src.alias, "addedAt": now_ms }),
+                )
+                .await;
+        }
+    }
+    for raw_meta in meta_sources {
+        if let Some(k) = normalize_meta_key(raw_meta) {
+            let _ = w
+                .account_put(
+                    &format!("meta:{k}"),
+                    json!({ "key": k, "uri": format!("peartube://meta/{k}"), "addedAt": now_ms }),
+                )
+                .await;
+        }
+    }
+    for prog in watch_history.values() {
+        if !prog.entry_key.is_empty() && prog.duration_ms > 0 {
+            let _ = w
+                .account_put(
+                    &format!("watch:{}", prog.entry_key),
+                    json!({
+                        "key": prog.entry_key,
+                        "id": prog.id,
+                        "positionMs": prog.position_ms,
+                        "durationMs": prog.duration_ms,
+                        "updatedAt": normalize_ts_ms(prog.updated_at),
+                    }),
+                )
+                .await;
+        }
+    }
+    for sh in shelves {
+        if !sh.peer.is_empty() {
+            let _ = w
+                .account_put(
+                    &format!("shelf:{}", sh.peer),
+                    json!({ "peer": sh.peer, "label": sh.peer, "visitedAt": sh.visited_at }),
+                )
+                .await;
+        }
+    }
+    for c in creators {
+        if !c.source.is_empty() && !c.id.is_empty() {
+            let _ = w
+                .account_put(
+                    &format!("discover:{}:{}", c.source, c.id),
+                    json!({
+                        "source": c.source,
+                        "id": c.id,
+                        "name": c.name,
+                        "url": c.url,
+                        "handle": c.handle,
+                        "addedAt": now_ms,
+                    }),
+                )
+                .await;
+        }
+    }
 }
 
 fn local_device_name() -> String {
@@ -10260,8 +9110,6 @@ async fn follow_urls(this: WeakEntity<PearTube>, mut rx: UnboundedReceiver<Strin
     }
 }
 
-/// The Pear OTA updater, in builds that have one (peartube::update): what it does goes to
-/// `<data>/pear-runtime/update.log`.
 async fn follow_updates(_this: WeakEntity<PearTube>, cx: &mut AsyncApp) {
     let data_dir = DATA_DIR.as_path();
     let store_dir = STORE_DIR.as_path();
@@ -10321,8 +9169,6 @@ async fn poll_network_status(
         }
         let occluded = peartube::keychain::is_main_window_occluded();
         let animate_now = animating && !occluded;
-        // Pure push-only at idle: zero timers and zero HTTP/FFI polls until the user enters
-        // Network, starts a transfer/cast, or the engine pushes an event.
         if !animate_now && !on_net_room && !has_live_activity && has_status {
             if wake_rx.next().await.is_none() {
                 break;
@@ -10342,7 +9188,6 @@ async fn poll_network_status(
                 this.net_phase += 0.12;
                 cx.notify();
             });
-            // Poll real worker status roughly every ~2 seconds while animating.
             if !tick_count.is_multiple_of(16) {
                 continue;
             }
@@ -10452,10 +9297,7 @@ async fn refresh(this: &WeakEntity<PearTube>, cx: &mut AsyncApp) {
                         && this.music_queue.apply_pending_remote_music_state(&this.entries)
                     {
                         if this.music_audio.is_open() {
-                            this.music_audio.close();
-                            this.music_state = PlayerState::default();
-                            this.music_seek = None;
-                            this.music_tick = None;
+                            this.close_music_audio(false);
                         }
                         if !this.vault.configured {
                             this.music_queue.save();
@@ -10534,21 +9376,6 @@ fn sanitize_download_stem(raw: &str) -> String {
     }
 }
 
-fn unique_download_path(dir: &Path, stem: &str, ext: &str) -> Result<(DownloadName, File), String> {
-    let lower = stem.to_ascii_lowercase();
-    let known = [".mkv", ".mp4", ".webm", ".mov", ".avi", ".m4v", ".ts", ".ogv", ".ogg", ".flac", ".mp3"];
-    let (base, suffix) = known
-        .iter()
-        .find(|e| lower.ends_with(*e))
-        .map(|e| (&stem[..stem.len() - e.len()], *e))
-        .unwrap_or((stem, ext));
-    let last = format!("{base}-{}{suffix}", std::process::id());
-    let names = std::iter::once(format!("{base}{suffix}"))
-        .chain((2..1000).map(|n| format!("{base} ({n}){suffix}")))
-        .chain(std::iter::once(last));
-    DownloadName::reserve(dir, names)
-}
-
 fn stream_entry_to_downloads(
     download_url: &str,
     title: &str,
@@ -10608,7 +9435,7 @@ fn stream_entry_to_downloads(
     } else {
         ext
     };
-    let (name, file) = unique_download_path(&downloads_dir, &stem, &ext)?;
+    let (name, file) = peartube::media_source::unique_download_path(&downloads_dir, &format!("{stem}{ext}"))?;
 
     let mut chunk = vec![0u8; 256 * 1024];
     let write_res = (|| -> Result<u64, String> {
@@ -10628,7 +9455,7 @@ fn stream_entry_to_downloads(
         }
         out.flush().map_err(|e| format!("Flush file: {e}"))?;
         let inner = out.into_inner().map_err(|e| format!("Flush buffer: {e}"))?;
-        let _ = inner.sync_data();
+        inner.sync_data().map_err(|e| format!("Sync file: {e}"))?;
         Ok(total_written)
     })();
 
@@ -10684,7 +9511,6 @@ pub(crate) fn decode_art_image(
     Image::from_bytes(fmt, resized).to_image_data(svg_renderer).ok()
 }
 
-/// Fast `< 1 ms` SSD hit for already-downscaled artwork (0 B RAM cost while on disk).
 pub(crate) fn read_cached_art_image_with_bytes(
     cache_key: &str,
     max_px: u32,
@@ -10712,7 +9538,54 @@ pub(crate) fn read_cached_art_image(
         .map(|(img, _)| img)
 }
 
-/// Downscales artwork bytes via ImageIO, persists compact bytes to SSD cache, and decodes to `RenderImage`.
+pub(crate) fn run_parallel_batch<T: Sync, R: Send>(
+    batch: &[T],
+    max_workers: usize,
+    f: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let workers = batch.len().min(max_workers.max(1));
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next_idx = &next_idx;
+                let f = &f;
+                s.spawn(move || {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= batch.len() {
+                            break;
+                        }
+                        out.push(f(&batch[i]));
+                    }
+                    out
+                })
+            })
+            .collect();
+        let mut merged = Vec::with_capacity(batch.len());
+        for h in handles {
+            if let Ok(part) = h.join() {
+                merged.extend(part);
+            }
+        }
+        merged
+    })
+}
+
+pub(crate) fn fetch_decode_and_cache_art_with_bytes(
+    cache_key: &str,
+    url: &str,
+    max_px: u32,
+    preserve_alpha: bool,
+    client: Option<&ApiClient>,
+    p2p_only: bool,
+    svg_renderer: SvgRenderer,
+) -> Option<(Arc<RenderImage>, Vec<u8>)> {
+    let bytes = fetch_art_bytes(url, client, p2p_only).ok()?;
+    decode_and_cache_art_image_with_bytes(cache_key, bytes, max_px, preserve_alpha, p2p_only, svg_renderer)
+}
+
 pub(crate) fn decode_and_cache_art_image_with_bytes(
     cache_key: &str,
     bytes: Vec<u8>,
@@ -10742,21 +9615,7 @@ pub(crate) fn decode_and_cache_art_image(
         .map(|(img, _)| img)
 }
 
-pub(crate) fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
-    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
-        return Some(ImageFormat::Png);
-    }
-    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
-        return Some(ImageFormat::Jpeg);
-    }
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some(ImageFormat::Webp);
-    }
-    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
-        return Some(ImageFormat::Gif);
-    }
-    None
-}
+pub(crate) use crate::theme::detect_image_format;
 
 impl Render for PearTube {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -10902,72 +9761,16 @@ impl Render for PearTube {
             }))
             .when_some(global_pair_banner, |this, banner| this.child(banner))
             .when_some(self.error.clone(), |this, error| {
-                this.child(
-                    div().bg(rgb(BG)).px_4().pt(px(36.)).child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .px_4()
-                            .py_2()
-                            .rounded(px(12.))
-                            .bg(rgb(0x2d1216))
-                            .border_1()
-                            .border_color(rgb(0x6b1d26))
-                            .text_color(rgb(0xfca5a5))
-                            .text_sm()
-                            .child(div().flex_1().child(error))
-                            .child(
-                                Button::new("dismiss-error")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_error(cx);
-                                    })),
-                            ),
-                    ),
-                )
+                this.child(top_banner(
+                    0x2d1216, 0x6b1d26, 0xfca5a5, error, None, "dismiss-error",
+                    cx.listener(|this, _, _, cx| this.clear_error(cx)),
+                ))
             })
             .when_some(self.notice.clone(), |this, notice| {
-                let saved = notice.saved_path.clone();
-                this.child(
-                    div().bg(rgb(BG)).px_4().pt(px(36.)).child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .px_4()
-                            .py_2()
-                            .rounded(px(12.))
-                            .bg(rgb(0x132620))
-                            .border_1()
-                            .border_color(rgb(0x1f513f))
-                            .text_color(rgb(0xa7f3d0))
-                            .text_sm()
-                            .child(div().flex_1().child(notice.message))
-                            .when_some(saved, |row, path| {
-                                row.child(
-                                    Button::new("reveal-download")
-                                        .ghost()
-                                        .small()
-                                        .label("Show in Finder")
-                                        .on_click(move |_, _, _| {
-                                            let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
-                                        }),
-                                )
-                            })
-                            .child(
-                                Button::new("dismiss-notice")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.clear_notice(cx);
-                                    })),
-                            ),
-                    ),
-                )
+                this.child(top_banner(
+                    0x132620, 0x1f513f, 0xa7f3d0, notice.message, notice.saved_path, "dismiss-notice",
+                    cx.listener(|this, _, _, cx| this.clear_notice(cx)),
+                ))
             })
             .child(
                 div()
@@ -11003,8 +9806,7 @@ impl Render for PearTube {
                         }),
                     )
                     .child(screen)
-                    // Full-viewport transparent pointer-capture backdrop while dragging a mini-player
-                    // so child hover/click elements cannot steal 120Hz MouseMove/MouseUp events.
+                    // Capture the drag even when the pointer crosses a child element.
                     .when(self.music_dock_drag_start.is_some() && self.music_dock_dragged, |layer| {
                         layer.child(
                             div()
@@ -11049,6 +9851,44 @@ impl Render for PearTube {
             .when_some(remote_bar, |this, bar| this.child(bar))
             .into_any_element()
     }
+}
+
+fn top_banner(
+    bg_hex: u32,
+    border_hex: u32,
+    text_hex: u32,
+    message: SharedString,
+    reveal_path: Option<PathBuf>,
+    dismiss_id: &'static str,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    div().bg(rgb(BG)).px_4().pt(px(36.)).child(
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .rounded(px(12.))
+            .bg(rgb(bg_hex))
+            .border_1()
+            .border_color(rgb(border_hex))
+            .text_color(rgb(text_hex))
+            .text_sm()
+            .child(div().flex_1().child(message))
+            .when_some(reveal_path, |row, path| {
+                row.child(
+                    Button::new("reveal-download")
+                        .ghost()
+                        .small()
+                        .label("Show in Finder")
+                        .on_click(move |_, _, _| {
+                            let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
+                        }),
+                )
+            })
+            .child(Button::new(dismiss_id).ghost().small().icon(IconName::Close).on_click(on_dismiss)),
+    )
 }
 
 #[cfg(test)]

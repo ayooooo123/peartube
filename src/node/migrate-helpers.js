@@ -52,19 +52,7 @@ function isValidVaultForDiscovery(val) {
   )
 }
 
-export const WORKLET_READ_STORAGE_OPTS = {
-  writeBufferSize: 4 * 1024 * 1024,
-  maxOpenFiles: 16,
-  maxBackgroundJobs: 2,
-  maxFileOpeningThreads: 2,
-  blockCache: false,
-  tableCacheIndexAndFilterBlocks: false,
-  topLevelIndexPinningTier: 0,
-  partitionPinningTier: 0,
-  unpartitionedPinningTier: 0,
-  optimizeFiltersForMemory: true,
-  treeCache: { maxSize: 128 }
-}
+export { WORKLET_SMALL_STORAGE_OPTS as WORKLET_READ_STORAGE_OPTS } from './storage.js'
 
 // Reads the account a legacy store folder belonged to: its founded channel and, when saved in plaintext, its
 // master seed (or the seed of the recovery phrase that older builds saved). A vaulted folder keeps the seed

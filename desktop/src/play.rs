@@ -30,8 +30,8 @@ use crate::app::{WatchProgress, resume_ms};
 use crate::external_api::ExternalPlayContext;
 use crate::list::{format_bytes, label, origin};
 use crate::playback_continuity::{
-    NormalizedChapter, SkipPrompt, chapter_gap_fractions, detect_skip_credits_or_next_prompt,
-    detect_skip_intro_prompt, normalize_chapters,
+    NormalizedChapter, SkipPrompt, chapter_gap_fractions, detect_active_skip_prompt,
+    normalize_chapters,
 };
 use crate::theme::{ACCENT, BG, BRAND, BRAND_HOVER, CARD, CARD_ELEVATED, DANGER, DIM, INK, float_edge, over_video_edge};
 use crate::video::VideoView;
@@ -39,6 +39,27 @@ use crate::video_queue::{VideoQueueRow, VideoQueueSnapshot};
 
 const CONTEXT: &str = "Player";
 const SHOW_FOR: Duration = Duration::from_secs(3);
+
+fn hud_drawer_shell(id: &'static str) -> Stateful<Div> {
+    fenced(v_flex())
+        .id(id)
+        .absolute()
+        .top(px(58.))
+        .right(px(20.))
+        .w(px(400.))
+        .rounded(px(20.))
+        .bg(hsla(224. / 360., 0.34, 0.08, 0.95))
+        .border_1()
+        .border_color(float_edge())
+        .shadow_xl()
+        .p_5()
+        .text_color(rgb(INK))
+}
+
+fn hud_chip(id: impl Into<SharedString>, label: impl Into<SharedString>, active: bool) -> Button {
+    let btn = Button::new(id.into()).small().label(label.into());
+    if active { btn.primary() } else { btn.ghost() }
+}
 
 actions!(player, [TogglePlay, SkipBack, SkipForward, ToggleFullscreen, Minimize, Back, ActivateSkipPrompt]);
 
@@ -161,10 +182,6 @@ impl PlayScreen {
         &self.entry
     }
 
-    pub fn episodes(&self) -> &[Entry] {
-        &self.episodes
-    }
-
     pub fn formats(&self) -> &[Entry] {
         &self.formats
     }
@@ -196,11 +213,7 @@ impl PlayScreen {
             return None;
         }
         let duration_ms = self.state.duration.map(|d| d.as_millis() as u64).unwrap_or(0);
-        if duration_ms == 0 {
-            return None;
-        }
         let position_ms = self.state.position.as_millis() as u64;
-        let chapters = self.normalized_chapters();
         let is_episode = self.entry.season.is_some()
             || self.external_ctx.as_ref().is_some_and(|e| e.season.is_some());
         let is_external_video = self.entry.source_kind == "discover-video"
@@ -210,25 +223,17 @@ impl PlayScreen {
                 .is_some_and(|e| e.provider == "discover-video");
         let has_next = self.queue.has_next();
         let next_title = self.queue.next_item().map(|n| n.title.as_str());
-
-        if let Some(prompt) = detect_skip_intro_prompt(position_ms, duration_ms, &chapters, is_episode)
-            && !self.dismissed_skip_keys.contains(&prompt.key)
-        {
-            return Some(prompt);
-        }
-        if let Some(prompt) = detect_skip_credits_or_next_prompt(
+        detect_active_skip_prompt(
             position_ms,
             duration_ms,
-            &chapters,
+            &self.state.chapters,
+            &self.discover_chapters,
             is_episode,
             is_external_video,
             has_next,
             next_title,
-        ) && !self.dismissed_skip_keys.contains(&prompt.key)
-        {
-            return Some(prompt);
-        }
-        None
+            &self.dismissed_skip_keys,
+        )
     }
 
     pub fn external_ctx(&self) -> Option<&ExternalPlayContext> {
@@ -399,35 +404,30 @@ impl PlayScreen {
         }
     }
 
-    pub fn new(entry: Entry, start_pos_ms: u64, episodes: Vec<Entry>, formats: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (tx, mut events) = unbounded::<Event>();
-        let (player, video, open_error) = match VideoView::open(window) {
-            Ok(video) => {
-                let options = PlayerOptions {
-                    soundfont: soundfont::path(),
-                    audio_mode: AudioOutputMode::Auto,
-                    frame_rate_mode: FrameRateMode::Seamless,
-                    prefer_fel_12bit: false,
-                    steep_dsd_filter: true,
-                    ..PlayerOptions::default()
-                };
-                let player = peartube::media_source::open_player_for_entry(
-                    &entry,
-                    video.backend(),
-                    options,
-                    move |event| {
-                        let _ = tx.unbounded_send(event);
-                    },
-                );
-                (Some(Arc::new(player)), Some(video), None)
-            }
-            Err(err) => (None, None, Some(err)),
-        };
-        let fast_tick = Arc::new(AtomicBool::new(true));
-        let fast_tick_loop = Arc::clone(&fast_tick);
-        let tick = cx.spawn_in(window, async move |this, cx| {
+    fn build_player_options(
+        audio_mode: AudioOutputMode,
+        frame_rate_mode: FrameRateMode,
+        prefer_fel_12bit: bool,
+    ) -> PlayerOptions {
+        PlayerOptions {
+            soundfont: soundfont::path(),
+            audio_mode,
+            frame_rate_mode,
+            prefer_fel_12bit,
+            steep_dsd_filter: true,
+            ..PlayerOptions::default()
+        }
+    }
+
+    fn spawn_tick_loop(
+        mut events: futures_channel::mpsc::UnboundedReceiver<Event>,
+        fast_tick: Arc<AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
             loop {
-                let interval = if fast_tick_loop.load(Ordering::Relaxed) {
+                let interval = if fast_tick.load(Ordering::Relaxed) {
                     Duration::from_millis(250)
                 } else {
                     Duration::from_secs(1)
@@ -442,7 +442,28 @@ impl PlayScreen {
                     return;
                 }
             }
-        });
+        })
+    }
+
+    pub fn new(entry: Entry, start_pos_ms: u64, episodes: Vec<Entry>, formats: Vec<Entry>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (tx, events) = unbounded::<Event>();
+        let (player, video, open_error) = match VideoView::open(window) {
+            Ok(video) => {
+                let options = Self::build_player_options(AudioOutputMode::Auto, FrameRateMode::Seamless, false);
+                let player = peartube::media_source::open_player_for_entry(
+                    &entry,
+                    video.backend(),
+                    options,
+                    move |event| {
+                        let _ = tx.unbounded_send(event);
+                    },
+                );
+                (Some(Arc::new(player)), Some(video), None)
+            }
+            Err(err) => (None, None, Some(err)),
+        };
+        let fast_tick = Arc::new(AtomicBool::new(true));
+        let tick = Self::spawn_tick_loop(events, Arc::clone(&fast_tick), window, cx);
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let selected_season = entry.season.unwrap_or(1);
@@ -565,15 +586,8 @@ impl PlayScreen {
         if let Some(old) = self.player.take() {
             std::thread::spawn(move || drop(old));
         }
-        let (tx, mut events) = unbounded::<Event>();
-        let options = PlayerOptions {
-            soundfont: soundfont::path(),
-            audio_mode: self.audio_mode,
-            frame_rate_mode: self.frame_rate_mode,
-            prefer_fel_12bit: self.prefer_fel_12bit,
-            steep_dsd_filter: true,
-            ..PlayerOptions::default()
-        };
+        let (tx, events) = unbounded::<Event>();
+        let options = Self::build_player_options(self.audio_mode, self.frame_rate_mode, self.prefer_fel_12bit);
         let player = peartube::media_source::open_player_for_entry(
             &self.entry,
             video.backend(),
@@ -586,25 +600,7 @@ impl PlayScreen {
         self.pending_seek_ms = (pos_ms > 0).then_some(pos_ms);
         self.start_from_other_copy = false;
         self.ended_emitted = false;
-        let fast_tick_loop = Arc::clone(&self.fast_tick);
-        self._tick = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                let interval = if fast_tick_loop.load(Ordering::Relaxed) {
-                    Duration::from_millis(250)
-                } else {
-                    Duration::from_secs(1)
-                };
-                let beat = cx.background_executor().timer(interval);
-                let ended = match select(events.next(), beat).await {
-                    Either::Left((None, _)) => return,
-                    Either::Left((Some(event), _)) => matches!(event, Event::Ended),
-                    Either::Right(_) => false,
-                };
-                if this.update_in(cx, |this, window, cx| this.tick(ended, window, cx)).is_err() {
-                    return;
-                }
-            }
-        });
+        self._tick = Self::spawn_tick_loop(events, Arc::clone(&self.fast_tick), window, cx);
         self.controls_until = Instant::now() + SHOW_FOR;
         self.sync_overlay();
         cx.notify();
@@ -944,20 +940,8 @@ impl PlayScreen {
         let current_id = self.entry.id.clone();
         let player_weak = self.player.as_ref().map(Arc::downgrade);
 
-        fenced(v_flex())
-            .id("hud-info-drawer")
-            .absolute()
-            .top(px(58.))
-            .right(px(20.))
-            .w(px(400.))
-            .rounded(px(20.))
-            .bg(hsla(224. / 360., 0.34, 0.08, 0.95))
-            .border_1()
-            .border_color(float_edge())
-            .shadow_xl()
-            .p_5()
+        hud_drawer_shell("hud-info-drawer")
             .gap_4()
-            .text_color(rgb(INK))
             .child(
                 h_flex()
                     .justify_between()
@@ -1020,10 +1004,7 @@ impl PlayScreen {
                     .child(spec_row("Source", storage_spec)),
             )
             .child({
-                let cur_am = self.audio_mode;
-                let cur_fr = self.frame_rate_mode;
-                let cur_fel = self.prefer_fel_12bit;
-                let am_chips: Vec<_> = [
+                let am_chips = [
                     (AudioOutputMode::Auto, "Auto"),
                     (AudioOutputMode::BitPerfectPcm, "Bit-Perfect"),
                     (AudioOutputMode::Passthrough, "Passthrough"),
@@ -1031,41 +1012,37 @@ impl PlayScreen {
                 ]
                 .into_iter()
                 .map(|(m, lbl)| {
-                    let btn = Button::new(SharedString::from(format!("am-{lbl}"))).small().label(lbl);
-                    let btn = if cur_am == m { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(move |this, _, window, cx| {
-                        if this.audio_mode != m {
-                            this.audio_mode = m;
-                            this.reopen_with_quality(window, cx);
-                        }
-                    }))
-                })
-                .collect();
-                let fr_chips: Vec<_> = [
+                    hud_chip(format!("am-{lbl}"), lbl, self.audio_mode == m).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            if this.audio_mode != m {
+                                this.audio_mode = m;
+                                this.reopen_with_quality(window, cx);
+                            }
+                        }),
+                    )
+                });
+                let fr_chips = [
                     (FrameRateMode::Seamless, "VRR"),
                     (FrameRateMode::Exact, "Exact 24p"),
                     (FrameRateMode::Off, "Off"),
                 ]
                 .into_iter()
                 .map(|(m, lbl)| {
-                    let btn = Button::new(SharedString::from(format!("fr-{lbl}"))).small().label(lbl);
-                    let btn = if cur_fr == m { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(move |this, _, window, cx| {
-                        if this.frame_rate_mode != m {
-                            this.frame_rate_mode = m;
-                            this.reopen_with_quality(window, cx);
-                        }
-                    }))
-                })
-                .collect();
-                let fel_btn = {
-                    let b = Button::new("fel-12bit").small().label("DV P7 FEL 12-bit");
-                    let b = if cur_fel { b.primary() } else { b.ghost() };
-                    b.on_click(cx.listener(|this, _, window, cx| {
+                    hud_chip(format!("fr-{lbl}"), lbl, self.frame_rate_mode == m).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            if this.frame_rate_mode != m {
+                                this.frame_rate_mode = m;
+                                this.reopen_with_quality(window, cx);
+                            }
+                        }),
+                    )
+                });
+                let fel_btn = hud_chip("fel-12bit", "DV P7 FEL 12-bit", self.prefer_fel_12bit).on_click(
+                    cx.listener(|this, _, window, cx| {
                         this.prefer_fel_12bit = !this.prefer_fel_12bit;
                         this.reopen_with_quality(window, cx);
-                    }))
-                };
+                    }),
+                );
                 v_flex()
                     .gap_1p5()
                     .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child("LOSSLESS AUDIO & CADENCE"))
@@ -1083,17 +1060,15 @@ impl PlayScreen {
                         let start = Duration::from_millis(ch.start_ms);
                         let active = pos_ms >= ch.start_ms
                             && (ch.end_ms <= ch.start_ms || pos_ms < ch.end_ms);
-                        let lbl = format!("{} · {}", clock(start), ch.title);
                         let p = pw.clone();
-                        let b = Button::new(SharedString::from(format!("chap-{idx}"))).small().label(lbl);
-                        let b = if active { b.primary() } else { b.ghost() };
-                        b.on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(pl) = p.as_ref().and_then(|w| w.upgrade()) {
-                                pl.seek(start);
-                                this.controls_until = Instant::now() + SHOW_FOR;
-                                cx.notify();
-                            }
-                        }))
+                        hud_chip(format!("chap-{idx}"), format!("{} · {}", clock(start), ch.title), active)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(pl) = p.as_ref().and_then(|w| w.upgrade()) {
+                                    pl.seek(start);
+                                    this.controls_until = Instant::now() + SHOW_FOR;
+                                    cx.notify();
+                                }
+                            }))
                     })
                     .collect();
                 this.child(
@@ -1110,18 +1085,16 @@ impl PlayScreen {
                     .iter()
                     .map(|t| {
                         let stream = t.stream;
-                        let sel = active_a == Some(stream);
                         let lbl = format!("{} · {}", t.language.as_deref().or(t.title.as_deref()).unwrap_or("Track").to_uppercase(), pretty_codec(&t.codec));
                         let p = pw.clone();
-                        let btn = Button::new(SharedString::from(format!("insp-aud-{stream}"))).small().label(lbl);
-                        let btn = if sel { btn.primary() } else { btn.ghost() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(pl) = p.as_ref().and_then(|w| w.upgrade()) {
-                                pl.select_audio(Some(stream));
-                                this.controls_until = Instant::now() + SHOW_FOR;
-                                cx.notify();
-                            }
-                        }))
+                        hud_chip(format!("insp-aud-{stream}"), lbl, active_a == Some(stream))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(pl) = p.as_ref().and_then(|w| w.upgrade()) {
+                                    pl.select_audio(Some(stream));
+                                    this.controls_until = Instant::now() + SHOW_FOR;
+                                    cx.notify();
+                                }
+                            }))
                     })
                     .collect();
                 this.child(
@@ -1177,13 +1150,11 @@ impl PlayScreen {
                                     .gap_1p5()
                                     .flex_wrap()
                                     .children(seasons.iter().copied().map(|s| {
-                                        let sel = s == active_season;
-                                        let btn = Button::new(SharedString::from(format!("hud-season-{s}"))).small().label(format!("S{s:02}"));
-                                        let btn = if sel { btn.primary() } else { btn.ghost() };
-                                        btn.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_season = s;
-                                            cx.notify();
-                                        }))
+                                        hud_chip(format!("hud-season-{s}"), format!("S{s:02}"), s == active_season)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.selected_season = s;
+                                                cx.notify();
+                                            }))
                                     })),
                             )
                         })
@@ -1569,21 +1540,9 @@ impl PlayScreen {
         };
         let upcoming_len = self.queue.upcoming.len();
 
-        fenced(v_flex())
-            .id("hud-queue-drawer")
-            .absolute()
-            .top(px(58.))
-            .right(px(20.))
-            .w(px(400.))
+        hud_drawer_shell("hud-queue-drawer")
             .max_h(px(540.))
-            .rounded(px(20.))
-            .bg(hsla(224. / 360., 0.34, 0.08, 0.95))
-            .border_1()
-            .border_color(float_edge())
-            .shadow_xl()
-            .p_5()
             .gap_3()
-            .text_color(rgb(INK))
             .child(self.render_queue_header(heading, cx))
             .when_some(self.queue.current.clone(), |col, cur| {
                 col.child(Self::render_queue_now_playing(cur))

@@ -7,12 +7,436 @@
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::catalog::sleeve_hash;
-use crate::theme::{ACCENT, BG, BRAND_HOVER, CARD_ELEVATED, DIM, PEARL, PEARL_INK, art_edge, cubic_scrim, over_video_edge};
+use crate::catalog::{monogram, sleeve_hash};
+use crate::list::column;
+use crate::theme::{
+    ACCENT, BG, BRAND, BRAND_HOVER, CARD_ELEVATED, DIM, INK, PEARL, PEARL_INK, art_edge,
+    cubic_scrim, divider, float_edge, over_video_edge,
+};
+
+pub fn modal_backdrop(
+    id: &'static str,
+    occlude: bool,
+    bg_alpha: f32,
+    on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let base = div().id(id);
+    let base = if occlude { base.occlude() } else { base };
+    base.absolute()
+        .inset_0()
+        .bg(hsla(0., 0., 0., bg_alpha))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_dismiss)
+}
+
+pub fn modal_card_shell(
+    id: &'static str,
+    width_px: f32,
+    max_h_px: f32,
+    bg: Hsla,
+    radius_px: f32,
+) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .w(px(width_px))
+        .max_w_full()
+        .max_h(px(max_h_px))
+        .rounded(px(radius_px))
+        .bg(bg)
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+}
+
+pub fn modal_header_bar(
+    title: impl IntoElement,
+    close_id: &'static str,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    h_flex()
+        .justify_between()
+        .items_center()
+        .px_5()
+        .py_4()
+        .border_b_1()
+        .border_color(divider())
+        .child(title)
+        .child(
+            Button::new(close_id)
+                .ghost()
+                .small()
+                .icon(IconName::Close)
+                .tooltip("Close")
+                .on_click(on_close),
+        )
+}
+
+pub fn title_subtitle_col(
+    title: impl Into<SharedString>,
+    title_color: u32,
+    subtitle: impl Into<SharedString>,
+    subtitle_color: u32,
+) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_0p5()
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(title_color))
+                .truncate()
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(subtitle_color))
+                .truncate()
+                .child(subtitle.into()),
+        )
+}
+
+pub fn circular_avatar(
+    size_px: f32,
+    image: Option<Arc<RenderImage>>,
+    name: &str,
+    bg_fallback: Option<Hsla>,
+    use_sleeve: bool,
+    shadow_lg: bool,
+) -> AnyElement {
+    let base = div().flex_none().size(px(size_px)).rounded(px(999.)).overflow_hidden();
+    let base = if shadow_lg { base.shadow_lg() } else { base };
+    match image {
+        Some(im) => base
+            .border_1()
+            .border_color(art_edge())
+            .child(img(im).size_full().rounded_full().object_fit(ObjectFit::Cover))
+            .into_any_element(),
+        None if use_sleeve => {
+            let seed = sleeve_hash(name);
+            base.child(album_sleeve(seed % 360, seed, &monogram(name), size_px))
+                .into_any_element()
+        }
+        None => {
+            let fill = bg_fallback.unwrap_or_else(|| {
+                let h = (sleeve_hash(name) % 360) as f32 / 360.0;
+                hsla(h, 0.55, 0.32, 1.0)
+            });
+            base.bg(fill)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(PEARL))
+                .child(monogram(name))
+                .into_any_element()
+        }
+    }
+}
+
+pub fn scope_pill(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    leading_icon: Option<(Lucide, u32)>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .h(px(32.))
+        .px_3p5()
+        .gap_1p5()
+        .items_center()
+        .rounded(px(99.))
+        .bg(if active { rgb(PEARL).into() } else { Hsla::from(rgb(CARD_ELEVATED)) })
+        .border_1()
+        .border_color(if active { Hsla::from(rgb(PEARL)) } else { transparent_black() })
+        .text_xs()
+        .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
+        .text_color(if active { rgb(PEARL_INK) } else { rgb(INK) })
+        .cursor_pointer()
+        .hover(|s| if active { s } else { s.bg(hsla(0., 0., 1., 0.11)).text_color(rgb(PEARL)) })
+        .on_click(on_click)
+        .when_some(leading_icon, |row, (icon, color)| {
+            row.child(Icon::new(icon).with_size(px(12.)).text_color(rgb(color)))
+        })
+        .child(label.into())
+}
+
+pub fn like_heart_btn(
+    id: impl Into<ElementId>,
+    box_px: f32,
+    icon_px: f32,
+    liked: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(box_px))
+        .rounded(px(99.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(hsla(0., 0., 1., 0.10)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |ev, win, cx| {
+            cx.stop_propagation();
+            on_click(ev, win, cx);
+        })
+        .child(
+            Icon::new(Lucide::Heart)
+                .with_size(px(icon_px))
+                .text_color(if liked { rgb(BRAND_HOVER) } else { rgb(DIM) }),
+        )
+}
+
+pub fn media_poster_card(
+    id: impl Into<ElementId>,
+    w_px: f32,
+    art: impl IntoElement,
+    title: String,
+    subtitle: Option<String>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .flex_none()
+        .w(px(w_px))
+        .gap_2()
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(art)
+        .child(
+            v_flex()
+                .gap_0p5()
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(INK)).truncate().child(title))
+                .when_some(subtitle.filter(|s| !s.is_empty()), |col, sub| {
+                    col.child(div().text_xs().text_color(rgb(DIM)).truncate().child(sub))
+                }),
+        )
+}
+
+pub fn liked_songs_badge(size_px: f32, icon_px: f32, radius_px: f32) -> Div {
+    let base = div()
+        .flex_none()
+        .size(px(size_px))
+        .bg(linear_gradient(
+            140.,
+            linear_color_stop(rgb(BRAND), 0.0),
+            linear_color_stop(hsla(275. / 360., 0.62, 0.34, 1.0), 1.0),
+        ))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(Icon::new(Lucide::Heart).with_size(px(icon_px)).text_color(rgb(PEARL)));
+    if radius_px > 0.0 {
+        base.rounded(px(radius_px)).border_1().border_color(optical_hairline_color())
+    } else {
+        base
+    }
+}
+
+pub fn missing_detail_view(
+    back_id: &'static str,
+    message: &'static str,
+    on_back: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    column()
+        .py_12()
+        .gap_3()
+        .child(div().text_base().text_color(rgb(DIM)).child(message))
+        .child(Button::new(back_id).ghost().label("Back").on_click(on_back))
+        .into_any_element()
+}
+
+pub fn provenance_block(
+    trigger_id: &'static str,
+    truth_line: String,
+    open: bool,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    rows: [(&'static str, String); 3],
+) -> Div {
+    v_flex()
+        .gap_2()
+        .child(
+            h_flex()
+                .id(trigger_id)
+                .items_center()
+                .gap_1p5()
+                .py_1()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(hsla(0., 0., 1., 0.68))
+                .cursor_pointer()
+                .hover(|s| s.text_color(rgb(PEARL)))
+                .on_click(on_toggle)
+                .child(truth_line),
+        )
+        .when(open, |col| {
+            col.child(
+                v_flex()
+                    .max_w(px(360.))
+                    .p_3()
+                    .gap_2()
+                    .rounded(px(12.))
+                    .bg(rgb(CARD_ELEVATED))
+                    .border_1()
+                    .border_color(float_edge())
+                    .shadow_lg()
+                    .children(rows.into_iter().map(|(label_txt, val)| {
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_4()
+                            .text_xs()
+                            .child(div().text_color(rgb(DIM)).child(label_txt))
+                            .child(div().font_weight(FontWeight::MEDIUM).text_color(rgb(PEARL)).child(val))
+                    })),
+            )
+        })
+}
+
+pub fn read_only_channel_banner(
+    prefix: &'static str,
+    short_writer: &str,
+    heading: &'static str,
+    on_pair: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    v_flex()
+        .p_4()
+        .gap_2()
+        .rounded(px(14.))
+        .bg(hsla(38. / 360., 0.85, 0.55, 0.12))
+        .border_1()
+        .border_color(hsla(38. / 360., 0.85, 0.62, 0.38))
+        .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(rgb(0xffd27d)).child(heading))
+        .child(div().text_xs().text_color(rgb(INK)).child(format!(
+            "Acquisitions download locally, but cannot publish into this channel until the owner device grants writer access to {short_writer}… or you link with your recovery phrase / switch channels in Settings."
+        )))
+        .child(
+            h_flex()
+                .pt_1()
+                .gap_2()
+                .child(Button::new(SharedString::from(format!("{prefix}-ro-pair"))).small().primary().label("Devices & Pairing").on_click(on_pair))
+                .child(Button::new(SharedString::from(format!("{prefix}-ro-settings"))).small().label("Open Settings").on_click(on_settings)),
+        )
+}
+
+pub struct CinemaHeroStage {
+    pub height: f32,
+    pub min_height_only: bool,
+    pub left_scrim_end_alpha: f32,
+    pub content_max_w: f32,
+    pub logo_h: f32,
+    pub title_px: f32,
+    pub title_lh: f32,
+    pub eyebrow: &'static str,
+    pub title: String,
+    pub backdrop: Option<Arc<RenderImage>>,
+    pub logo: Option<Arc<RenderImage>>,
+    pub back_pill: Option<AnyElement>,
+    pub body_items: Vec<AnyElement>,
+    pub overlay_extra: Option<AnyElement>,
+}
+
+pub fn hero_synopsis_el(text: &str, max_chars: usize, alpha: f32) -> Div {
+    let t = text.trim();
+    let clipped: String = if t.chars().count() > max_chars {
+        format!("{}…", t.chars().take(max_chars.saturating_sub(1)).collect::<String>().trim_end())
+    } else {
+        t.to_string()
+    };
+    div()
+        .text_sm()
+        .line_height(px(21.))
+        .text_color(hsla(0., 0., 1., alpha))
+        .child(clipped)
+}
+
+pub fn cinema_hero_stage(spec: CinemaHeroStage, wrap_content: impl FnOnce(Div) -> Div) -> Div {
+    let left_scrim = linear_gradient(
+        90.,
+        linear_color_stop(hsla(225. / 360., 0.22, 0.04, 0.90 + (spec.left_scrim_end_alpha * 0.14).min(0.02)), 0.0),
+        linear_color_stop(hsla(225. / 360., 0.22, 0.04, spec.left_scrim_end_alpha), 0.70),
+    );
+    let inner = v_flex()
+        .max_w(px(spec.content_max_w))
+        .gap_3()
+        .child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .child(div().size(px(7.)).rounded(px(99.)).bg(rgb(BRAND_HOVER)))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(hsla(0., 0., 1., 0.72))
+                        .child(spec.eyebrow),
+                ),
+        )
+        .child(if let Some(logo_img) = spec.logo {
+            div()
+                .w(px(340.))
+                .h(px(spec.logo_h))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .child(img(logo_img).size_full().object_fit(ObjectFit::Contain))
+                .into_any_element()
+        } else {
+            div()
+                .text_size(px(spec.title_px))
+                .line_height(px(spec.title_lh))
+                .font_weight(FontWeight::EXTRA_BOLD)
+                .text_color(rgb(PEARL))
+                .child(spec.title)
+                .into_any_element()
+        })
+        .children(spec.body_items);
+
+    let wrapped = wrap_content(inner);
+    let content_layer = if spec.min_height_only {
+        div().relative().w_full().min_h(px(spec.height)).flex().items_end().child(wrapped)
+    } else {
+        div().absolute().inset_0().flex().items_end().child(wrapped)
+    };
+    let stage = div()
+        .relative()
+        .w_full()
+        .overflow_hidden()
+        .bg(rgb(CARD_ELEVATED));
+    let stage = if spec.min_height_only {
+        stage.min_h(px(spec.height))
+    } else {
+        stage.h(px(spec.height))
+    };
+    stage
+        .when_some(spec.backdrop, |s, image| {
+            s.child(div().absolute().inset_0().child(img(image).size_full().object_fit(ObjectFit::Cover)))
+        })
+        .child(div().absolute().inset_0().bg(left_scrim))
+        .child(div().absolute().inset_0().child(cubic_scrim(rgb(BG).into(), 1.0)))
+        .when_some(spec.back_pill, |s, pill| {
+            s.child(div().absolute().top(px(44.)).left(px(48.)).child(pill))
+        })
+        .child(content_layer)
+        .when_some(spec.overlay_extra, |s, extra| s.child(extra))
+}
 
 /// Law 1 Optical Frame outer hairline (`ART_EDGE` at `ART_EDGE_ALPHA`): frames bare
 /// artwork against `#06070A` OLED grounds without card chrome or crushing shadows.
@@ -384,60 +808,6 @@ pub fn video_art_with_poster(
         .child(optical_inner_frame(14.))
 }
 
-/// Shared rich `.hero` backdrop surface: 120° deep hue gradient, optional glowing
-/// orb on the right, subtle 118° diagonal pinstripes, and left readability scrim.
-#[allow(dead_code)]
-pub fn hero_surface(hue_deg: u32, show_orb: bool) -> Div {
-    hero_surface_with_backdrop(hue_deg, show_orb, None)
-}
-
-/// Hero backdrop surface with an optional real movie/series backdrop image layered
-/// beneath a rich cinematic readability scrim.
-pub fn hero_surface_with_backdrop(hue_deg: u32, show_orb: bool, backdrop: Option<Arc<RenderImage>>) -> Div {
-    let h1 = (hue_deg % 360) as f32 / 360.0;
-    let h2 = ((hue_deg + 55) % 360) as f32 / 360.0;
-    let base_grad = linear_gradient(
-        120.,
-        linear_color_stop(hsla(h1, 0.60, 0.30, 1.0), 0.0),
-        linear_color_stop(hsla(h2, 0.66, 0.09, 1.0), 1.0),
-    );
-    let left_scrim = linear_gradient(
-        90.,
-        linear_color_stop(hsla(0., 0., 0., if backdrop.is_some() { 0.84 } else { 0.52 }), 0.0),
-        linear_color_stop(hsla(0., 0., 0., if backdrop.is_some() { 0.20 } else { 0.0 }), 0.78),
-    );
-    let has_backdrop = backdrop.is_some();
-
-    v_flex()
-        .relative()
-        .rounded(px(22.))
-        .overflow_hidden()
-        .bg(base_grad)
-        .when_some(backdrop, |el, image| {
-            el.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .child(img(image).size_full().object_fit(ObjectFit::Cover)),
-            )
-        })
-        .when(!has_backdrop, |el| {
-            el.child(
-                div().absolute().inset_0().child(
-                    canvas(
-                        move |_, _, _| (hue_deg, show_orb),
-                        move |bounds, (h, orb), window, _| paint_hero_backdrop(bounds, h, orb, window),
-                    )
-                    .size_full(),
-                ),
-            )
-        })
-        .child(div().absolute().inset_0().bg(left_scrim))
-        .when(has_backdrop, |el| {
-            el.child(div().absolute().inset_0().child(cubic_scrim(rgb(BG).into(), 0.94)))
-        })
-}
-
 /// Crisp pearl primary action button for LUMEN hero cards (`#eae6dd` bg, `#0b0c10` ink).
 pub fn hero_primary_btn(id: impl Into<ElementId>, icon: Option<Lucide>, label: impl Into<SharedString>) -> Stateful<Div> {
     h_flex()
@@ -640,29 +1010,4 @@ fn paint_poster_pattern(bounds: Bounds<Pixels>, hue_deg: u32, window: &mut Windo
             });
         }
     }
-}
-
-fn paint_hero_backdrop(bounds: Bounds<Pixels>, hue_deg: u32, show_orb: bool, window: &mut Window) {
-    let ox = f32::from(bounds.origin.x);
-    let oy = f32::from(bounds.origin.y);
-    let w = f32::from(bounds.size.width);
-    let h = f32::from(bounds.size.height);
-    if w < 16.0 || h < 16.0 {
-        return;
-    }
-
-    if show_orb {
-        let orb_h_outer = ((hue_deg + 120) % 360) as f32 / 360.0;
-        let orb_h_inner = ((hue_deg + 165) % 360) as f32 / 360.0;
-        let cx = ox + w * 0.78;
-        let cy = oy + h * 0.12;
-        let max_r = (w * 0.34).max(h * 0.62);
-        // Layered concentric circles approximate a smooth radial glow.
-        paint_quad_circle(window, cx, cy, max_r, hsla(orb_h_outer, 0.80, 0.44, 0.14));
-        paint_quad_circle(window, cx - max_r * 0.06, cy - max_r * 0.04, max_r * 0.74, hsla(orb_h_inner, 0.82, 0.56, 0.22));
-        paint_quad_circle(window, cx - max_r * 0.12, cy - max_r * 0.08, max_r * 0.48, hsla(orb_h_inner, 0.84, 0.66, 0.32));
-        paint_quad_circle(window, cx - max_r * 0.16, cy - max_r * 0.10, max_r * 0.26, hsla(orb_h_inner, 0.86, 0.74, 0.24));
-    }
-
-    paint_diagonal_stripes(window, bounds, 48.0, 1.5, hsla(0., 0., 1., 0.045));
 }

@@ -16,7 +16,8 @@ function tvApp({ sources, settings = {}, plist, displayName, properties = {} }) 
     platform: 'tvOS',
     sources: [
       ...sources,
-      { path: '../ios/App/GeneratedTokens.swift', group: 'SharedTokens' }
+      { path: '../ios/App/GeneratedTokens.swift', group: 'SharedTokens' },
+      { path: '../ios/App/SharedMediaLogic.swift', group: 'SharedCore' }
     ],
     dependencies: [playerUI],
     settings: {

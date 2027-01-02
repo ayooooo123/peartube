@@ -12,25 +12,15 @@ internal interface TvNativePlayerOps {
 }
 
 internal object RealTvNativePlayerOps : TvNativePlayerOps {
-    override fun pause(handle: Long) {
-        runCatching { NativePlayer.pause(handle) }
+    private inline fun callNative(block: () -> Unit) {
+        runCatching(block).onFailure { if (it is Error) throw it }
     }
 
-    override fun play(handle: Long) {
-        runCatching { NativePlayer.play(handle) }
-    }
-
-    override fun suspend(handle: Long) {
-        runCatching { NativePlayer.suspend(handle) }
-    }
-
-    override fun resume(handle: Long) {
-        runCatching { NativePlayer.resume(handle) }
-    }
-
-    override fun resumePaused(handle: Long) {
-        runCatching { NativePlayer.resumePaused(handle) }
-    }
+    override fun pause(handle: Long) = callNative { NativePlayer.pause(handle) }
+    override fun play(handle: Long) = callNative { NativePlayer.play(handle) }
+    override fun suspend(handle: Long) = callNative { NativePlayer.suspend(handle) }
+    override fun resume(handle: Long) = callNative { NativePlayer.resume(handle) }
+    override fun resumePaused(handle: Long) = callNative { NativePlayer.resumePaused(handle) }
 }
 
 /**

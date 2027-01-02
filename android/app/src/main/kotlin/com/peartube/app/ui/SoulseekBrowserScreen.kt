@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -30,7 +29,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -609,31 +607,15 @@ fun SoulseekBrowserScreen(
 }
 
 @Composable
-private fun SoulseekFilterChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .clip(PillShape)
-            .background(if (selected) Brand.copy(alpha = 0.16f) else CardElevated)
-            .then(
-                if (selected) Modifier.border(StrokeHairline, Brand.copy(alpha = 0.7f), PillShape) else Modifier
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 7.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = if (selected) Ink else Dim,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1,
-        )
-    }
-}
+private fun SoulseekFilterChip(label: String, selected: Boolean, onClick: () -> Unit) =
+    FilterPillChip(
+        label = label,
+        selected = selected,
+        onClick = onClick,
+        selectedBg = Brand.copy(alpha = 0.16f),
+        selectedBorderColor = Brand.copy(alpha = 0.7f),
+        selectedBorderWidth = StrokeHairline,
+    )
 
 @Composable
 private fun SoulseekActiveDownloadsCard(
@@ -716,25 +698,11 @@ private fun SoulseekActiveDownloadsCard(
                 }
                 if (job.isActive) {
                     val frac = job.progressFraction
+                    val barMod = Modifier.fillMaxWidth().height(3.dp).clip(PillShape)
                     if (frac != null) {
-                        LinearProgressIndicator(
-                            progress = { frac.coerceIn(0f, 1f) },
-                            color = Accent,
-                            trackColor = Line,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(3.dp)
-                                .clip(PillShape),
-                        )
+                        LinearProgressIndicator(progress = { frac.coerceIn(0f, 1f) }, color = Accent, trackColor = Line, modifier = barMod)
                     } else {
-                        LinearProgressIndicator(
-                            color = Accent,
-                            trackColor = Line,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(3.dp)
-                                .clip(PillShape),
-                        )
+                        LinearProgressIndicator(color = Accent, trackColor = Line, modifier = barMod)
                     }
                 }
             }

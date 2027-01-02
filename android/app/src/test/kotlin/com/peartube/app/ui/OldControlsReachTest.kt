@@ -46,11 +46,7 @@ import com.peartube.app.player.PlayerHost
 import com.peartube.shared.CatalogShelf
 import com.peartube.shared.CatalogShelfLogic
 import com.peartube.shared.RecentWatchEntry
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.job
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertNotNull
@@ -270,29 +266,14 @@ class OldControlsReachTest {
         return exists(target)
     }
 
-    private fun exists(matcher: SemanticsMatcher) = rule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+    private fun exists(matcher: SemanticsMatcher) = rule.nodeExists(matcher)
 
-    private val tabRole = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
-    private fun barTab(label: String) = tabRole and hasContentDescription(label)
+    private val tabRole = TAB_ROLE_MATCHER
+    private fun barTab(label: String) = barTabMatcher(label)
     private fun headerTab(label: String) = tabRole and hasText(label) and !hasContentDescription(label)
     private fun control(label: String) = hasText(label) and !hasContentDescription(label) and !isHeading()
 
-    // AppModel.onCleared only unregisters the receiver; release the worker as in LanTvDiscoveryModelTest.
-    private fun release(model: AppModel) {
-        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
-        model.onCleared()
-        // A room save inside AtomicFile can outlive cancellation and race the next row's onboarding read.
-        val modelJob = (model.field("scope") as CoroutineScope).coroutineContext.job
-        modelJob.cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
-        // Children on Dispatchers.Main need the paused looper to finish cancellation.
-        rule.waitUntil {
-            if (!modelJob.isCompleted) shadowOf(Looper.getMainLooper()).idle()
-            modelJob.isCompleted
-        }
-    }
+    private fun release(model: AppModel) = releaseUiModel(model, rule = rule, pumpMainLooper = true)
 
     // ---- The table ----
 

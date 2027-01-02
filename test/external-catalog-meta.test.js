@@ -14,108 +14,105 @@ const VALID_PNG = b4a.from(
   'hex'
 )
 
+const MATRIX_META = {
+  id: 'tt0133093',
+  type: 'movie',
+  name: 'The Matrix',
+  releaseInfo: '1999',
+  imdbRating: '8.7',
+  runtime: '136 min',
+  genres: ['Action', 'Sci-Fi'],
+  description: 'Enriched movie synopsis from Cinemeta.',
+  cast: ['Keanu Reeves', 'Laurence Fishburne'],
+  director: ['Lana Wachowski']
+}
+
+const BB_META_BASE = {
+  id: 'tt0903747',
+  type: 'series',
+  name: 'Breaking Bad',
+  releaseInfo: '2008-2013',
+  imdbRating: '9.5',
+  runtime: '49 min',
+  genres: ['Crime', 'Drama'],
+  cast: ['Bryan Cranston', 'Aaron Paul'],
+  director: ['Vince Gilligan']
+}
+
+async function setupCatalogHarness(t, prefix, { seriesMeta, serveCatalog = false } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  const testnet = await createTestnet(2)
+  const node = await createNode({ storage: dir, bootstrap: testnet.bootstrap })
+  let cinemetaHits = 0
+  let posterHits = 0
+  const sendJson = (res, obj) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(obj))
+  }
+  const srv = createServer((req, res) => {
+    if (serveCatalog && req.url === '/poster/tt0903747.png') {
+      posterHits++
+      res.writeHead(200, {
+        'content-type': 'image/png',
+        'content-length': String(VALID_PNG.byteLength)
+      })
+      res.end(VALID_PNG)
+      return
+    }
+    if (serveCatalog && req.url === '/catalog/movie/top.json') {
+      cinemetaHits++
+      return sendJson(res, {
+        metas: [{ ...MATRIX_META, description: 'Wake up, Neo.' }]
+      })
+    }
+    if (req.url === '/meta/movie/tt0133093.json') {
+      cinemetaHits++
+      return sendJson(res, { meta: MATRIX_META })
+    }
+    if (req.url === '/meta/series/tt0903747.json') {
+      cinemetaHits++
+      const base = `http://127.0.0.1:${srv.address().port}`
+      return sendJson(res, { meta: { ...BB_META_BASE, ...seriesMeta(base) } })
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  const cinemetaUrl = `http://127.0.0.1:${srv.address().port}`
+  t.after(async () => {
+    await new Promise((resolve) => srv.close(resolve))
+    await node.close()
+    await testnet.destroy()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  return {
+    node,
+    cinemetaUrl,
+    getCinemetaHits: () => cinemetaHits,
+    getPosterHits: () => posterHits
+  }
+}
+
 test(
   'src/external/catalog.js maps P2P wire fields accurately and writes external fetches through to node.meta.cacheLocal',
   { timeout: 60_000 },
   async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'pt-catalog-meta-'))
-    const testnet = await createTestnet(2)
-    const node = await createNode({ storage: dir, bootstrap: testnet.bootstrap })
-
-    let cinemetaHits = 0
-    let posterHits = 0
-    const srv = createServer((req, res) => {
-      if (req.url === '/poster/tt0903747.png') {
-        posterHits++
-        res.writeHead(200, {
-          'content-type': 'image/png',
-          'content-length': String(VALID_PNG.byteLength)
+    const { node, cinemetaUrl, getCinemetaHits, getPosterHits } = await setupCatalogHarness(
+      t,
+      'pt-catalog-meta-',
+      {
+        serveCatalog: true,
+        seriesMeta: (base) => ({
+          description: 'A chemistry teacher turns to cooking.',
+          poster: `${base}/poster/tt0903747.png`,
+          videos: [
+            { season: 0, episode: 1, name: 'Pilot Special' },
+            { season: 1, episode: 1, name: 'Pilot' },
+            { season: 1, episode: 2, name: 'Cat in the Bag' }
+          ]
         })
-        res.end(VALID_PNG)
-        return
       }
-      if (req.url === '/catalog/movie/top.json') {
-        cinemetaHits++
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(
-          JSON.stringify({
-            metas: [
-              {
-                id: 'tt0133093',
-                type: 'movie',
-                name: 'The Matrix',
-                releaseInfo: '1999',
-                imdbRating: '8.7',
-                runtime: '136 min',
-                genres: ['Action', 'Sci-Fi'],
-                description: 'Wake up, Neo.'
-              }
-            ]
-          })
-        )
-        return
-      }
-      if (req.url === '/meta/movie/tt0133093.json') {
-        cinemetaHits++
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(
-          JSON.stringify({
-            meta: {
-              id: 'tt0133093',
-              type: 'movie',
-              name: 'The Matrix',
-              releaseInfo: '1999',
-              imdbRating: '8.7',
-              runtime: '136 min',
-              genres: ['Action', 'Sci-Fi'],
-              description: 'Enriched movie synopsis from Cinemeta.',
-              cast: ['Keanu Reeves', 'Laurence Fishburne'],
-              director: ['Lana Wachowski']
-            }
-          })
-        )
-        return
-      }
-      if (req.url === '/meta/series/tt0903747.json') {
-        cinemetaHits++
-        const base = `http://127.0.0.1:${srv.address().port}`
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(
-          JSON.stringify({
-            meta: {
-              id: 'tt0903747',
-              type: 'series',
-              name: 'Breaking Bad',
-              releaseInfo: '2008-2013',
-              imdbRating: '9.5',
-              runtime: '49 min',
-              genres: ['Crime', 'Drama'],
-              description: 'A chemistry teacher turns to cooking.',
-              cast: ['Bryan Cranston', 'Aaron Paul'],
-              director: ['Vince Gilligan'],
-              poster: `${base}/poster/tt0903747.png`,
-              videos: [
-                { season: 0, episode: 1, name: 'Pilot Special' },
-                { season: 1, episode: 1, name: 'Pilot' },
-                { season: 1, episode: 2, name: 'Cat in the Bag' }
-              ]
-            }
-          })
-        )
-        return
-      }
-      res.writeHead(404)
-      res.end()
-    })
-    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
-    const cinemetaUrl = `http://127.0.0.1:${srv.address().port}`
-
-    t.after(async () => {
-      await new Promise((resolve) => srv.close(resolve))
-      await node.close()
-      await testnet.destroy()
-      rmSync(dir, { recursive: true, force: true })
-    })
+    )
 
     let clearnetBlocked = false
     const catalog = createCatalogService({
@@ -125,7 +122,6 @@ test(
       allowPrivate: true
     })
 
-    // 1. Browse writes cards through to node.meta.cacheLocal.
     const browsed = await catalog.browse({ type: 'movie', list: 'top' })
     assert.equal(browsed.source, 'cinemeta')
     assert.equal(browsed.items.length, 1)
@@ -137,24 +133,21 @@ test(
     assert.equal(cachedBrowseCard.runtimeMin, 136)
     assert.deepEqual(cachedBrowseCard.genres, ['Action', 'Sci-Fi'])
 
-    // 2. titleDetail writes card + detail (and asynchronously poster art) through to node.meta.cacheLocal.
     const extDetail = await catalog.titleDetail('imdb:tt0903747', { type: 'series' })
     assert.equal(extDetail.source, 'cinemeta')
     assert.equal(extDetail.title, 'Breaking Bad')
     assert.equal(extDetail.episodes.length, 3)
 
-    // Wait briefly for detached art write-through to complete.
     for (let i = 0; i < 30; i++) {
       const c = await node.meta.getCard('imdb:tt0903747')
       if (c?.posterHash) break
       await new Promise((r) => setTimeout(r, 50))
     }
+    const posterHits = getPosterHits()
     assert.ok(posterHits >= 1, 'poster art write-through must fetch poster bytes')
 
-    // 3. Now block clearnet completely and use a fresh catalog instance (empty in-memory detailCache):
-    //    titleDetail MUST resolve entirely from P2P/local-cache with properly mapped wire fields!
     clearnetBlocked = true
-    const hitsBeforeP2p = cinemetaHits
+    const hitsBeforeP2p = getCinemetaHits()
     const catalogP2pOnly = createCatalogService({
       getNode: () => node,
       getCinemetaUrl: () => cinemetaUrl,
@@ -162,6 +155,7 @@ test(
       allowPrivate: true
     })
     const p2pDetail = await catalogP2pOnly.titleDetail('imdb:tt0903747', { type: 'series' })
+    const cinemetaHits = getCinemetaHits()
     assert.equal(cinemetaHits, hitsBeforeP2p, 'P2P-only titleDetail must make zero clearnet calls')
     assert.equal(p2pDetail.source, 'p2p')
     assert.equal(p2pDetail.title, 'Breaking Bad')
@@ -189,72 +183,20 @@ test(
   'src/external/catalog.js enriches card-only P2P hits (!p2pDetail) from Cinemeta while preserving P2P art',
   { timeout: 60_000 },
   async (t) => {
-    const dir = mkdtempSync(join(tmpdir(), 'pt-catalog-enrich-'))
-    const testnet = await createTestnet(2)
-    const node = await createNode({ storage: dir, bootstrap: testnet.bootstrap })
-
-    let cinemetaHits = 0
-    const srv = createServer((req, res) => {
-      if (req.url === '/meta/movie/tt0133093.json') {
-        cinemetaHits++
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(
-          JSON.stringify({
-            meta: {
-              id: 'tt0133093',
-              type: 'movie',
-              name: 'The Matrix',
-              releaseInfo: '1999',
-              imdbRating: '8.7',
-              runtime: '136 min',
-              genres: ['Action', 'Sci-Fi'],
-              description: 'Enriched movie synopsis from Cinemeta.',
-              cast: ['Keanu Reeves', 'Laurence Fishburne'],
-              director: ['Lana Wachowski']
-            }
-          })
-        )
-        return
+    const { node, cinemetaUrl, getCinemetaHits } = await setupCatalogHarness(
+      t,
+      'pt-catalog-enrich-',
+      {
+        seriesMeta: () => ({
+          description: 'Enriched synopsis from Cinemeta.',
+          videos: [
+            { season: 0, episode: 1, name: 'Special 1' },
+            { season: 1, episode: 1, name: 'Pilot' }
+          ]
+        })
       }
-      if (req.url === '/meta/series/tt0903747.json') {
-        cinemetaHits++
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(
-          JSON.stringify({
-            meta: {
-              id: 'tt0903747',
-              type: 'series',
-              name: 'Breaking Bad',
-              releaseInfo: '2008-2013',
-              imdbRating: '9.5',
-              runtime: '49 min',
-              genres: ['Crime', 'Drama'],
-              description: 'Enriched synopsis from Cinemeta.',
-              cast: ['Bryan Cranston', 'Aaron Paul'],
-              director: ['Vince Gilligan'],
-              videos: [
-                { season: 0, episode: 1, name: 'Special 1' },
-                { season: 1, episode: 1, name: 'Pilot' }
-              ]
-            }
-          })
-        )
-        return
-      }
-      res.writeHead(404)
-      res.end()
-    })
-    await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
-    const cinemetaUrl = `http://127.0.0.1:${srv.address().port}`
+    )
 
-    t.after(async () => {
-      await new Promise((resolve) => srv.close(resolve))
-      await node.close()
-      await testnet.destroy()
-      rmSync(dir, { recursive: true, force: true })
-    })
-
-    // Pre-populate ONLY a P2P card + poster art (no detail).
     const cached = node.meta.cacheLocal({
       id: 'imdb:tt0903747',
       kind: 'series',
@@ -275,6 +217,7 @@ test(
     })
 
     const enriched = await catalog.titleDetail('imdb:tt0903747', { type: 'series' })
+    let cinemetaHits = getCinemetaHits()
     assert.equal(cinemetaHits, 1, 'card-only P2P hit must enrich detail via Cinemeta')
     assert.equal(enriched.source, 'cinemeta')
     assert.equal(enriched.poster, `/v1/art/${cached.posterHash}`)
@@ -285,12 +228,10 @@ test(
     assert.equal(enriched.episodes[0].season, 0)
     assert.equal(enriched.episodes[0].title, 'Special 1')
 
-    // Enriched detail must have been written back to node.meta local detail cache.
     const storedDetail = await node.meta.getDetail('imdb:tt0903747')
     assert.ok(storedDetail, 'enriched detail must be written back to node.meta')
     assert.equal(storedDetail.synopsis, 'Enriched synopsis from Cinemeta.')
 
-    // Card-only movie hit (no detail, no episodes branch) MUST also enrich via !p2pDetail while preserving P2P art.
     const cachedMovie = node.meta.cacheLocal({
       id: 'imdb:tt0133093',
       kind: 'movie',
@@ -304,6 +245,7 @@ test(
     assert.equal(await node.meta.getDetail('imdb:tt0133093'), null)
 
     const enrichedMovie = await catalog.titleDetail('imdb:tt0133093', { type: 'movie' })
+    cinemetaHits = getCinemetaHits()
     assert.equal(cinemetaHits, 2, 'card-only movie P2P hit must enrich detail via !p2pDetail')
     assert.equal(enrichedMovie.source, 'cinemeta')
     assert.equal(enrichedMovie.poster, `/v1/art/${cachedMovie.posterHash}`)

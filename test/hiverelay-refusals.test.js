@@ -20,16 +20,9 @@ import {
   unseedRequestEncoding,
   seedDenyEncoding
 } from '../src/hiverelay.js'
+import { until } from './helpers/common.mjs'
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-async function until(fn, ms, label) {
-  const end = Date.now() + ms
-  while (!fn()) {
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await sleep(50)
-  }
-}
 
 // The node surface the seeder reads, over a real Corestore for its beacons.
 async function fakeNode(t, conns = []) {

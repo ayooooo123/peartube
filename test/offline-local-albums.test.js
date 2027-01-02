@@ -10,21 +10,12 @@ import CoreStorage from 'hypercore-storage'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createMediaSessionManager } from '../src/media-session.js'
+import { until } from './helpers/common.mjs'
 
 // The column family src/node/local-db.js mounts on the node's RocksDB; openers must list it.
 const LOCAL_DB_CF = 'peartube/local-db'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-offline-albums-test-'))
-
-async function until(fn, ms = 30_000, label = 'condition') {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise((resolve) => setTimeout(resolve, 150))
-  }
-}
 
 async function readFullTrackViaHrpc(node, entryKey, expectedBytes) {
   const media = createMediaSessionManager({

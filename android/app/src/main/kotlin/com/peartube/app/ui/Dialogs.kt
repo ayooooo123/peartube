@@ -1,7 +1,6 @@
 package com.peartube.app.ui
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -57,10 +56,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import kotlinx.coroutines.delay
 import java.util.Locale
@@ -474,35 +470,17 @@ fun UnderTheHoodSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 if (channel.isNotBlank()) {
-                                    Row(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxSize()
-                                            .clickable { showQrFace = true },
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Icon(QrCodeScannerIcon, null, tint = Pearl, modifier = Modifier.size(16.dp))
-                                        Text("Show QR Pass", color = Pearl, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                    PassFooterAction(QrCodeScannerIcon, "Show QR Pass", Pearl, 16.dp, Modifier.weight(1f)) {
+                                        showQrFace = true
                                     }
                                 }
                                 if (channel.isNotBlank() && passUri.isNotBlank()) {
                                     Box(Modifier.width(0.5.dp).height(24.dp).background(ListDivider))
                                 }
                                 if (passUri.isNotBlank()) {
-                                    Row(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .fillMaxSize()
-                                            .clickable {
-                                                copyText(passUri)
-                                                model.notice.value = "Subscriber pass copied"
-                                            },
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Icon(ShareIcon, null, tint = Ink, modifier = Modifier.size(15.dp))
-                                        Text("Copy Pass", color = Ink, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                    PassFooterAction(ShareIcon, "Copy Pass", Ink, 15.dp, Modifier.weight(1f)) {
+                                        copyText(passUri)
+                                        model.notice.value = "Subscriber pass copied"
                                     }
                                 }
                             }
@@ -545,31 +523,11 @@ fun UnderTheHoodSheet(
                                 fontFamily = FontFamily.Monospace,
                                 maxLines = 2,
                             )
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(PillShape)
-                                    .background(Pearl)
-                                    .tactilePress {
-                                        copyText("peartube://channel/$channel")
-                                        model.notice.value = "Channel link copied"
-                                    }
-                                    .padding(vertical = 8.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text("Copy Link", color = PearlInk, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            QrPassPill("Copy Link", Pearl, PearlInk, FontWeight.SemiBold, 8.dp) {
+                                copyText("peartube://channel/$channel")
+                                model.notice.value = "Channel link copied"
                             }
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(PillShape)
-                                    .background(CardBg)
-                                    .tactilePress { showQrFace = false }
-                                    .padding(vertical = 7.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text("Flip Back", color = Dim, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                            }
+                            QrPassPill("Flip Back", CardBg, Dim, FontWeight.Medium, 7.dp) { showQrFace = false }
                         }
                     }
                 }
@@ -618,6 +576,49 @@ fun UnderTheHoodSheet(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun PassFooterAction(
+    icon: ImageVector,
+    label: String,
+    tint: Color,
+    iconSize: androidx.compose.ui.unit.Dp,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = modifier.fillMaxSize().clickable(onClick = onClick),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, null, tint = tint, modifier = Modifier.size(iconSize))
+        Text(label, color = tint, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun QrPassPill(
+    label: String,
+    bg: Color,
+    fg: Color,
+    weight: FontWeight,
+    verticalPad: androidx.compose.ui.unit.Dp,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier.fillMaxWidth().clip(PillShape).background(bg).tactilePress(onClick = onClick).padding(vertical = verticalPad),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(label, color = fg, fontSize = 12.sp, fontWeight = weight)
+    }
+}
+
+@Composable
+private fun IdentifyPill(text: String, bg: Color, fg: Color, horizontalPad: androidx.compose.ui.unit.Dp = 9.dp) {
+    Box(Modifier.clip(PillShape).background(bg).padding(horizontal = horizontalPad, vertical = 3.dp)) {
+        Text(text, color = fg, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -881,21 +882,8 @@ fun AddToLibrarySheet(
                 )
 
                 if (sheet.identifying) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clip(CardShape)
-                            .background(CardElevated)
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        CircularProgressIndicator(
-                            color = Brand,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Text("Inspecting link with ubit…", color = Dim, fontSize = 13.sp)
+                    Box(Modifier.fillMaxWidth().clip(CardShape).background(CardElevated).padding(14.dp)) {
+                        InlineLoadingRow("Inspecting link with ubit…")
                     }
                 }
 
@@ -933,14 +921,7 @@ fun AddToLibrarySheet(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             val badge = info.site.ifBlank { if (info.isPage) "Web page" else "Direct file" }
-                            Box(
-                                Modifier
-                                    .clip(PillShape)
-                                    .background(Brand.copy(alpha = 0.2f))
-                                    .padding(horizontal = 10.dp, vertical = 3.dp),
-                            ) {
-                                Text(badge, color = BrandRing, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                            }
+                            IdentifyPill(badge, Brand.copy(alpha = 0.2f), BrandRing, horizontalPad = 10.dp)
                             val detected = sheet.detectedKind
                                 ?: classifyLinkAcquisition(unwrappedHttp ?: trimmed, info, podcastFormat).kind
                             val (kindBg, kindFg) = when (detected) {
@@ -948,14 +929,7 @@ fun AddToLibrarySheet(
                                 DetectedMediaKind.Podcast -> Warn.copy(alpha = 0.16f) to Warn
                                 DetectedMediaKind.Video -> CardBg to Ink
                             }
-                            Box(
-                                Modifier
-                                    .clip(PillShape)
-                                    .background(kindBg)
-                                    .padding(horizontal = 9.dp, vertical = 3.dp),
-                            ) {
-                                Text(detected.label, color = kindFg, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                            }
+                            IdentifyPill(detected.label, kindBg, kindFg)
                             val facts = buildList {
                                 info.durationSec?.let { add(clock(it * 1000L)) }
                                 if (info.resolution.isNotBlank()) add(info.resolution)
@@ -1025,6 +999,7 @@ fun AddToLibrarySheet(
                         }
 
                         val directStreamUrl = unwrappedHttp.takeIf { sheet.audioOnly && !info.isPage }
+                        val saveBtnText = if (sheet.submitting) "Starting download…" else "Save to library"
                         if (directStreamUrl != null) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1054,7 +1029,7 @@ fun AddToLibrarySheet(
                                     },
                                 )
                                 PrimaryLightButton(
-                                    text = if (sheet.submitting) "Starting download…" else "Save to library",
+                                    text = saveBtnText,
                                     icon = DownloadIcon,
                                     enabled = !sheet.submitting,
                                     onClick = model::submitAcquireFromSheet,
@@ -1063,7 +1038,7 @@ fun AddToLibrarySheet(
                             }
                         } else {
                             PrimaryLightButton(
-                                text = if (sheet.submitting) "Starting download…" else "Save to library",
+                                text = saveBtnText,
                                 icon = DownloadIcon,
                                 enabled = !sheet.submitting,
                                 onClick = model::submitAcquireFromSheet,

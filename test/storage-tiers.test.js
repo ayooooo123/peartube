@@ -13,22 +13,13 @@ import createTestnet from 'hyperdht/testnet.js'
 import hypercoreCrypto from 'hypercore-crypto'
 import { createNode } from '../src/index.js'
 import { normalizeAppSettings } from '../src/app-settings.js'
+import { until } from './helpers/common.mjs'
 
 const KiB = 1024
 const MiB = 1024 * KiB
 // Three whole 512 KiB pieces: byte estimates have no tail-block ambiguity.
 const VIDEO_BYTES = 1536 * KiB
 const tmp = (label) => mkdtempSync(join(tmpdir(), `peartube-tiers-${label}-`))
-
-async function until(fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const v = await fn()
-    if (v) return v
-    if (Date.now() > end) throw new Error(`timed out: ${label}`)
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
-}
 
 const blocksOf = async (node, hex) => {
   const core = await node.blobCore(hex)

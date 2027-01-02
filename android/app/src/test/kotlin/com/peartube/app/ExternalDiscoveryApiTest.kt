@@ -1,14 +1,31 @@
 package com.peartube.app
 
+import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class ExternalDiscoveryApiTest {
+
+    @After
+    fun tearDown() {
+        ExternalDiscoveryApi.clearnetRequestHook = null
+        ExternalDiscoveryApi.configureLocalMeta(null, false)
+        ExternalDiscoveryApi.clearAlbumArtMemoryCacheForTesting()
+    }
 
     @Test
     fun extractsPrimaryArtistAndUpsizesArtwork() {
@@ -19,84 +36,117 @@ class ExternalDiscoveryApiTest {
             "https://is1-ssl.mzstatic.com/image/thumb/Music/v4/600x600bb.jpg",
             ExternalDiscoveryApi.upsizeArtworkUrl("http://is1-ssl.mzstatic.com/image/thumb/Music/v4/100x100bb.jpg"),
         )
+        assertEquals("OK Computer", ExternalDiscoveryApi.stripAlbumEditionTags("OK Computer (Deluxe Edition) [Remastered]"))
+        assertTrue(ExternalDiscoveryApi.isLikelyCompilationAlbum("Greatest Hits Vol. 1"))
+        assertFalse(ExternalDiscoveryApi.isLikelyCompilationAlbum("In Rainbows"))
     }
 
     @Test
-    fun parsesItunesDiscoveryIntoDeduplicatedArtistsSongsAndAlbums() {
-        val items = listOf(
-            JSONObject()
-                .put("trackId", 101L)
-                .put("artistName", "Miles Davis & John Coltrane")
-                .put("trackName", "So What")
-                .put("collectionName", "Kind of Blue")
-                .put("primaryGenreName", "Jazz")
-                .put("artworkUrl100", "https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg")
-                .put("previewUrl", "https://audio-ssl.itunes.apple.com/preview1.m4a")
-                .put("trackTimeMillis", 562_000L)
-                .put("releaseDate", "1959-08-17T07:00:00Z"),
-            JSONObject()
-                .put("trackId", 102L)
-                .put("artistName", "Miles Davis")
-                .put("trackName", "Blue in Green")
-                .put("collectionName", "Kind of Blue")
-                .put("primaryGenreName", "Jazz")
-                .put("artworkUrl100", "https://is1-ssl.mzstatic.com/image/thumb/a/100x100bb.jpg")
-                .put("previewUrl", "https://audio-ssl.itunes.apple.com/preview2.m4a")
-                .put("trackTimeMillis", 337_000L)
-                .put("releaseDate", "1959-08-17T07:00:00Z"),
-        )
-        val parsed = ExternalDiscoveryApi.parseItunesDiscovery("jazz", "", items)
+    fun parsesEngineMusicDiscoverAndCreatorSuggestionsWithLoopbackResolution() {
+        val musicJson = JSONObject()
+            .put("mood", "jazz")
+            .put("query", "")
+            .put(
+                "artists",
+                JSONArray().put(
+                    JSONObject()
+                        .put("browseId", "UCmiles")
+                        .put("name", "Miles Davis")
+                        .put("genre", "Jazz")
+                        .put("artUrl", "/v1/art/${"a".repeat(64)}"),
+                ),
+            )
+            .put(
+                "songs",
+                JSONArray()
+                    .put(
+                        JSONObject()
+                            .put("id", "itunes:101")
+                            .put("videoId", "ylXk1LBvIqU")
+                            .put("title", "So What")
+                            .put("artist", "Miles Davis")
+                            .put("album", "Kind of Blue")
+                            .put("durationSecs", 562)
+                            .put("artUrl", "https://is1-ssl.mzstatic.com/image/thumb/a/600x600bb.jpg")
+                            .put("previewUrl", "https://audio-ssl.itunes.apple.com/preview1.m4a"),
+                    )
+                    .put(
+                        JSONObject()
+                            .put("id", "itunes:102")
+                            .put("title", "Blue in Green")
+                            .put("artist", "Miles Davis")
+                            .put("album", "Kind of Blue")
+                            .put("durationSecs", 337)
+                            .put("artUrl", "https://is1-ssl.mzstatic.com/image/thumb/a/600x600bb.jpg"),
+                    ),
+            )
+            .put(
+                "albums",
+                JSONArray().put(
+                    JSONObject()
+                        .put("browseId", "MPREb_kob")
+                        .put("title", "Kind of Blue")
+                        .put("artist", "Miles Davis")
+                        .put("year", "1959")
+                        .put("artUrl", "https://is1-ssl.mzstatic.com/image/thumb/a/600x600bb.jpg"),
+                ),
+            )
+        val parsed = ExternalDiscoveryApi.parseEngineMusicDiscover(musicJson, "jazz", "", apiBaseUrl = "http://127.0.0.1:8174")
         assertEquals(1, parsed.artists.size)
         assertEquals("Miles Davis", parsed.artists[0].name)
+        assertEquals("http://127.0.0.1:8174/v1/art/${"a".repeat(64)}", parsed.artists[0].artUrl)
         assertEquals(2, parsed.songs.size)
         assertEquals("So What", parsed.songs[0].title)
         assertEquals(562, parsed.songs[0].durationSecs)
         assertEquals(1, parsed.albums.size)
         assertEquals("Kind of Blue", parsed.albums[0].title)
         assertEquals("1959", parsed.albums[0].year)
-        assertTrue(parsed.albums[0].artUrl.endsWith("/600x600bb.jpg"))
-    }
 
-    @Test
-    fun extractsYtInitialDataAndParsesDirectChannelAndSearch() {
-        val html = """
-            <html><script>var ytInitialData = {"metadata":{"channelMetadataRenderer":{"externalId":"UC123","title":"3Blue1Brown","channelUrl":"https://www.youtube.com/channel/UC123","avatar":{"thumbnails":[{"url":"https://yt3.googleusercontent.com/pic=s900"}]}}},"header":{"pageHeaderRenderer":{"pageTitle":"3Blue1Brown","content":{"pageHeaderViewModel":{"metadata":{"contentMetadataViewModel":{"metadataRows":[{"metadataParts":[{"text":{"content":"@3blue1brown"}},{"text":{"content":"6.5M subscribers"}}]}]}}}}}}};</script></html>
-        """.trimIndent()
-        val json = ExternalDiscoveryApi.extractYtInitialData(html)
-        assertNotNull(json)
-        val direct = ExternalDiscoveryApi.parseDirectYouTubeChannel(requireNotNull(json), "3blue1brown")
-        assertNotNull(direct)
-        assertEquals("3Blue1Brown", direct?.name)
-        assertEquals("@3blue1brown", direct?.handle)
-        assertEquals("6.5M subscribers", direct?.subscribers)
-        assertEquals("https://www.youtube.com/@3blue1brown", direct?.url)
-
-        val searchJson = JSONObject().put(
-            "contents",
-            JSONArray().put(
-                JSONObject().put(
-                    "channelRenderer",
+        val creatorsJson = JSONObject().put(
+            "results",
+            JSONArray()
+                .put(
                     JSONObject()
-                        .put("channelId", "UC999")
-                        .put("title", JSONObject().put("simpleText", "Veritasium"))
-                        .put("subscriberCountText", JSONObject().put("simpleText", "@veritasium"))
-                        .put("videoCountText", JSONObject().put("simpleText", "16M subscribers"))
-                        .put(
-                            "thumbnail",
-                            JSONObject().put(
-                                "thumbnails",
-                                JSONArray().put(JSONObject().put("url", "//yt3.ggpht.com/avatar")),
-                            ),
-                        ),
+                        .put("id", "youtube:UC123")
+                        .put("source", "youtube")
+                        .put("name", "3Blue1Brown")
+                        .put("handle", "@3blue1brown")
+                        .put("subscribers", "6.5M subscribers")
+                        .put("url", "https://www.youtube.com/@3blue1brown")
+                        .put("avatarUrl", "/v1/discover/thumb/0123456789abcdef0123")
+                        .put("verified", true),
+                )
+                .put(
+                    JSONObject()
+                        .put("id", "youtube:UC123")
+                        .put("source", "youtube")
+                        .put("name", "3Blue1Brown Duplicate")
+                        .put("handle", "@3blue1brown")
+                        .put("url", "https://www.youtube.com/@3blue1brown"),
+                )
+                .put(
+                    JSONObject()
+                        .put("id", "youtube:UC999")
+                        .put("source", "youtube")
+                        .put("name", "Veritasium")
+                        .put("handle", "@veritasium")
+                        .put("subtitle", "16M subscribers")
+                        .put("url", "https://www.youtube.com/@veritasium")
+                        .put("avatarUrl", "//yt3.ggpht.com/avatar"),
                 ),
-            ),
         )
-        val search = ExternalDiscoveryApi.parseYouTubeChannelSearch(searchJson)
-        assertEquals(1, search.size)
-        assertEquals("Veritasium", search[0].name)
-        assertEquals("@veritasium", search[0].handle)
-        assertEquals("16M subscribers", search[0].subscribers)
-        assertEquals("https://yt3.ggpht.com/avatar", search[0].avatarUrl)
+        val creators = ExternalDiscoveryApi.parseEngineCreatorSuggestions(creatorsJson, apiBaseUrl = "http://127.0.0.1:8174")
+        assertEquals(2, creators.size)
+        assertEquals("3Blue1Brown", creators[0].name)
+        assertEquals("@3blue1brown", creators[0].handle)
+        assertEquals("6.5M subscribers", creators[0].subscribers)
+        assertEquals("https://www.youtube.com/@3blue1brown", creators[0].url)
+        assertEquals("http://127.0.0.1:8174/v1/discover/thumb/0123456789abcdef0123", creators[0].avatarUrl)
+        assertTrue(creators[0].verified)
+        assertEquals("Veritasium", creators[1].name)
+        assertEquals("@veritasium", creators[1].handle)
+        assertEquals("16M subscribers", creators[1].subscribers)
+        assertEquals("https://yt3.ggpht.com/avatar", creators[1].avatarUrl)
     }
 
     @Test
@@ -127,25 +177,30 @@ class ExternalDiscoveryApiTest {
     }
 
     @Test
-    fun parsesCinemetaCatalogTitleMetaAndImdbSearch() {
-        val catalogJson = JSONObject().put(
-            "metas",
-            JSONArray().put(
-                JSONObject()
-                    .put("id", "tt15239678")
-                    .put("name", "Dune: Part Two")
-                    .put("releaseInfo", "2024")
-                    .put("imdbRating", "8.5")
-                    .put("runtime", "166 min")
-                    .put("genres", JSONArray().put("Sci-Fi").put("Adventure"))
-                    .put("description", "Paul Atreides unites with Chani and the Fremen.")
-                    .put("cast", JSONArray().put("Timothée Chalamet").put("Zendaya"))
-                    .put("poster", "https://images.metahub.space/poster/medium/tt15239678/img")
-                    .put("background", "https://images.metahub.space/background/medium/tt15239678/img"),
+    fun mapsEngineCatalogBrowseTitleMetaAndSearchImdbWithZeroClearnet() {
+        val browseItems = listOf(
+            CatalogBrowseItem(
+                imdbId = "tt15239678",
+                id = "imdb:tt15239678",
+                type = "movie",
+                title = "Dune: Part Two",
+                year = 2024,
+                rating = "8.5",
+                runtime = "166 min",
+                genres = listOf("Sci-Fi", "Adventure"),
+                description = "Paul Atreides unites with Chani and the Fremen.",
+                poster = "https://images.metahub.space/poster/medium/tt15239678/img",
+                backdrop = "https://images.metahub.space/background/medium/tt15239678/img",
             ),
-        ).toString()
+            CatalogBrowseItem(
+                imdbId = "tt15239678",
+                id = "imdb:tt15239678",
+                type = "movie",
+                title = "Duplicate Dune",
+            ),
+        )
 
-        val items = ExternalDiscoveryApi.parseCinemetaCatalog(catalogJson, "movie")
+        val items = ExternalDiscoveryApi.catalogBrowseItemsToCinema(browseItems, "movie")
         assertEquals(1, items.size)
         assertEquals("tt15239678", items[0].imdbId)
         assertEquals("Dune: Part Two", items[0].title)
@@ -153,48 +208,46 @@ class ExternalDiscoveryApiTest {
         assertEquals("8.5", items[0].rating)
         assertEquals("2h 46m", items[0].runtime)
         assertEquals(listOf("Sci-Fi", "Adventure"), items[0].genres)
-        assertEquals(listOf("Timothée Chalamet", "Zendaya"), items[0].cast)
 
-        val metaJson = JSONObject().put(
-            "meta",
+        val detail = CatalogTitleDetail.from(
             JSONObject()
-                .put("id", "tt0903747")
-                .put("name", "Breaking Bad")
-                .put("releaseInfo", "2008–2013")
-                .put("imdbRating", "9.5")
+                .put("imdbId", "tt0903747")
+                .put("type", "series")
+                .put("title", "Breaking Bad")
+                .put("year", 2008)
+                .put("rating", "9.5")
                 .put("runtime", "49 min")
                 .put("genres", JSONArray().put("Crime").put("Drama"))
                 .put("description", "A chemistry teacher diagnosed with cancer turns to cooking meth.")
                 .put("cast", JSONArray().put("Bryan Cranston").put("Aaron Paul"))
                 .put(
-                    "videos",
+                    "episodes",
                     JSONArray().put(
                         JSONObject()
                             .put("season", 1)
                             .put("episode", 1)
-                            .put("name", "Pilot")
+                            .put("title", "Pilot")
                             .put("overview", "Walter White begins his transformation."),
                     ),
                 ),
-        ).toString()
+            baseUrl = null,
+        )
 
-        val meta = ExternalDiscoveryApi.parseCinemetaTitleMeta(metaJson, "tt0903747", "series")
-        assertNotNull(meta)
-        assertEquals("2008", meta?.year)
-        assertEquals("9.5", meta?.rating)
-        assertEquals("49 min", meta?.runtime)
-        val ep = meta?.episodes?.get(1 to 1)
+        val meta = ExternalDiscoveryApi.catalogTitleDetailToCinemaMeta(detail, "tt0903747", "series")
+        assertEquals("2008", meta.year)
+        assertEquals("9.5", meta.rating)
+        assertEquals("49 min", meta.runtime)
+        assertEquals(listOf("Bryan Cranston", "Aaron Paul"), meta.cast)
+        val ep = meta.episodes[1 to 1]
         assertNotNull(ep)
         assertEquals("Pilot", ep?.name)
         assertEquals("https://episodes.metahub.space/tt0903747/1/1/w780.jpg", ep?.thumbnailUrl)
 
-        val searchJson = JSONObject().put(
-            "metas",
-            JSONArray()
-                .put(JSONObject().put("id", "tt9999999").put("name", "Inception: Behind the Scenes"))
-                .put(JSONObject().put("id", "tt1375666").put("name", "Inception")),
-        ).toString()
-        assertEquals("tt1375666", ExternalDiscoveryApi.parseCinemetaSearchBestImdb(searchJson, "Inception"))
+        val searchItems = listOf(
+            CatalogBrowseItem(imdbId = "tt9999999", id = "imdb:tt9999999", type = "movie", title = "Inception: Behind the Scenes"),
+            CatalogBrowseItem(imdbId = "tt1375666", id = "imdb:tt1375666", type = "movie", title = "Inception"),
+        )
+        assertEquals("tt1375666", ExternalDiscoveryApi.pickBestCatalogSearchImdb(searchItems, "Inception"))
 
         assertTrue(ExternalImageCache.isAllowedUrl("https://episodes.metahub.space/tt0903747/1/1/w780.jpg"))
         assertTrue(ExternalImageCache.isAllowedUrl("https://image.tmdb.org/t/p/w500/abc.jpg"))
@@ -202,77 +255,54 @@ class ExternalDiscoveryApiTest {
     }
 
     @Test
-    fun parsesYouTubeVideoSearchSkipsLiveStreamsAndDeduplicates() {
+    fun mapsEngineDiscoverBrowseItemsToVideoPicksSkippingLiveAndDuplicates() {
         assertEquals("Popular", CINEMA_GENRES[0])
         assertEquals("Top Rated", CINEMA_GENRES[1])
 
-        val liveRenderer = JSONObject()
-            .put("videoId", "live1234567")
-            .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "24/7 Lofi Live"))))
-            .put("ownerText", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Lofi Girl"))))
-
-        val validRenderer = JSONObject()
-            .put("videoId", "dQw4w9WgXcQ")
-            .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Why Cinematography Changed"))))
-            .put(
-                "ownerText",
-                JSONObject().put(
-                    "runs",
-                    JSONArray().put(
-                        JSONObject()
-                            .put("text", "Nerdwriter1")
-                            .put(
-                                "navigationEndpoint",
-                                JSONObject().put(
-                                    "browseEndpoint",
-                                    JSONObject().put("canonicalBaseUrl", "/@Nerdwriter1"),
-                                ),
-                            ),
-                    ),
-                ),
-            )
-            .put("lengthText", JSONObject().put("simpleText", "17:03"))
-            .put("publishedTimeText", JSONObject().put("simpleText", "3 weeks ago"))
-
-        val duplicateRenderer = JSONObject()
-            .put("videoId", "dQw4w9WgXcQ")
-            .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Duplicate Entry"))))
-            .put("ownerText", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Nerdwriter1"))))
-            .put("lengthText", JSONObject().put("simpleText", "17:03"))
-
-        val secondRenderer = JSONObject()
-            .put("videoId", "abc98765432")
-            .put("title", JSONObject().put("simpleText", "Inside Quantum Computers"))
-            .put(
-                "ownerText",
-                JSONObject().put(
-                    "runs",
-                    JSONArray().put(
-                        JSONObject()
-                            .put("text", "Veritasium")
-                            .put(
-                                "navigationEndpoint",
-                                JSONObject().put(
-                                    "browseEndpoint",
-                                    JSONObject().put("browseId", "UCHnyfMqiRRG1u-2MsSQLbXA"),
-                                ),
-                            ),
-                    ),
-                ),
-            )
-            .put("lengthText", JSONObject().put("simpleText", "24:18"))
-            .put("publishedTimeText", JSONObject().put("simpleText", "2 months ago"))
-
-        val root = JSONObject().put(
-            "contents",
-            JSONArray()
-                .put(JSONObject().put("videoRenderer", liveRenderer))
-                .put(JSONObject().put("videoRenderer", validRenderer))
-                .put(JSONObject().put("videoRenderer", duplicateRenderer))
-                .put(JSONObject().put("videoRenderer", secondRenderer)),
+        val browseItems = listOf(
+            DiscoverItem(
+                id = "youtube:live1234567",
+                source = "youtube",
+                itemId = "live1234567",
+                title = "24/7 Lofi Live",
+                creatorName = "Lofi Girl",
+                isLive = true,
+                durationSec = 3600L,
+            ),
+            DiscoverItem(
+                id = "youtube:dQw4w9WgXcQ",
+                source = "youtube",
+                itemId = "dQw4w9WgXcQ",
+                title = "Why Cinematography Changed",
+                creatorName = "Nerdwriter1",
+                creatorUrl = "https://www.youtube.com/@Nerdwriter1",
+                url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                thumbnail = "/v1/discover/thumb/0123456789abcdef0123",
+                durationSec = 1023L,
+                publishedText = "3 weeks ago",
+            ),
+            DiscoverItem(
+                id = "youtube:dQw4w9WgXcQ",
+                source = "youtube",
+                itemId = "dQw4w9WgXcQ",
+                title = "Duplicate Entry",
+                creatorName = "Nerdwriter1",
+                durationSec = 1023L,
+            ),
+            DiscoverItem(
+                id = "youtube:abc98765432",
+                source = "youtube",
+                itemId = "abc98765432",
+                title = "Inside Quantum Computers",
+                creatorName = "Veritasium",
+                creatorUrl = "https://www.youtube.com/channel/UCHnyfMqiRRG1u-2MsSQLbXA",
+                url = "https://www.youtube.com/watch?v=abc98765432",
+                durationSec = 1458L,
+                publishedText = "2 months ago",
+            ),
         )
 
-        val picks = ExternalDiscoveryApi.parseYouTubeVideoSearch(root)
+        val picks = ExternalDiscoveryApi.discoverBrowseItemsToVideoPicks(browseItems, apiBaseUrl = "http://127.0.0.1:8174")
         assertEquals(2, picks.size)
         assertEquals("dQw4w9WgXcQ", picks[0].videoId)
         assertEquals("Why Cinematography Changed", picks[0].title)
@@ -280,7 +310,7 @@ class ExternalDiscoveryApiTest {
         assertEquals("https://www.youtube.com/@Nerdwriter1", picks[0].channelUrl)
         assertEquals("17:03", picks[0].durationText)
         assertEquals("3 weeks ago", picks[0].publishedText)
-        assertEquals("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg", picks[0].thumbUrl)
+        assertEquals("http://127.0.0.1:8174/v1/discover/thumb/0123456789abcdef0123", picks[0].thumbUrl)
         assertEquals("https://www.youtube.com/watch?v=dQw4w9WgXcQ", picks[0].watchUrl)
 
         assertEquals("abc98765432", picks[1].videoId)
@@ -288,6 +318,7 @@ class ExternalDiscoveryApiTest {
         assertEquals("Veritasium", picks[1].channelName)
         assertEquals("https://www.youtube.com/channel/UCHnyfMqiRRG1u-2MsSQLbXA", picks[1].channelUrl)
         assertEquals("24:18", picks[1].durationText)
+        assertEquals("https://i.ytimg.com/vi/abc98765432/hqdefault.jpg", picks[1].thumbUrl)
     }
 
     @Test
@@ -343,7 +374,6 @@ class ExternalDiscoveryApiTest {
         assertEquals("audio/mp4", resolved?.contentType)
         assertEquals(5_818_745L, resolved?.contentLength)
 
-        // When WebM/Opus is present alongside fragmented audio/mp4, prefer WebM/Opus for fast startup.
         val webmAndMp4Payload = JSONObject()
             .put("playabilityStatus", JSONObject().put("status", "OK"))
             .put(
@@ -373,15 +403,13 @@ class ExternalDiscoveryApiTest {
         val webmResolved = ExternalDiscoveryApi.parseYouTubeAudioStream(webmAndMp4Payload, "abc123XYZ89")
         assertNotNull(webmResolved)
         assertEquals("abc123XYZ89", webmResolved?.videoId)
-        assertEquals("https://rr1.googlevideo.com/opus160", webmResolved?.streamUrl)
-        assertEquals("audio/webm", webmResolved?.contentType)
-        assertEquals(5_956_710L, webmResolved?.contentLength)
         assertEquals(245_000L, webmResolved?.durationMs)
         assertEquals(YT_VISIONOS_USER_AGENT, webmResolved?.userAgent)
         assertEquals("https://www.youtube.com/watch?v=abc123XYZ89", webmResolved?.watchUrl)
+        assertEquals("https://rr1.googlevideo.com/opus160", webmResolved?.streamUrl)
+        assertEquals("audio/webm", webmResolved?.contentType)
+        assertEquals(5_956_710L, webmResolved?.contentLength)
 
-        // Format preference beats raw bitrate (lower-bitrate WebM still wins over fragmented MP4)
-        // and missing contentLength returns -1L.
         val lowerBitrateWebmPayload = JSONObject()
             .put("playabilityStatus", JSONObject().put("status", "OK"))
             .put(
@@ -413,7 +441,6 @@ class ExternalDiscoveryApiTest {
         assertEquals("audio/webm", lowerWebm?.contentType)
         assertEquals(-1L, lowerWebm?.contentLength)
 
-        // Native discover.audio payload without explicit contentType must not seed contentLength.
         val untypedNative = ExternalDiscoveryApi.parseDiscoverAudioOutcome(
             JSONObject()
                 .put("source", "youtube")
@@ -423,17 +450,8 @@ class ExternalDiscoveryApiTest {
         )
         assertEquals(-1L, untypedNative.stream?.contentLength)
 
-        // Merging resolved stream fields must preserve concurrent album enrichment and clear stale size.
         val enrichedTrack = TrackItem(
-            entry = Entry(
-                key = "ext:song1",
-                id = "ext:song1",
-                title = "Song",
-                size = 9_999L,
-                sha256 = "",
-                local = false,
-                streamUrl = "",
-            ),
+            entry = Entry(key = "ext:song1", id = "ext:song1", title = "Song", size = 9_999L, sha256 = "", local = false, streamUrl = ""),
             title = "Song",
             artist = "Artist",
             album = "Enriched Album",
@@ -446,15 +464,7 @@ class ExternalDiscoveryApiTest {
             trackNo = "3",
         )
         val resolvedTrack = TrackItem(
-            entry = Entry(
-                key = "ext:song1",
-                id = "ext:song1",
-                title = "Song",
-                size = 0L,
-                sha256 = "",
-                local = false,
-                streamUrl = "https://rr1.googlevideo.com/opus128",
-            ),
+            entry = Entry(key = "ext:song1", id = "ext:song1", title = "Song", size = 0L, sha256 = "", local = false, streamUrl = "https://rr1.googlevideo.com/opus128"),
             title = "Song",
             artist = "Artist",
             album = "",
@@ -485,18 +495,11 @@ class ExternalDiscoveryApiTest {
             ExternalDiscoveryApi.extractVisitorData("{\"VISITOR_DATA\":\"CgtPVk1zcVZJemZCcyjT6aLYBjIKCgJVUxIEGgAg\"}"),
         )
 
-        val unplayable = JSONObject()
-            .put("playabilityStatus", JSONObject().put("status", "LOGIN_REQUIRED"))
-            .toString()
+        val unplayable = JSONObject().put("playabilityStatus", JSONObject().put("status", "LOGIN_REQUIRED")).toString()
         assertEquals(null, ExternalDiscoveryApi.parseYouTubeAudioStream(unplayable, "abc123XYZ89"))
 
         val botBlocked = JSONObject()
-            .put(
-                "playabilityStatus",
-                JSONObject()
-                    .put("status", "LOGIN_REQUIRED")
-                    .put("reason", "Sign in to confirm you’re not a bot"),
-            )
+            .put("playabilityStatus", JSONObject().put("status", "LOGIN_REQUIRED").put("reason", "Sign in to confirm you’re not a bot"))
             .toString()
         val botOutcome = ExternalDiscoveryApi.parseYouTubeAudioStreamOutcome(botBlocked, "abc123XYZ89")
         assertEquals(null, botOutcome.stream)
@@ -504,12 +507,7 @@ class ExternalDiscoveryApiTest {
         assertTrue(botOutcome.errorMessage.orEmpty().contains("bot check", ignoreCase = true))
 
         val ageGated = JSONObject()
-            .put(
-                "playabilityStatus",
-                JSONObject()
-                    .put("status", "LOGIN_REQUIRED")
-                    .put("reason", "Sign in to confirm your age"),
-            )
+            .put("playabilityStatus", JSONObject().put("status", "LOGIN_REQUIRED").put("reason", "Sign in to confirm your age"))
             .toString()
         val ageOutcome = ExternalDiscoveryApi.parseYouTubeAudioStreamOutcome(ageGated, "abc123XYZ89")
         assertEquals(null, ageOutcome.stream)
@@ -543,788 +541,173 @@ class ExternalDiscoveryApiTest {
             duration = 321L,
             streamUrl = "http://10.0.40.100:8174/v1/discover/stream/video-tok",
             qualities = listOf(
-                VideoQualityOption(
-                    id = "480p",
-                    label = "480p",
-                    streamUrl = "http://10.0.40.100:8174/v1/discover/stream/video-tok",
-                ),
-                VideoQualityOption(
-                    id = "audio",
-                    label = "Audio only",
-                    streamUrl = "http://10.0.40.100:8174/v1/discover/stream/audio-tok",
-                ),
+                VideoQualityOption(id = "480p", label = "480p", streamUrl = "http://10.0.40.100:8174/v1/discover/stream/video-tok"),
+                VideoQualityOption(id = "audio", label = "Audio only", streamUrl = "http://10.0.40.100:8174/v1/discover/stream/audio-tok"),
             ),
         )
         val fromWatch = ExternalDiscoveryApi.extractAudioStreamFromDiscoverWatch(relayWatch, "FGBhQbmPwH8")
         assertNotNull(fromWatch)
+        assertEquals("", fromWatch?.userAgent)
         assertEquals("http://10.0.40.100:8174/v1/discover/stream/audio-tok", fromWatch?.streamUrl)
         assertEquals(321_000L, fromWatch?.durationMs)
-        assertEquals("", fromWatch?.userAgent)
-        val videoOnly = relayWatch.copy(qualities = relayWatch.qualities.take(1))
-        assertEquals(null, ExternalDiscoveryApi.extractAudioStreamFromDiscoverWatch(videoOnly, "FGBhQbmPwH8"))
+        assertEquals(null, ExternalDiscoveryApi.extractAudioStreamFromDiscoverWatch(relayWatch.copy(qualities = relayWatch.qualities.take(1)), "FGBhQbmPwH8"))
 
         assertTrue(ExternalDiscoveryApi.isYtmArtistBrowseId("UCRr1xG_2WIDs18a6cIiCxeA"))
         assertEquals(false, ExternalDiscoveryApi.isYtmArtistBrowseId("mb:056e4f3e-d505-4dad-8ec1-d04f521cbb56"))
         assertEquals(false, ExternalDiscoveryApi.isYtmArtistBrowseId("itunes:artist:Daft Punk"))
         assertTrue(ExternalDiscoveryApi.isYtmAlbumBrowseId("MPREb_abc123"))
         assertEquals(false, ExternalDiscoveryApi.isYtmAlbumBrowseId("mb:album123"))
-        assertEquals(null, ExternalDiscoveryApi.parseYtmArtistPage("{}", "UCbad", fallbackName = "Daft Punk"))
+        assertNull(ExternalDiscoveryApi.parseEngineYtmArtistPage(JSONObject(), "UCbad", fallbackName = ""))
+        val fallback = ExternalDiscoveryApi.parseEngineYtmArtistPage(JSONObject(), "UCbad", fallbackName = "Daft Punk")
+        assertEquals("Daft Punk", fallback?.name)
+        assertEquals("UCbad", fallback?.browseId)
     }
 
     @Test
-    fun parsesYouTubeMusicRadioNextAndCleansTitlesAndThumbs() {
-        val radioJson = JSONObject().put(
-            "contents",
-            JSONArray()
-                .put(
-                    JSONObject().put(
-                        "playlistPanelVideoRenderer",
-                        JSONObject()
-                            .put("videoId", "ylXk1LBvIqU")
-                            .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "So What (Official Audio)"))))
-                            .put("shortBylineText", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Miles Davis - Topic"))))
-                            .put("lengthText", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "9:24"))))
-                            .put(
-                                "thumbnail",
-                                JSONObject().put(
-                                    "thumbnails",
-                                    JSONArray().put(JSONObject().put("url", "https://lh3.googleusercontent.com/abc=w60-h60-l90-rj")),
-                                ),
-                            ),
-                    ),
-                )
-                .put(
-                    JSONObject().put(
-                        "playlistPanelVideoRenderer",
-                        JSONObject()
-                            .put("videoId", "-488UORrfJ0")
-                            .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "All Blues (Official Audio)"))))
-                            .put("shortBylineText", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Miles Davis"))))
-                            .put("lengthText", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "11:34"))))
-                            .put(
-                                "thumbnail",
-                                JSONObject().put(
-                                    "thumbnails",
-                                    JSONArray().put(JSONObject().put("url", "https://lh3.googleusercontent.com/def=w120-h120-l90-rj")),
-                                ),
-                            ),
-                    ),
-                )
-                .put(
-                    JSONObject().put(
-                        "playlistPanelVideoRenderer",
-                        JSONObject()
-                            .put("videoId", "shortBumper")
-                            .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Intro"))))
-                            .put("shortBylineText", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Artist"))))
-                            .put("lengthText", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "0:15")))),
-                    ),
-                ),
-        ).toString()
-
-        val tracks = ExternalDiscoveryApi.parseYouTubeRadioNext(radioJson, excludeVideoIds = setOf("ylXk1LBvIqU"))
-        assertEquals(1, tracks.size)
-        assertEquals("-488UORrfJ0", tracks[0].videoId)
-        assertEquals("All Blues", tracks[0].title)
-        assertEquals("Miles Davis", tracks[0].artist)
-        assertEquals(694, tracks[0].durationSecs)
-        assertEquals("https://lh3.googleusercontent.com/def=w544-h544-l90-rj", tracks[0].artUrl)
-    }
-
-    @Test
-    fun parsesYtmSearchArtistPageAndAlbumPage() {
-        val searchJson = JSONObject().put(
-            "contents",
-            JSONArray()
-                .put(
-                    JSONObject().put(
-                        "musicCardShelfRenderer",
-                        JSONObject()
-                            .put(
-                                "title",
-                                JSONObject().put(
-                                    "runs",
-                                    JSONArray().put(
-                                        JSONObject()
-                                            .put("text", "Kendrick Lamar")
-                                            .put(
-                                                "navigationEndpoint",
-                                                JSONObject().put(
-                                                    "browseEndpoint",
-                                                    JSONObject()
-                                                        .put("browseId", "UCprAFmT0C6O4X0ToEXpeFTQ")
-                                                        .put(
-                                                            "browseEndpointContextSupportedConfigs",
-                                                            JSONObject().put(
-                                                                "browseEndpointContextMusicConfig",
-                                                                JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ARTIST"),
-                                                            ),
-                                                        ),
-                                                ),
-                                            ),
-                                    ),
-                                ),
-                            )
-                            .put("subtitle", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Artist • 147M monthly audience")))),
-                    ),
-                )
-                .put(
-                    JSONObject().put(
-                        "musicResponsiveListItemRenderer",
-                        JSONObject()
-                            .put("playlistItemData", JSONObject().put("videoId", "phLb_SoPBlA"))
-                            .put(
-                                "flexColumns",
-                                JSONArray()
-                                    .put(
-                                        JSONObject().put(
-                                            "musicResponsiveListItemFlexColumnRenderer",
-                                            JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Not Like Us")))),
-                                        ),
-                                    )
-                                    .put(
-                                        JSONObject().put(
-                                            "musicResponsiveListItemFlexColumnRenderer",
-                                            JSONObject().put(
-                                                "text",
-                                                JSONObject().put(
-                                                    "runs",
-                                                    JSONArray()
-                                                        .put(JSONObject().put("text", "Song"))
-                                                        .put(JSONObject().put("text", " • "))
-                                                        .put(JSONObject().put("text", "Kendrick Lamar"))
-                                                        .put(JSONObject().put("text", " • "))
-                                                        .put(JSONObject().put("text", "4:35")),
-                                                ),
-                                            ),
-                                        ),
-                                    ),
-                            ),
-                    ),
-                )
-                .put(
-                    JSONObject().put(
-                        "musicResponsiveListItemRenderer",
-                        JSONObject()
-                            .put(
-                                "navigationEndpoint",
-                                JSONObject().put(
-                                    "browseEndpoint",
-                                    JSONObject()
-                                        .put("browseId", "MPREb_wCND3crJyDP")
-                                        .put(
-                                            "browseEndpointContextSupportedConfigs",
-                                            JSONObject().put(
-                                                "browseEndpointContextMusicConfig",
-                                                JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ALBUM"),
-                                            ),
-                                        ),
-                                ),
-                            )
-                            .put(
-                                "flexColumns",
-                                JSONArray()
-                                    .put(
-                                        JSONObject().put(
-                                            "musicResponsiveListItemFlexColumnRenderer",
-                                            JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "GNX")))),
-                                        ),
-                                    )
-                                    .put(
-                                        JSONObject().put(
-                                            "musicResponsiveListItemFlexColumnRenderer",
-                                            JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Album • Kendrick Lamar • 2024")))),
-                                        ),
-                                    ),
-                            ),
-                    ),
-                ),
-        ).toString()
-
-        val search = ExternalDiscoveryApi.parseYtmSearch(searchJson, "Kendrick Lamar")
-        assertEquals(1, search.artists.size)
-        assertEquals("UCprAFmT0C6O4X0ToEXpeFTQ", search.artists[0].browseId)
-        assertEquals("Kendrick Lamar", search.artists[0].name)
-        assertEquals(1, search.songs.size)
-        assertEquals("phLb_SoPBlA", search.songs[0].videoId)
-        assertEquals("Not Like Us", search.songs[0].title)
-        assertEquals("4:35", search.songs[0].durationText)
-        assertEquals(1, search.albums.size)
-        assertEquals("MPREb_wCND3crJyDP", search.albums[0].browseId)
-        assertEquals("GNX", search.albums[0].title)
-        assertEquals("2024", search.albums[0].year)
-
-        val albumJson = JSONObject()
-            .put(
-                "header",
-                JSONObject().put(
-                    "musicResponsiveHeaderRenderer",
-                    JSONObject()
-                        .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "GNX"))))
-                        .put("subtitle", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Album • 2024"))))
-                        .put("straplineTextOne", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Kendrick Lamar")))),
-                ),
-            )
-            .put(
-                "contents",
-                JSONArray().put(
-                    JSONObject().put(
-                        "musicResponsiveListItemRenderer",
-                        JSONObject()
-                            .put("playlistItemData", JSONObject().put("videoId", "YwUQ_5iV9pY"))
-                            .put(
-                                "flexColumns",
-                                JSONArray().put(
-                                    JSONObject().put(
-                                        "musicResponsiveListItemFlexColumnRenderer",
-                                        JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "wacced out murals")))),
-                                    ),
-                                ),
-                            )
-                            .put(
-                                "fixedColumns",
-                                JSONArray().put(
-                                    JSONObject().put(
-                                        "musicResponsiveListItemFixedColumnRenderer",
-                                        JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "5:18")))),
-                                    ),
-                                ),
-                            ),
-                    ),
-                ),
-            )
-            .toString()
-
-        val albumPage = ExternalDiscoveryApi.parseYtmAlbumPage(albumJson, "MPREb_wCND3crJyDP")
-        assertNotNull(albumPage)
-        assertEquals("GNX", albumPage?.title)
-        assertEquals("Kendrick Lamar", albumPage?.artist)
-        assertEquals("2024", albumPage?.year)
-        assertEquals(1, albumPage?.tracks?.size)
-        assertEquals("wacced out murals", albumPage?.tracks?.get(0)?.title)
-        assertEquals("5:18", albumPage?.tracks?.get(0)?.durationText)
-    }
-
-    @Test
-    fun extractsAlbumBrowseIdFromSearchMenuAndInheritsTopResultArtist() {
-        val searchJson = JSONObject().put(
-            "contents",
-            JSONArray().put(
-                JSONObject().put(
-                    "musicCardShelfRenderer",
-                    JSONObject()
-                        .put(
-                            "title",
-                            JSONObject().put(
-                                "runs",
-                                JSONArray().put(
-                                    JSONObject()
-                                        .put("text", "Kendrick Lamar")
-                                        .put(
-                                            "navigationEndpoint",
-                                            JSONObject().put(
-                                                "browseEndpoint",
-                                                JSONObject()
-                                                    .put("browseId", "UCprAFmT0C6O4X0ToEXpeFTQ")
-                                                    .put(
-                                                        "browseEndpointContextSupportedConfigs",
-                                                        JSONObject().put(
-                                                            "browseEndpointContextMusicConfig",
-                                                            JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ARTIST"),
-                                                        ),
-                                                    ),
-                                            ),
-                                        ),
-                                ),
-                            ),
-                        )
-                        .put("subtitle", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Artist"))))
-                        .put(
-                            "contents",
-                            JSONArray().put(
-                                JSONObject().put(
-                                    "musicResponsiveListItemRenderer",
-                                    JSONObject()
-                                        .put("playlistItemData", JSONObject().put("videoId", "AuikIJZpt_8"))
-                                        .put(
-                                            "flexColumns",
-                                            JSONArray()
-                                                .put(
-                                                    JSONObject().put(
-                                                        "musicResponsiveListItemFlexColumnRenderer",
-                                                        JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "m.A.A.d city")))),
-                                                    ),
-                                                )
-                                                .put(
-                                                    JSONObject().put(
-                                                        "musicResponsiveListItemFlexColumnRenderer",
-                                                        JSONObject().put(
-                                                            "text",
-                                                            JSONObject().put(
-                                                                "runs",
-                                                                JSONArray()
-                                                                    .put(JSONObject().put("text", "Song"))
-                                                                    .put(JSONObject().put("text", " • "))
-                                                                    .put(JSONObject().put("text", "5:50")),
-                                                            ),
-                                                        ),
-                                                    ),
-                                                ),
-                                        )
-                                        .put(
-                                            "menu",
-                                            JSONObject().put(
-                                                "menuRenderer",
-                                                JSONObject().put(
-                                                    "items",
-                                                    JSONArray().put(
-                                                        JSONObject().put(
-                                                            "menuNavigationItemRenderer",
-                                                            JSONObject().put(
-                                                                "navigationEndpoint",
-                                                                JSONObject().put(
-                                                                    "browseEndpoint",
-                                                                    JSONObject()
-                                                                        .put("browseId", "MPREb_6OR990vuECL")
-                                                                        .put(
-                                                                            "browseEndpointContextSupportedConfigs",
-                                                                            JSONObject().put(
-                                                                                "browseEndpointContextMusicConfig",
-                                                                                JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ALBUM"),
-                                                                            ),
-                                                                        ),
-                                                                ),
-                                                            ),
-                                                        ),
-                                                    ),
-                                                ),
-                                            ),
-                                        ),
-                                ),
-                            ),
-                        ),
-                ),
+    fun parsesEngineSearchWithArtistSongAlbumAndBrowseLinks() {
+        val search = ExternalDiscoveryApi.parseEngineYtmSearch(
+            JSONObject(
+                """{
+                    "artists":[{"browseId":"UCprAFmT0C6O4X0ToEXpeFTQ","name":"Kendrick Lamar","subscribers":"2.31K subscribers"}],
+                    "songs":[{"videoId":"phLb_SoPBlA","title":"Not Like Us","artist":"Kendrick Lamar",
+                        "albumBrowseId":"MPREb_6OR990vuECL","durationSecs":275}],
+                    "albums":[{"browseId":"MPREb_wCND3crJyDP","title":"GNX","year":"2024"}]
+                }""",
             ),
-        ).toString()
-
-        val result = ExternalDiscoveryApi.parseYtmSearch(searchJson, "Kendrick Lamar")
-        assertEquals(1, result.songs.size)
-        assertEquals("Kendrick Lamar", result.songs[0].artist)
-        assertEquals("MPREb_6OR990vuECL", result.songs[0].albumBrowseId)
-    }
-
-    @Test
-    fun parsesYtmNextTrackMetaWithAlbumYearAndUpsizedArt() {
-        val nextJson = JSONObject().put(
-            "contents",
-            JSONObject().put(
-                "playlistPanelVideoRenderer",
-                JSONObject()
-                    .put("videoId", "9cHbvRUALrc")
-                    .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Pink + White"))))
-                    .put(
-                        "longBylineText",
-                        JSONObject().put(
-                            "runs",
-                            JSONArray()
-                                .put(
-                                    JSONObject()
-                                        .put("text", "Frank Ocean")
-                                        .put(
-                                            "navigationEndpoint",
-                                            JSONObject().put(
-                                                "browseEndpoint",
-                                                JSONObject()
-                                                    .put("browseId", "UCETYiBLjt2v-pcKSgf8pe6g")
-                                                    .put(
-                                                        "browseEndpointContextSupportedConfigs",
-                                                        JSONObject().put(
-                                                            "browseEndpointContextMusicConfig",
-                                                            JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ARTIST"),
-                                                        ),
-                                                    ),
-                                            ),
-                                        ),
-                                )
-                                .put(JSONObject().put("text", " • "))
-                                .put(
-                                    JSONObject()
-                                        .put("text", "Blonde")
-                                        .put(
-                                            "navigationEndpoint",
-                                            JSONObject().put(
-                                                "browseEndpoint",
-                                                JSONObject()
-                                                    .put("browseId", "MPREb_or9GipYFiAw")
-                                                    .put(
-                                                        "browseEndpointContextSupportedConfigs",
-                                                        JSONObject().put(
-                                                            "browseEndpointContextMusicConfig",
-                                                            JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ALBUM"),
-                                                        ),
-                                                    ),
-                                            ),
-                                        ),
-                                )
-                                .put(JSONObject().put("text", " • "))
-                                .put(JSONObject().put("text", "2016")),
-                        ),
-                    )
-                    .put(
-                        "thumbnail",
-                        JSONObject().put(
-                            "thumbnails",
-                            JSONArray().put(
-                                JSONObject().put("url", "https://yt3.googleusercontent.com/abc123=w120-h120-l90-rj"),
-                            ),
-                        ),
-                    ),
-            ),
-        ).toString()
-
-        val meta = ExternalDiscoveryApi.parseYtmNextTrackMeta(nextJson, "9cHbvRUALrc")
-        assertNotNull(meta)
-        assertEquals("Blonde", meta?.album)
-        assertEquals("MPREb_or9GipYFiAw", meta?.albumBrowseId)
-        assertEquals("Frank Ocean", meta?.artist)
-        assertEquals("2016", meta?.year)
-        assertEquals("https://yt3.googleusercontent.com/abc123=w544-h544-l90-rj", meta?.artUrl)
-    }
-
-    @Test
-    fun picksStudioAlbumArtOverWrongSinglesAndRemembersStreamingArt() {
-        val wrongOnly = JSONObject().put(
-            "results",
-            JSONArray()
-                .put(
-                    JSONObject()
-                        .put("collectionName", "Moon River - Single")
-                        .put("artistName", "Frank Ocean")
-                        .put("artworkUrl100", "https://is1-ssl.mzstatic.com/image/thumb/wrong/100x100bb.jpg"),
-                )
-                .put(
-                    JSONObject()
-                        .put("collectionName", "Blonde (Instrumental)")
-                        .put("artistName", "Frank Ocean")
-                        .put("artworkUrl100", "https://is1-ssl.mzstatic.com/image/thumb/inst/100x100bb.jpg"),
-                ),
-        ).toString()
-        // Neither matches the studio album strongly enough, so caller falls back to YTM instead of showing wrong art.
-        assertEquals(null, ExternalDiscoveryApi.pickBestItunesAlbumArt(wrongOnly, "Frank Ocean", "Blonde"))
-
-        val withStudio = JSONObject().put(
-            "results",
-            JSONArray()
-                .put(
-                    JSONObject()
-                        .put("collectionName", "Currents B-Sides & Remixes - EP")
-                        .put("artistName", "Tame Impala")
-                        .put("artworkUrl100", "https://is1-ssl.mzstatic.com/image/thumb/bsides/100x100bb.jpg"),
-                )
-                .put(
-                    JSONObject()
-                        .put("collectionName", "Currents")
-                        .put("artistName", "Tame Impala")
-                        .put("artworkUrl100", "https://is1-ssl.mzstatic.com/image/thumb/currents/100x100bb.jpg"),
-                ),
-        ).toString()
-        assertEquals(
-            "https://is1-ssl.mzstatic.com/image/thumb/currents/600x600bb.jpg",
-            ExternalDiscoveryApi.pickBestItunesAlbumArt(withStudio, "Tame Impala", "Currents"),
+            query = "Kendrick Lamar",
         )
+        val artist = search.artists.single()
+        assertEquals("UCprAFmT0C6O4X0ToEXpeFTQ", artist.browseId)
+        assertEquals("Kendrick Lamar", artist.name)
+        assertEquals("2.31K subscribers", artist.subscribers)
+        val song = search.songs.single()
+        assertEquals("phLb_SoPBlA", song.videoId)
+        assertEquals("Not Like Us", song.title)
+        assertEquals("Kendrick Lamar", song.artist)
+        assertEquals("MPREb_6OR990vuECL", song.albumBrowseId)
+        assertEquals("4:35", song.durationText)
+        val album = search.albums.single()
+        assertEquals("MPREb_wCND3crJyDP", album.browseId)
+        assertEquals("GNX", album.title)
+        assertEquals("2024", album.year)
+    }
 
+    @Test
+    fun remembersStreamingArtForCollaboratorsAndPrimaryArtist() {
         val streamArt = "https://yt3.googleusercontent.com/blonde_cover=w544-h544-l90-rj"
-        ExternalDiscoveryApi.rememberAlbumArtUrl("Frank Ocean & Friends", "Blonde", streamArt)
+        ExternalDiscoveryApi.rememberAlbumArtUrl("Frank Ocean & Friends", "Blonde", streamArt, notifySync = false)
         assertEquals(streamArt, ExternalDiscoveryApi.cachedAlbumArtUrl("Frank Ocean & Friends", "Blonde"))
         assertEquals(streamArt, ExternalDiscoveryApi.cachedAlbumArtUrl("Frank Ocean", "Blonde"))
     }
 
     @Test
-    fun parseItunesTrackAlbumMetaPrefersStudioAlbumOverCompilation() {
-        val body = JSONObject().put(
-            "results",
-            JSONArray()
-                .put(
-                    JSONObject()
-                        .put("artistName", "Serj Tankian")
-                        .put("collectionArtistName", "Various Artists")
-                        .put("collectionName", "X Games: After Party")
-                        .put("trackName", "Empty Walls")
-                        .put("trackCount", 16)
-                        .put("releaseDate", "2008-07-01T07:00:00Z")
-                        .put("artworkUrl100", "https://is1-ssl.mzstatic.com/image/thumb/xgames/100x100bb.jpg"),
-                )
-                .put(
-                    JSONObject()
-                        .put("artistName", "Serj Tankian")
-                        .put("collectionArtistName", "Serj Tankian")
-                        .put("collectionName", "Elect the Dead")
-                        .put("trackName", "Empty Walls")
-                        .put("trackCount", 12)
-                        .put("releaseDate", "2007-10-23T07:00:00Z")
-                        .put("artworkUrl100", "https://is1-ssl.mzstatic.com/image/thumb/elect/100x100bb.jpg"),
-                ),
-        ).toString()
-
-        val meta = ExternalDiscoveryApi.parseItunesTrackAlbumMeta(body, "Serj Tankian", "Empty Walls")
-        assertEquals("Elect the Dead", meta?.album)
-        assertEquals("2007", meta?.year)
-        assertEquals("https://is1-ssl.mzstatic.com/image/thumb/elect/600x600bb.jpg", meta?.artUrl)
-    }
-
-    @Test
-    fun parseMusicBrainzAndDeezerReturnCanonicalStudioAlbumIds() {
-        val mbBody = JSONObject().put(
-            "recordings",
-            JSONArray().put(
-                JSONObject()
-                    .put("score", 100)
-                    .put("title", "Empty Walls")
-                    .put("first-release-date", "2007-10-23")
-                    .put("artist-credit", JSONArray().put(JSONObject().put("name", "Serj Tankian")))
+    fun parsesEngineRadioYtmArtistAlbumAndTrackMetaPayloads() {
+        val radioTracks = ExternalDiscoveryApi.parseEngineRadioTracks(
+            JSONObject().put(
+                "tracks",
+                JSONArray()
+                    .put(JSONObject().put("videoId", "ylXk1LBvIqU").put("title", "So What").put("artist", "Miles Davis").put("durationSecs", 564))
                     .put(
-                        "releases",
-                        JSONArray()
-                            .put(
-                                JSONObject()
-                                    .put("id", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-                                    .put("title", "X Games: After Party")
-                                    .put("status", "Official")
-                                    .put("date", "2008-07-01")
-                                    .put(
-                                        "release-group",
-                                        JSONObject()
-                                            .put("id", "99999999-8888-7777-6666-555555555555")
-                                            .put("primary-type", "Album")
-                                            .put("secondary-types", JSONArray().put("Compilation")),
-                                    ),
-                            )
-                            .put(
-                                JSONObject()
-                                    .put("id", "5a2b3c4d-1111-2222-3333-444455556666")
-                                    .put("title", "Elect the Dead")
-                                    .put("status", "Official")
-                                    .put("date", "2007-10-23")
-                                    .put(
-                                        "release-group",
-                                        JSONObject()
-                                            .put("id", "12345678-aaaa-bbbb-cccc-1234567890ab")
-                                            .put("primary-type", "Album"),
-                                    ),
-                            ),
+                        JSONObject()
+                            .put("videoId", "-488UORrfJ0")
+                            .put("title", "All Blues")
+                            .put("artist", "Miles Davis")
+                            .put("album", "Kind of Blue")
+                            .put("durationSecs", 694)
+                            .put("artUrl", "https://lh3.googleusercontent.com/def=w544-h544-l90-rj"),
                     ),
             ),
-        ).toString()
-
-        val mbMeta = ExternalDiscoveryApi.parseMusicBrainzTrackAlbumMeta(mbBody, "Serj Tankian", "Empty Walls")
-        assertEquals("Elect the Dead", mbMeta?.album)
-        assertEquals("2007", mbMeta?.year)
-        assertEquals("5a2b3c4d111122223333444455556666", mbMeta?.mbid)
-        assertEquals(
-            "https://coverartarchive.org/release-group/12345678-aaaa-bbbb-cccc-1234567890ab/front-500",
-            mbMeta?.artUrl,
+            excludeVideoIds = setOf("ylXk1LBvIqU"),
         )
+        assertEquals(1, radioTracks.size)
+        assertEquals("-488UORrfJ0", radioTracks[0].videoId)
+        assertEquals("All Blues", radioTracks[0].title)
+        assertEquals("Miles Davis", radioTracks[0].artist)
+        assertEquals(694, radioTracks[0].durationSecs)
+        assertEquals("https://lh3.googleusercontent.com/def=w544-h544-l90-rj", radioTracks[0].artUrl)
 
-        val dzBody = JSONObject().put(
-            "data",
-            JSONArray().put(
-                JSONObject()
-                    .put("title", "Empty Walls")
-                    .put("artist", JSONObject().put("name", "Serj Tankian"))
-                    .put(
-                        "album",
-                        JSONObject()
-                            .put("id", 344309437L)
-                            .put("title", "Elect the Dead")
-                            .put("cover_big", "https://cdn-images.dzcdn.net/images/cover/d43943b9f22dea62278c06d0cea64763/500x500-000000-80-0-0.jpg"),
-                    ),
-            ),
-        ).toString()
-        val dzMeta = ExternalDiscoveryApi.parseDeezerTrackAlbumMeta(dzBody, "Serj Tankian", "Empty Walls")
-        assertEquals("Elect the Dead", dzMeta?.album)
-        assertEquals("344309437", dzMeta?.dzAlbum)
-    }
-
-    @Test
-    fun parseYtmSearchExcludesNonSongVideosAndPodcastsAndMergesFilteredResults() {
-        fun watchEndpoint(videoId: String, musicVideoType: String?): JSONObject {
-            val watch = JSONObject().put("videoId", videoId)
-            if (musicVideoType != null) {
-                watch.put(
-                    "watchEndpointMusicSupportedConfigs",
-                    JSONObject().put(
-                        "watchEndpointMusicConfig",
-                        JSONObject().put("musicVideoType", musicVideoType),
-                    ),
-                )
-            }
-            return JSONObject().put("watchEndpoint", watch)
-        }
-
-        fun songOrVideoRow(videoId: String, title: String, subtitle: String, musicVideoType: String?): JSONObject {
-            val row = JSONObject()
-                .put("playlistItemData", JSONObject().put("videoId", videoId))
+        val artistPage = ExternalDiscoveryApi.parseEngineYtmArtistPage(
+            JSONObject()
+                .put("browseId", "UCA2FXEWJelEn11VtIVlpnJA")
+                .put("name", "Delete")
+                .put("monthlyListeners", "250K monthly listeners")
+                .put("songsBrowseId", "VLOLAK5uy_allDeleteSongs")
+                .put("songsBrowseParams", "ggMCCAI%3D")
+                .put("singlesBrowseId", "MPADUCA2FXEWJelEn11VtIVlpnJA")
+                .put("singlesBrowseParams", "ggMHegUIAhoBAg%3D%3D")
+                .put("radioPlaylistId", "RDEMpzh2RtUJWCF1EvTbxYyw7g")
+                .put("radioParams", "wAEB")
+                .put("radioVideoId", "xEI6RXTj1Lc")
                 .put(
-                    "flexColumns",
-                    JSONArray()
-                        .put(
-                            JSONObject().put(
-                                "musicResponsiveListItemFlexColumnRenderer",
-                                JSONObject().put(
-                                    "text",
-                                    JSONObject().put(
-                                        "runs",
-                                        JSONArray().put(
-                                            JSONObject()
-                                                .put("text", title)
-                                                .put("navigationEndpoint", watchEndpoint(videoId, musicVideoType)),
-                                        ),
-                                    ),
-                                ),
-                            ),
-                        )
-                        .put(
-                            JSONObject().put(
-                                "musicResponsiveListItemFlexColumnRenderer",
-                                JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", subtitle)))),
-                            ),
-                        ),
-                )
-            return JSONObject().put("musicResponsiveListItemRenderer", row)
-        }
-
-        val topBody = JSONObject().put(
-            "contents",
-            JSONArray()
-                .put(
-                    JSONObject().put(
-                        "musicCardShelfRenderer",
+                    "topSongs",
+                    JSONArray().put(
                         JSONObject()
-                            .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Delete"))))
-                            .put("subtitle", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Artist • 2.31K subscribers"))))
-                            .put(
-                                "onTap",
-                                JSONObject().put(
-                                    "browseEndpoint",
-                                    JSONObject()
-                                        .put("browseId", "UCA2FXEWJelEn11VtIVlpnJA")
-                                        .put(
-                                            "browseEndpointContextSupportedConfigs",
-                                            JSONObject().put(
-                                                "browseEndpointContextMusicConfig",
-                                                JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ARTIST"),
-                                            ),
-                                        ),
-                                ),
-                            ),
-                    ),
-                )
-                .put(songOrVideoRow("atvSong0001", "Payback", "Song • Delete • 4:02", "MUSIC_VIDEO_TYPE_ATV"))
-                .put(songOrVideoRow("ugcClip0002", "Delete Lawz Viral Clip", "Video • Random Channel • 1.2M views • 12:30", "MUSIC_VIDEO_TYPE_UGC"))
-                .put(songOrVideoRow("omvClip0003", "Delete Behind The Scenes", "Video • Vlog Channel • 400K views • 8:15", "MUSIC_VIDEO_TYPE_OMV"))
-                .put(songOrVideoRow("podClip0004", "I Deleted Social Media", "Episode • Podcast Show • 45:00", "MUSIC_VIDEO_TYPE_PODCAST_EPISODE"))
-                .put(songOrVideoRow("vidText0005", "Normal YouTube Video", "Video • Creator • 500K views • 10:11", null)),
-        ).toString()
-
-        val topParsed = ExternalDiscoveryApi.parseYtmSearch(topBody, "delete")
-        assertEquals(listOf("UCA2FXEWJelEn11VtIVlpnJA"), topParsed.artists.map { it.browseId })
-        assertEquals("2.31K subscribers", topParsed.artists[0].subscribers)
-        assertEquals(listOf("atvSong0001"), topParsed.songs.map { it.videoId })
-
-        val songsBody = JSONObject().put(
-            "contents",
-            JSONArray().put(songOrVideoRow("atvSong0002", "Formula", "Song • Delete • 3:48", "MUSIC_VIDEO_TYPE_ATV")),
-        ).toString()
-
-        val artistsBody = JSONObject().put(
-            "contents",
-            JSONArray()
-                .put(
-                    JSONObject().put(
-                        "musicResponsiveListItemRenderer",
-                        JSONObject()
-                            .put(
-                                "navigationEndpoint",
-                                JSONObject().put(
-                                    "browseEndpoint",
-                                    JSONObject()
-                                        .put("browseId", "UCA2FXEWJelEn11VtIVlpnJA")
-                                        .put(
-                                            "browseEndpointContextSupportedConfigs",
-                                            JSONObject().put(
-                                                "browseEndpointContextMusicConfig",
-                                                JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ARTIST"),
-                                            ),
-                                        ),
-                                ),
-                            )
-                            .put(
-                                "flexColumns",
-                                JSONArray()
-                                    .put(
-                                        JSONObject().put(
-                                            "musicResponsiveListItemFlexColumnRenderer",
-                                            JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Delete")))),
-                                        ),
-                                    )
-                                    .put(
-                                        JSONObject().put(
-                                            "musicResponsiveListItemFlexColumnRenderer",
-                                            JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Artist • 2.31K subscribers")))),
-                                        ),
-                                    ),
-                            ),
-                    ),
-                )
-                .put(
-                    JSONObject().put(
-                        "musicResponsiveListItemRenderer",
-                        JSONObject()
-                            .put(
-                                "navigationEndpoint",
-                                JSONObject().put(
-                                    "browseEndpoint",
-                                    JSONObject()
-                                        .put("browseId", "UCdeleteVip000000000001")
-                                        .put(
-                                            "browseEndpointContextSupportedConfigs",
-                                            JSONObject().put(
-                                                "browseEndpointContextMusicConfig",
-                                                JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ARTIST"),
-                                            ),
-                                        ),
-                                ),
-                            )
-                            .put(
-                                "flexColumns",
-                                JSONArray()
-                                    .put(
-                                        JSONObject().put(
-                                            "musicResponsiveListItemFlexColumnRenderer",
-                                            JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Delete VIP")))),
-                                        ),
-                                    )
-                                    .put(
-                                        JSONObject().put(
-                                            "musicResponsiveListItemFlexColumnRenderer",
-                                            JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Artist • 1.2K subscribers")))),
-                                        ),
-                                    ),
-                            ),
+                            .put("videoId", "xEI6RXTj1Lc")
+                            .put("title", "Disco Weapon")
+                            .put("artist", "Delete")
+                            .put("durationSecs", 220),
                     ),
                 ),
-        ).toString()
+            fallbackBrowseId = "UCA2FXEWJelEn11VtIVlpnJA",
+        )
+        assertNotNull(artistPage)
+        assertEquals("VLOLAK5uy_allDeleteSongs", artistPage?.songsBrowseId)
+        assertEquals("ggMCCAI%3D", artistPage?.songsBrowseParams)
+        assertEquals("MPADUCA2FXEWJelEn11VtIVlpnJA", artistPage?.singlesBrowseId)
+        assertEquals("ggMHegUIAhoBAg%3D%3D", artistPage?.singlesBrowseParams)
+        assertEquals("wAEB", artistPage?.radioParams)
+        assertEquals("xEI6RXTj1Lc", artistPage?.radioVideoId)
+        assertEquals("Disco Weapon", artistPage?.topSongs?.singleOrNull()?.title)
+        assertEquals("RDEMpzh2RtUJWCF1EvTbxYyw7g", artistPage?.radioPlaylistId)
+        assertEquals("xEI6RXTj1Lc", artistPage?.topSongs?.singleOrNull()?.videoId)
+        assertEquals("3:40", artistPage?.topSongs?.singleOrNull()?.durationText)
 
-        val merged = ExternalDiscoveryApi.mergeYtmSearchResponses("delete", topBody, songsBody, artistsBody)
-        assertEquals(listOf("UCA2FXEWJelEn11VtIVlpnJA", "UCdeleteVip000000000001"), merged.artists.map { it.browseId })
-        assertEquals(listOf("atvSong0002", "atvSong0001"), merged.songs.map { it.videoId })
+        val albumPage = ExternalDiscoveryApi.parseEngineYtmAlbumPage(
+            JSONObject()
+                .put("browseId", "MPREb_inrainbows")
+                .put("title", "In Rainbows")
+                .put("artist", "Radiohead")
+                .put("artistBrowseId", "UCartist123")
+                .put("year", "2007")
+                .put("tracks", JSONArray().put(JSONObject().put("videoId", "AbCdEf12345").put("title", "Nude").put("durationSecs", 255))),
+            fallbackBrowseId = "MPREb_inrainbows",
+        )
+        assertNotNull(albumPage)
+        assertEquals("In Rainbows", albumPage?.title)
+        assertEquals("Radiohead", albumPage?.artist)
+        assertEquals(1, albumPage?.tracks?.size)
+        assertEquals("4:15", albumPage?.tracks?.singleOrNull()?.durationText)
+        assertEquals("2007", albumPage?.year)
+        assertEquals("Nude", albumPage?.tracks?.singleOrNull()?.title)
+
+        val trackMeta = ExternalDiscoveryApi.parseEngineTrackAlbumMeta(
+            JSONObject()
+                .put("album", "Toxicity")
+                .put("albumBrowseId", "MPREb_toxicity")
+                .put("artist", "System of a Down")
+                .put("year", "2001")
+                .put("artUrl", "https://e-cdns-images.dzcdn.net/images/cover/tox/500x500.jpg")
+                .put("trackNumber", 6)
+                .put("mbid", "rg-123")
+                .put("dzAlbum", "888"),
+        )
+        assertNotNull(trackMeta)
+        assertEquals("Toxicity", trackMeta?.album)
+        assertEquals("MPREb_toxicity", trackMeta?.albumBrowseId)
+        assertEquals("System of a Down", trackMeta?.artist)
+        assertEquals("2001", trackMeta?.year)
+        assertEquals("https://e-cdns-images.dzcdn.net/images/cover/tox/500x500.jpg", trackMeta?.artUrl)
+        assertEquals(6, trackMeta?.trackNumber)
+        assertEquals("rg-123", trackMeta?.mbid)
+        assertEquals("888", trackMeta?.dzAlbum)
+        ExternalDiscoveryApi.rememberAlbumArtUrl("System of a Down", "Toxicity", trackMeta!!.artUrl, notifySync = false)
+        assertEquals(trackMeta.artUrl, ExternalDiscoveryApi.cachedAlbumArtUrl("System of a Down", "Toxicity"))
     }
 
     @Test
     fun pickSpellingCorrectionDoesNotRewriteRecognizedExactQueriesLikeDelete() {
         val deleteSuggestions = listOf(
             "deleted",
-            "deleted version",
             "delete",
             "delete ninajirachi",
             "delete ya djo",
@@ -1341,233 +724,195 @@ class ExternalDiscoveryApiTest {
     }
 
     @Test
-    fun parseYtmArtistPageExtractsFullDiscographyEndpointsAndParsesSongsAndReleases() {
-        val artistBody = JSONObject()
-            .put(
-                "header",
-                JSONObject().put(
-                    "musicImmersiveHeaderRenderer",
-                    JSONObject()
-                        .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Delete"))))
-                        .put(
-                            "startRadioButton",
-                            JSONObject().put(
-                                "buttonRenderer",
-                                JSONObject().put(
-                                    "navigationEndpoint",
-                                    JSONObject().put(
-                                        "watchEndpoint",
-                                        JSONObject()
-                                            .put("videoId", "xEI6RXTj1Lc")
-                                            .put("playlistId", "RDEMpzh2RtUJWCF1EvTbxYyw7g")
-                                            .put("params", "wAEB"),
-                                    ),
+    fun routesAllDiscoveryArtMusicSpellingAndCatalogCallsThroughEngineWithZeroClearnet() = runBlocking {
+        val seenPaths = CopyOnWriteArrayList<String>()
+        val running = AtomicBoolean(true)
+        val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val acceptThread = Thread {
+            while (running.get()) {
+                val client = runCatching { server.accept() }.getOrNull() ?: break
+                Thread {
+                    client.use { sock ->
+                        sock.soTimeout = 3_000
+                        val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+                        val reqLine = reader.readLine() ?: return@use
+                        var contentLength = 0
+                        while (true) {
+                            val line = reader.readLine()
+                            if (line.isNullOrEmpty()) break
+                            if (line.startsWith("Content-Length:", ignoreCase = true)) {
+                                contentLength = line.substringAfter(':').trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        if (contentLength > 0) {
+                            val chars = CharArray(contentLength)
+                            var read = 0
+                            while (read < contentLength) {
+                                val n = reader.read(chars, read, contentLength - read)
+                                if (n <= 0) break
+                                read += n
+                            }
+                        }
+                        val target = reqLine.split(' ').getOrNull(1).orEmpty()
+                        val path = target.substringBefore('?')
+                        val query = target.substringAfter('?', "")
+                        seenPaths.add("$path?$query")
+                        val (code, body) = when {
+                            path == "/v1/catalog/browse" -> 200 to JSONObject().put(
+                                "items",
+                                JSONArray().put(
+                                    JSONObject()
+                                        .put("imdbId", "tt1375666")
+                                        .put("type", "movie")
+                                        .put("title", "Inception")
+                                        .put("year", 2010)
+                                        .put("rating", "8.8")
+                                        .put("runtime", "148 min")
+                                        .put("genres", JSONArray().put("Sci-Fi")),
                                 ),
-                            ),
-                        ),
-                ),
-            )
-            .put(
-                "contents",
-                JSONArray()
-                    .put(
-                        JSONObject().put(
-                            "musicShelfRenderer",
-                            JSONObject()
-                                .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Top songs"))))
-                                .put(
-                                    "bottomEndpoint",
-                                    JSONObject().put(
-                                        "browseEndpoint",
-                                        JSONObject()
-                                            .put("browseId", "VLOLAK5uy_allDeleteSongs")
-                                            .put("params", "ggMCCAI%3D"),
-                                    ),
-                                )
-                                .put("contents", JSONArray()),
-                        ),
-                    )
-                    .put(
-                        JSONObject().put(
-                            "musicCarouselShelfRenderer",
-                            JSONObject()
-                                .put(
-                                    "header",
-                                    JSONObject().put(
-                                        "musicCarouselShelfBasicHeaderRenderer",
-                                        JSONObject()
-                                            .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Singles & EPs"))))
-                                            .put(
-                                                "moreContentButton",
-                                                JSONObject().put(
-                                                    "buttonRenderer",
-                                                    JSONObject().put(
-                                                        "navigationEndpoint",
-                                                        JSONObject().put(
-                                                            "browseEndpoint",
-                                                            JSONObject()
-                                                                .put("browseId", "MPADUCA2FXEWJelEn11VtIVlpnJA")
-                                                                .put("params", "ggMHegUIAhoBAg%3D%3D"),
-                                                        ),
-                                                    ),
-                                                ),
-                                            ),
-                                    ),
-                                )
-                                .put("contents", JSONArray()),
-                        ),
-                    ),
-            )
-            .toString()
-
-        val artistPage = ExternalDiscoveryApi.parseYtmArtistPage(artistBody, "UCA2FXEWJelEn11VtIVlpnJA")
-        assertNotNull(artistPage)
-        assertEquals("VLOLAK5uy_allDeleteSongs", artistPage?.songsBrowseId)
-        assertEquals("ggMCCAI%3D", artistPage?.songsBrowseParams)
-        assertEquals("MPADUCA2FXEWJelEn11VtIVlpnJA", artistPage?.singlesBrowseId)
-        assertEquals("ggMHegUIAhoBAg%3D%3D", artistPage?.singlesBrowseParams)
-        assertEquals("RDEMpzh2RtUJWCF1EvTbxYyw7g", artistPage?.radioPlaylistId)
-        assertEquals("wAEB", artistPage?.radioParams)
-        assertEquals("xEI6RXTj1Lc", artistPage?.radioVideoId)
-
-        val songsPageBody = JSONObject()
-            .put(
-                "contents",
-                JSONArray()
-                    .put(
-                        JSONObject().put(
-                            "musicResponsiveListItemRenderer",
-                            JSONObject()
-                                .put("playlistItemData", JSONObject().put("videoId", "xEI6RXTj1Lc"))
-                                .put(
-                                    "flexColumns",
-                                    JSONArray()
-                                        .put(
-                                            JSONObject().put(
-                                                "musicResponsiveListItemFlexColumnRenderer",
-                                                JSONObject().put(
-                                                    "text",
-                                                    JSONObject().put(
-                                                        "runs",
-                                                        JSONArray().put(
-                                                            JSONObject()
-                                                                .put("text", "Disco Weapon")
-                                                                .put(
-                                                                    "navigationEndpoint",
-                                                                    JSONObject().put(
-                                                                        "watchEndpoint",
-                                                                        JSONObject()
-                                                                            .put("videoId", "xEI6RXTj1Lc")
-                                                                            .put(
-                                                                                "watchEndpointMusicSupportedConfigs",
-                                                                                JSONObject().put(
-                                                                                    "watchEndpointMusicConfig",
-                                                                                    JSONObject().put("musicVideoType", "MUSIC_VIDEO_TYPE_ATV"),
-                                                                                ),
-                                                                            ),
-                                                                    ),
-                                                                ),
-                                                        ),
-                                                    ),
-                                                ),
-                                            ),
-                                        )
-                                        .put(
-                                            JSONObject().put(
-                                                "musicResponsiveListItemFlexColumnRenderer",
-                                                JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Delete • 3:40")))),
-                                            ),
-                                        ),
+                            ).toString()
+                            path == "/v1/catalog/title/tt1375666" -> 200 to JSONObject()
+                                .put("imdbId", "tt1375666")
+                                .put("type", "movie")
+                                .put("title", "Inception")
+                                .put("year", 2010)
+                                .put("rating", "8.8")
+                                .put("runtime", "148 min")
+                                .put("cast", JSONArray().put("Leonardo DiCaprio"))
+                                .toString()
+                            path == "/v1/discover/browse" -> 200 to JSONObject().put(
+                                "items",
+                                JSONArray().put(
+                                    JSONObject()
+                                        .put("id", "youtube:dQw4w9WgXcQ")
+                                        .put("source", "youtube")
+                                        .put("itemId", "dQw4w9WgXcQ")
+                                        .put("title", "Engine Video")
+                                        .put("creatorName", "Veritasium")
+                                        .put("url", "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+                                        .put("duration", 605),
                                 ),
-                        ),
-                    )
-                    .put(
-                        JSONObject().put(
-                            "musicResponsiveListItemRenderer",
-                            JSONObject()
-                                .put("playlistItemData", JSONObject().put("videoId", "ugcVideo999"))
-                                .put(
-                                    "flexColumns",
-                                    JSONArray()
-                                        .put(
-                                            JSONObject().put(
-                                                "musicResponsiveListItemFlexColumnRenderer",
-                                                JSONObject().put(
-                                                    "text",
-                                                    JSONObject().put(
-                                                        "runs",
-                                                        JSONArray().put(
-                                                            JSONObject()
-                                                                .put("text", "Random Vlog")
-                                                                .put(
-                                                                    "navigationEndpoint",
-                                                                    JSONObject().put(
-                                                                        "watchEndpoint",
-                                                                        JSONObject()
-                                                                            .put("videoId", "ugcVideo999")
-                                                                            .put(
-                                                                                "watchEndpointMusicSupportedConfigs",
-                                                                                JSONObject().put(
-                                                                                    "watchEndpointMusicConfig",
-                                                                                    JSONObject().put("musicVideoType", "MUSIC_VIDEO_TYPE_UGC"),
-                                                                                ),
-                                                                            ),
-                                                                    ),
-                                                                ),
-                                                        ),
-                                                    ),
-                                                ),
-                                            ),
-                                        )
-                                        .put(
-                                            JSONObject().put(
-                                                "musicResponsiveListItemFlexColumnRenderer",
-                                                JSONObject().put("text", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Video • 10K views")))),
-                                            ),
-                                        ),
+                            ).toString()
+                            path == "/v1/discover/creators/search" -> 200 to JSONObject().put(
+                                "results",
+                                JSONArray().put(
+                                    JSONObject()
+                                        .put("id", "youtube:UC123")
+                                        .put("source", "youtube")
+                                        .put("name", "Veritasium")
+                                        .put("handle", "@veritasium")
+                                        .put("subscribers", "16M subscribers")
+                                        .put("url", "https://www.youtube.com/@veritasium")
+                                        .put("avatarUrl", "https://yt3.ggpht.com/avatar.jpg"),
                                 ),
-                        ),
-                    ),
+                            ).toString()
+                            path == "/v1/discover/spelling" -> 200 to JSONObject()
+                                .put("query", "interstelar")
+                                .put("corrected", "interstellar")
+                                .put("suggestions", JSONArray().put("interstellar").put("interstellar trailer"))
+                                .toString()
+                            path == "/v1/discover/album-art" -> 200 to JSONObject()
+                                .put("artUrl", "https://is1-ssl.mzstatic.com/image/thumb/inrainbows/600x600bb.jpg")
+                                .put("coverUrls", JSONArray().put("https://is1-ssl.mzstatic.com/image/thumb/inrainbows/600x600bb.jpg"))
+                                .toString()
+                            path == "/v1/discover/music" -> 200 to JSONObject()
+                                .put("mood", "featured")
+                                .put("query", "radiohead")
+                                .put("artists", JSONArray().put(JSONObject().put("browseId", "UCradiohead").put("name", "Radiohead")))
+                                .put("songs", JSONArray().put(JSONObject().put("id", "AbCdEf12345").put("videoId", "AbCdEf12345").put("title", "Nude").put("artist", "Radiohead").put("durationSecs", 255)))
+                                .put("albums", JSONArray().put(JSONObject().put("browseId", "MPREb_inrainbows").put("title", "In Rainbows").put("artist", "Radiohead").put("year", "2007")))
+                                .toString()
+                            path == "/v1/discover/music/artist" && query.contains("section=songs") -> 200 to JSONObject()
+                                .put("songs", JSONArray().put(JSONObject().put("videoId", "AbCdEf12345").put("title", "Nude").put("durationSecs", 255)))
+                                .toString()
+                            path == "/v1/discover/music/artist" && query.contains("section=releases") -> 200 to JSONObject()
+                                .put("releases", JSONArray().put(JSONObject().put("browseId", "MPREb_inrainbows").put("title", "In Rainbows").put("year", "2007")))
+                                .toString()
+                            path == "/v1/discover/music/artist" -> 200 to JSONObject()
+                                .put("browseId", "UCradiohead")
+                                .put("name", "Radiohead")
+                                .put("radioPlaylistId", "RDEM123")
+                                .toString()
+                            path == "/v1/discover/music/album" -> 200 to JSONObject()
+                                .put("browseId", "MPREb_inrainbows")
+                                .put("title", "In Rainbows")
+                                .put("artist", "Radiohead")
+                                .put("tracks", JSONArray().put(JSONObject().put("videoId", "AbCdEf12345").put("title", "Nude").put("durationSecs", 255)))
+                                .toString()
+                            path == "/v1/discover/music/radio" -> 200 to JSONObject()
+                                .put("tracks", JSONArray().put(JSONObject().put("videoId", "ZyXwVu98765").put("title", "Reckoner").put("artist", "Radiohead").put("durationSecs", 290)))
+                                .toString()
+                            path == "/v1/discover/music/track-meta" -> 200 to JSONObject()
+                                .put("album", "In Rainbows")
+                                .put("artist", "Radiohead")
+                                .put("year", "2007")
+                                .put("artUrl", "https://is1-ssl.mzstatic.com/image/thumb/inrainbows/600x600bb.jpg")
+                                .put("dzAlbum", "888")
+                                .toString()
+                            else -> 404 to """{"error":"not found"}"""
+                        }
+                        val bytes = body.toByteArray(Charsets.UTF_8)
+                        val hdr = "HTTP/1.1 $code OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                        sock.getOutputStream().apply {
+                            write(hdr.toByteArray(Charsets.UTF_8))
+                            write(bytes)
+                            flush()
+                        }
+                    }
+                }.start()
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        val clearnetHits = AtomicInteger(0)
+        try {
+            ExternalDiscoveryApi.clearnetRequestHook = { clearnetHits.incrementAndGet() }
+            ExternalDiscoveryApi.configureLocalMeta("http://127.0.0.1:${server.localPort}", failClosed = false)
+
+            assertEquals("tt1375666", ExternalDiscoveryApi.resolveTitleImdb("Inception", isSeries = false))
+            assertEquals("2h 28m", ExternalDiscoveryApi.loadTitleMeta("tt1375666", isSeries = false)?.runtime)
+            assertEquals("Inception", ExternalDiscoveryApi.discoverCinema("Popular").movies.singleOrNull()?.title)
+            assertEquals("dQw4w9WgXcQ", ExternalDiscoveryApi.discoverYouTubeVideos("Science").singleOrNull()?.videoId)
+            assertEquals("@veritasium", ExternalDiscoveryApi.searchCreatorsTypeahead("veritasium").singleOrNull()?.handle)
+            assertEquals("interstellar", ExternalDiscoveryApi.fetchSpellingCorrection("interstelar"))
+            assertEquals(
+                "https://is1-ssl.mzstatic.com/image/thumb/inrainbows/600x600bb.jpg",
+                ExternalDiscoveryApi.resolveAlbumArtUrl("Radiohead", "In Rainbows"),
             )
-            .put("continuations", JSONArray().put(JSONObject().put("nextContinuationData", JSONObject().put("continuation", "nextTok123"))))
-            .toString()
+            assertEquals("Nude", ExternalDiscoveryApi.discoverMusic("featured", query = "radiohead").songs.singleOrNull()?.title)
+            assertEquals("UCradiohead", ExternalDiscoveryApi.searchYouTubeMusic("radiohead", skipLocalMeta = true).artists.singleOrNull()?.browseId)
+            assertEquals("RDEM123", ExternalDiscoveryApi.loadYtmArtist("UCradiohead", "Radiohead")?.radioPlaylistId)
+            val song = ExternalDiscoveryApi.loadYtmArtistAllSongs(
+                "UCradiohead", artistName = "Radiohead", artistBrowseId = "UCradiohead",
+            ).single()
+            assertEquals("AbCdEf12345", song.videoId)
+            assertEquals("Nude", song.title)
+            assertEquals("Radiohead", song.artist)
+            assertEquals("UCradiohead", song.artistBrowseId)
+            val release = ExternalDiscoveryApi.loadYtmArtistAllReleases("UCradiohead").single()
+            assertEquals("MPREb_inrainbows", release.browseId)
+            assertEquals("In Rainbows", release.title)
+            assertEquals("2007", release.year)
+            assertEquals("In Rainbows", ExternalDiscoveryApi.loadYtmAlbum("MPREb_inrainbows")?.title)
+            assertEquals("ZyXwVu98765", ExternalDiscoveryApi.fetchRadioNext("AbCdEf12345", "Radiohead", "Nude").singleOrNull()?.videoId)
+            assertEquals("ZyXwVu98765", ExternalDiscoveryApi.fetchPlaylistRadio("RDEM123").singleOrNull()?.videoId)
+            assertEquals("In Rainbows", ExternalDiscoveryApi.resolveTrackAlbumMeta("AbCdEf12345", "Radiohead", "Nude")?.album)
 
-        val (songs, nextTok) = ExternalDiscoveryApi.parseYtmArtistSongsPage(songsPageBody, "Delete", "UCA2FXEWJelEn11VtIVlpnJA")
-        assertEquals(listOf("xEI6RXTj1Lc"), songs.map { it.videoId })
-        assertEquals("Disco Weapon", songs[0].title)
-        assertEquals("nextTok123", nextTok)
-
-        val releasesBody = JSONObject().put(
-            "contents",
-            JSONArray().put(
-                JSONObject().put(
-                    "musicTwoRowItemRenderer",
-                    JSONObject()
-                        .put("title", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Shut The Mind Up"))))
-                        .put("subtitle", JSONObject().put("runs", JSONArray().put(JSONObject().put("text", "Single • 2020"))))
-                        .put(
-                            "navigationEndpoint",
-                            JSONObject().put(
-                                "browseEndpoint",
-                                JSONObject()
-                                    .put("browseId", "MPREb_shutTheMindUp")
-                                    .put(
-                                        "browseEndpointContextSupportedConfigs",
-                                        JSONObject().put(
-                                            "browseEndpointContextMusicConfig",
-                                            JSONObject().put("pageType", "MUSIC_PAGE_TYPE_ALBUM"),
-                                        ),
-                                    ),
-                            ),
-                        ),
-                ),
-            ),
-        ).toString()
-
-        val releases = ExternalDiscoveryApi.parseYtmArtistReleasesList(releasesBody, "Delete")
-        assertEquals(1, releases.size)
-        assertEquals("MPREb_shutTheMindUp", releases[0].browseId)
-        assertEquals("Shut The Mind Up", releases[0].title)
-        assertEquals("2020", releases[0].year)
+            assertEquals("Engine-routed discovery must make ZERO clearnet requests", 0, clearnetHits.get())
+            assertTrue(seenPaths.any { it.startsWith("/v1/discover/album-art?") })
+            assertTrue(seenPaths.any { it.startsWith("/v1/discover/music?") })
+            assertTrue(seenPaths.any { it.startsWith("/v1/discover/music/artist?") })
+            assertTrue(seenPaths.any { it.startsWith("/v1/discover/music/album?") })
+            assertTrue(seenPaths.any { it.startsWith("/v1/discover/music/radio?") })
+            assertTrue(seenPaths.any { it.startsWith("/v1/discover/music/track-meta?") })
+            assertTrue(seenPaths.any { it.startsWith("/v1/discover/spelling?") })
+            assertTrue(seenPaths.any { it.startsWith("/v1/discover/creators/search?") })
+        } finally {
+            running.set(false)
+            runCatching { server.close() }
+            runCatching { acceptThread.join(500) }
+        }
     }
 }

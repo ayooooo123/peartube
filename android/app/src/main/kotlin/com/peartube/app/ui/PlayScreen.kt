@@ -12,7 +12,6 @@ import android.content.res.Configuration
 import android.graphics.Rect
 import android.os.SystemClock
 import android.util.Log
-import android.view.View
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -67,17 +66,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -137,9 +133,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.unit.min
 import androidx.compose.ui.unit.sp
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -162,9 +155,8 @@ import com.peartube.app.VideoDisplayMode
 import com.peartube.app.VideoQueueItem
 import com.peartube.app.VideoQueueState
 import com.peartube.app.clampMiniPlayerPosition
-import com.peartube.app.detectSkipCreditsOrNextPrompt
-import com.peartube.app.detectSkipIntroPrompt
 import com.peartube.app.fitVideoRectInSlot
+import com.peartube.shared.detectVisibleSkipPrompt
 import com.peartube.app.miniCornerOffset
 import com.peartube.app.normalizePlaybackChapters
 import com.peartube.app.plural
@@ -224,10 +216,7 @@ data class MiniCutoutRect(
     val cornerRadiusPx: Float,
 )
 
-/**
- * Hoisted video playback host that keeps one NativePlayer & PlayerHost surface alive across
- * Fullscreen <-> Floating Mini-Player <-> Android OS Picture-in-Picture <-> Background Audio transitions.
- */
+// Keep one native surface across fullscreen, mini, system PiP and background audio.
 @Composable
 fun VideoSessionHost(
     model: AppModel,
@@ -263,7 +252,6 @@ fun VideoSessionHost(
     var lastGoodPositionMs by remember(playbackId, entry.key) { mutableLongStateOf(startPositionMs ?: 0L) }
     // Stop records the position that the player stopped at; closing the screen must not write its older copy over it.
     var stopRecordedProgress by remember { mutableStateOf(false) }
-    // Where the seek bar is dragged to, or a seek the player has not reached yet.
     var target by remember { mutableStateOf<Long?>(null) }
     var seekedAt by remember { mutableLongStateOf(0L) }
     var scrubbing by remember { mutableStateOf(false) }
@@ -291,8 +279,23 @@ fun VideoSessionHost(
     LaunchedEffect(liveEntry.key, liveEntry.sourceKind) {
         if (liveEntry.sourceKind != "external") {
             runCatching { model.worker.warm(liveEntry.key) }
+                .onFailure { Log.d("PearTubePlayer", "warm skipped for ${liveEntry.key}", it) }
         }
     }
+
+    fun publishPlaybackState(st: PlayerState) {
+        state = st
+        model.updateVideoPlaybackState(
+            playing = st.playing && !st.ended,
+            displayAspect = st.displayAspect,
+            positionMs = st.positionMs,
+            durationMs = st.durationMs,
+            buffering = st.buffering && st.error == null,
+        )
+    }
+
+    fun finalWatchPosition(livePosMs: Long): Long =
+        if (resumeController.shouldPreserveResumeProgress) maxOf(resumePosition, lastGoodPositionMs) else livePosMs
 
     DisposableEffect(playbackId, liveEntry.streamUrl, isBitTorrent) {
         model.playStarted = false
@@ -360,11 +363,7 @@ fun VideoSessionHost(
                 buffering = false,
             )
             if (!stopRecordedProgress) {
-                val finalPos = if (resumeController.shouldPreserveResumeProgress) {
-                    maxOf(resumePosition, lastGoodPositionMs)
-                } else {
-                    maxOf(latestState.positionMs, lastGoodPositionMs)
-                }
+                val finalPos = finalWatchPosition(maxOf(latestState.positionMs, lastGoodPositionMs))
                 model.recordWatchProgress(liveEntry, finalPos, latestState.durationMs, forceSync = true)
             }
             onMiniCutoutProviderChanged(null)
@@ -379,14 +378,11 @@ fun VideoSessionHost(
     val hostDensity = LocalDensity.current
     val miniCornerRadiusPx = remember(hostDensity) { with(hostDensity) { 18.dp.toPx() } }
 
-    // Keep PlayerHost mini-mode chrome and background-audio surface visibility aligned with mode.
     LaunchedEffect(host, mode, miniCornerRadiusPx) {
         host.setMiniMode(mode == VideoDisplayMode.Mini, miniCornerRadiusPx)
         host.setBackgroundAudioHidden(mode == VideoDisplayMode.BackgroundAudio)
     }
 
-    // Sync foreground/background video surface availability with NativePlayer so locking the screen,
-    // vault lock, or explicit background audio drains video packets with zero audio buffering.
     DisposableEffect(handle, vaultLocked, audioOnly) {
         val h = handle
         if (h != 0L) {
@@ -402,8 +398,6 @@ fun VideoSessionHost(
         onDispose { host.setBackgroundAudioListener(null) }
     }
 
-    // Background playback policy: keep playing videos decoding audio seamlessly across screen lock
-    // and app switching (MediaPlaybackService keeps AAudio, WakeLock, and P2P/proxy servers alive).
     // Only suspend the native player on ON_STOP when the user had already paused playback.
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     // The handle that ON_STOP suspended, until ON_START, Play or Stop takes it back; 0 when none.
@@ -441,16 +435,13 @@ fun VideoSessionHost(
     }
 
     var handledEnded by remember { mutableStateOf(false) }
-    /** The open player, with the position that may be saved. */
     fun readPlayer(h: Long): PlayerState = PlayerState.parse(NativePlayer.state(h)).orStoppedAt(lastGoodPositionMs)
 
-    /** The film plays, also again after its end: nothing goes on to the next film, and the next end counts. */
     fun onFilmPlays() {
         handledEnded = false
         upNextPrompt = null
     }
 
-    /** Every seek of the viewer. [h] must be the open player. */
     fun seekForViewer(h: Long, ms: Long) {
         resumeController.notifyUserSeek()
         target = ms
@@ -460,7 +451,6 @@ fun VideoSessionHost(
         if (handledEnded && !readPlayer(h).ended) onFilmPlays()
     }
 
-    // Bridge lockscreen / notification / headset / OS PiP RemoteAction controls into NativePlayer.
     DisposableEffect(handle, liveEntry.key) {
         val h = handle
         if (h != 0L) {
@@ -481,32 +471,15 @@ fun VideoSessionHost(
                             runCatching { NativePlayer.play(h) }.onFailure { Log.w("PearTubePlayer", "play failed", it) }
                         }
                         val st = runCatching { readPlayer(h) }.getOrNull()
-                        if (st != null) {
-                            state = st
-                            model.updateVideoPlaybackState(
-                                playing = st.playing && !st.ended,
-                                displayAspect = st.displayAspect,
-                                positionMs = st.positionMs,
-                                durationMs = st.durationMs,
-                                buffering = st.buffering && st.error == null,
-                            )
-                        }
+                        if (st != null) publishPlaybackState(st)
                     }
 
                     override fun pause() {
                         if (handle != h) return
                         runCatching { NativePlayer.pause(h) }
+                            .onFailure { Log.w("PearTubePlayer", "pause failed", it) }
                         val st = runCatching { readPlayer(h) }.getOrNull()
-                        if (st != null) {
-                            state = st
-                            model.updateVideoPlaybackState(
-                                playing = st.playing && !st.ended,
-                                displayAspect = st.displayAspect,
-                                positionMs = st.positionMs,
-                                durationMs = st.durationMs,
-                                buffering = st.buffering && st.error == null,
-                            )
-                        }
+                        if (st != null) publishPlaybackState(st)
                     }
 
                     override fun togglePlayPause() {
@@ -515,8 +488,6 @@ fun VideoSessionHost(
                         if (state.playing) pause() else play()
                     }
 
-                    // These controls also run while the app is stopped, when nothing recomposes and latestState keeps
-                    // its old value: read the player. null when this player is not open or does not answer.
                     private fun live(): PlayerState? =
                         if (handle != h) null else runCatching { readPlayer(h) }.getOrNull()
 
@@ -535,16 +506,13 @@ fun VideoSessionHost(
                         val curDur = current().durationMs ?: 0L
                         val clamped = if (curDur > 0L) positionMs.coerceIn(0L, curDur) else positionMs.coerceAtLeast(0L)
                         runCatching { seekForViewer(h, clamped) }
+                            .onFailure { Log.w("PearTubePlayer", "seek failed", it) }
                     }
 
                     override fun stop() {
                         val fresh = live()
                         val st = fresh ?: state
-                        val finalPos = if (resumeController.shouldPreserveResumeProgress) {
-                            maxOf(resumePosition, lastGoodPositionMs)
-                        } else {
-                            st.positionMs
-                        }
+                        val finalPos = finalWatchPosition(st.positionMs)
                         // A loaded player at 0 after it had played: the user went back to the start, so save the start.
                         // Any other 0 is no position: nothing is saved, and the record on close stays as the fallback.
                         // Loaded means a duration above 0: the player reports an unknown duration as 0.
@@ -620,14 +588,7 @@ fun VideoSessionHost(
             host.shown(st.positionMs)
             host.dynamicRange(st.videoDynamicRange, st.presentedFrames)
             host.showSubtitles(st.tracks.any { it.kind == "subtitle" && it.stream == st.subtitle })
-            state = st
-            model.updateVideoPlaybackState(
-                playing = st.playing && !st.ended,
-                displayAspect = st.displayAspect,
-                positionMs = st.positionMs,
-                durationMs = st.durationMs,
-                buffering = st.buffering && st.error == null,
-            )
+            publishPlaybackState(st)
             val nowMs = SystemClock.uptimeMillis()
             val resumeSeekTarget = resumeController.onSample(
                 nowMs = nowMs,
@@ -831,21 +792,16 @@ fun VideoSessionHost(
         ) {
             null
         } else {
-            val credits = detectSkipCreditsOrNextPrompt(
+            detectVisibleSkipPrompt(
                 positionMs = shown,
                 durationMs = state.durationMs,
                 chapters = normalizedChapters,
                 isEpisode = isEpisodePlayback,
-                isExternalVideo = isDiscoverPlayback,
+                isDiscoverVideo = isDiscoverPlayback,
                 hasNext = nextQueuedItem != null,
                 nextTitle = nextQueuedItem?.title.orEmpty(),
-            )?.takeIf { it.key !in dismissedSkipKeys }
-            credits ?: detectSkipIntroPrompt(
-                positionMs = shown,
-                durationMs = state.durationMs,
-                chapters = normalizedChapters,
-                isEpisode = isEpisodePlayback,
-            )?.takeIf { it.key !in dismissedSkipKeys }
+                dismissedKeys = dismissedSkipKeys,
+            )
         }
     }
 
@@ -872,12 +828,7 @@ fun VideoSessionHost(
         landscapeMode = !landscapeMode
     }
     fun leave() {
-        val finalPos = if (resumeController.shouldPreserveResumeProgress) {
-            maxOf(resumePosition, lastGoodPositionMs)
-        } else {
-            state.positionMs
-        }
-        model.recordWatchProgress(entry, finalPos, state.durationMs, forceSync = true)
+        model.recordWatchProgress(entry, finalWatchPosition(state.positionMs), state.durationMs, forceSync = true)
         activity.setImmersive(false, view)
         activity.requestedOrientation = exitOrientation
         model.closeVideo()
@@ -908,12 +859,9 @@ fun VideoSessionHost(
         seekForViewer(handle, ms.coerceIn(0L, length))
     }
 
-    // While the vault is locked, keep NativePlayer and lockscreen MediaSession audio alive
-    // without rendering video chrome or transparent Surface cutouts behind VaultLockScreen.
+    // A locked vault hides the surface and controls, not the active audio session.
     if (vaultLocked) return
 
-    // Mode 0: Audio-only background playback — video surface stays detached while a compact borderless
-    // bar lets the user return to video, toggle play/pause, or close cleanly at any time.
     if (mode == VideoDisplayMode.BackgroundAudio) {
         if (shouldShowBackgroundAudioBar(
                 hasActiveVideo = true,
@@ -937,7 +885,6 @@ fun VideoSessionHost(
         return
     }
 
-    // Mode 1: Android OS Picture-in-Picture — clean full-bleed video only (no chrome or in-app mini-player!)
     if (mode == VideoDisplayMode.Pip) {
         Box(Modifier.fillMaxSize()) {
             Slot(host, Modifier.fillMaxSize(), onBoundsInWindow = null)
@@ -948,7 +895,6 @@ fun VideoSessionHost(
         return
     }
 
-    // Mode 2: Refined floating draggable Mini-Player with spring corner snap, double-tap enlarge, and background audio
     if (mode == VideoDisplayMode.Mini) {
         FloatingVideoMiniPlayer(
             model = model,
@@ -973,7 +919,6 @@ fun VideoSessionHost(
         return
     }
 
-    // The phone's video page and landscape cinema share the same player and sheet stack.
     val cinema = landscape || isTv
     fun openPanel(next: VideoPanel) {
         show()
@@ -1001,7 +946,7 @@ fun VideoSessionHost(
     }
 
     val audioOptions = remember(state.tracks, state.audio) {
-        state.tracks.filter { it.kind == "audio" }.map { it.option(state.audio) }
+        state.tracks.mapNotNull { if (it.kind == "audio") it.option(state.audio) else null }
     }
     val subtitles = remember(state.tracks) { state.tracks.filter { it.kind == "subtitle" } }
     // Subtitles in the stream come first; an external video's caption tracks fill in when it has none.
@@ -1152,49 +1097,22 @@ fun VideoSessionHost(
                     )
                 },
         ) {
-            AnimatedVisibility(
+            SeekToastPill(
                 visible = seekToastSide == -1,
-                enter = fadeIn(tween(120)),
-                exit = fadeOut(tween(220)),
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(start = 36.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .background(FloatingDockBg)
-                        .border(StrokeHairline, OverVideoEdge, PillShape)
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                ) {
-                    Text("« 10s", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                }
-            }
-            AnimatedVisibility(
+                text = "« 10s",
+                modifier = Modifier.align(Alignment.CenterStart).padding(start = 36.dp),
+            )
+            SeekToastPill(
                 visible = seekToastSide == 1,
-                enter = fadeIn(tween(120)),
-                exit = fadeOut(tween(220)),
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 36.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .background(FloatingDockBg)
-                        .border(StrokeHairline, OverVideoEdge, PillShape)
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                ) {
-                    Text("10s »", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                }
-            }
+                text = "10s »",
+                modifier = Modifier.align(Alignment.CenterEnd).padding(end = 36.dp),
+            )
             if (externalCaptions) {
                 ExternalCaptionLine(captions, shown, raised = controls || !state.playing)
             }
             AnimatedVisibility(controls || !state.playing || !hasFirstFrame || panel != null, enter = fadeIn(), exit = fadeOut()) {
                 ControlBands(Modifier.fillMaxSize().background(Scrim).windowInsetsPadding(WindowInsets.displayCutout), top = {
                     Row(
-                        // The portrait picture is small: no padding under the buttons, and the same sides as the time row.
                         Modifier.fillMaxWidth().padding(horizontal = if (cinema) 20.dp else 12.dp)
                             .padding(top = if (cinema) 14.dp else 8.dp, bottom = if (cinema) 14.dp else 0.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1281,7 +1199,6 @@ fun VideoSessionHost(
                                 Box(Modifier.weight(1f)) { timeline() }
                                 if (length > 0) Text(clock(length), color = Ink, fontSize = 12.sp)
                             } else {
-                                // Chapters has the room that the clock and Full screen leave, however large the text is.
                                 Box(Modifier.weight(1f)) {
                                     if (hasChapters) VideoChip(null, "Chapters") { openPanel(VideoPanel.Chapters) }
                                 }
@@ -1412,23 +1329,7 @@ fun VideoSessionHost(
             }
         }
         if (externalPlayBusy) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .clip(PillShape)
-                    .background(OverlayPanelBg)
-                    .border(StrokeHairline, OverVideoEdge, PillShape)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                CircularProgressIndicator(
-                    color = Pearl,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text("Loading next video…", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            }
+            CenterStatusPill("Loading next video…", Modifier.align(Alignment.Center))
         }
         val pendingNext = upNextPrompt?.item
         if (pendingNext != null) {
@@ -1452,23 +1353,7 @@ fun VideoSessionHost(
             )
         }
         if (recovering && videoRecovery.statusText.isNotBlank()) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .clip(PillShape)
-                    .background(OverlayPanelBg)
-                    .border(StrokeHairline, OverVideoEdge, PillShape)
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                CircularProgressIndicator(
-                    color = Pearl,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(18.dp),
-                )
-                Text(videoRecovery.statusText, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-            }
+            CenterStatusPill(videoRecovery.statusText, Modifier.align(Alignment.Center))
         }
         val finalError = visibleError
         if (finalError != null && !externalPlayBusy) {
@@ -1981,6 +1866,45 @@ private fun VideoQueueSheet(
 }
 
 @Composable
+private fun SeekToastPill(visible: Boolean, text: String, modifier: Modifier = Modifier) {
+    AnimatedVisibility(visible = visible, enter = fadeIn(tween(120)), exit = fadeOut(tween(220)), modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .clip(PillShape)
+                .background(FloatingDockBg)
+                .border(StrokeHairline, OverVideoEdge, PillShape)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+        ) {
+            Text(text, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun CenterStatusPill(text: String, modifier: Modifier = Modifier) {
+    Row(
+        modifier = modifier
+            .clip(PillShape)
+            .background(OverlayPanelBg)
+            .border(StrokeHairline, OverVideoEdge, PillShape)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        CircularProgressIndicator(color = Pearl, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+        Text(text, color = Ink, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun PlaybackProgressHairline(progress: Float, modifier: Modifier = Modifier) {
+    Box(modifier.fillMaxWidth().height(2.5.dp).background(GlassHighlight)) {
+        val clamped = progress.coerceIn(0f, 1f)
+        if (clamped > 0f) Box(Modifier.fillMaxHeight().fillMaxWidth(clamped).background(Brand))
+    }
+}
+
+@Composable
 private fun BackgroundAudioBar(
     title: String,
     playing: Boolean,
@@ -1991,11 +1915,7 @@ private fun BackgroundAudioBar(
     onTogglePlay: () -> Unit,
     onClose: () -> Unit,
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .navigationBarsPadding(),
-    ) {
+    Box(modifier = Modifier.fillMaxSize().navigationBarsPadding()) {
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -2008,45 +1928,16 @@ private fun BackgroundAudioBar(
                 .clickable(onClick = onExpand),
         ) {
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(CardBg),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = HeadphonesIcon,
-                        contentDescription = null,
-                        tint = Brand,
-                        modifier = Modifier.size(18.dp),
-                    )
+                Box(Modifier.size(36.dp).clip(CircleShape).background(CardBg), contentAlignment = Alignment.Center) {
+                    Icon(HeadphonesIcon, null, tint = Brand, modifier = Modifier.size(18.dp))
                 }
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(1.dp),
-                ) {
-                    Text(
-                        text = title.ifBlank { "Video" },
-                        color = Ink,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "Background audio",
-                        color = Dim,
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(title.ifBlank { "Video" }, color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("Background audio", color = Dim, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Box(
                     modifier = Modifier
@@ -2057,67 +1948,15 @@ private fun BackgroundAudioBar(
                     contentAlignment = Alignment.Center,
                 ) {
                     if (busy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            color = Ink,
-                            strokeWidth = 2.dp,
-                        )
+                        CircularProgressIndicator(Modifier.size(18.dp), color = Ink, strokeWidth = 2.dp)
                     } else {
-                        Icon(
-                            imageVector = if (playing) PauseIcon else PlayIcon,
-                            contentDescription = null,
-                            tint = Ink,
-                            modifier = Modifier.size(22.dp),
-                        )
+                        Icon(if (playing) PauseIcon else PlayIcon, null, tint = Ink, modifier = Modifier.size(22.dp))
                     }
                 }
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .semantics { contentDescription = "Return to video" }
-                        .clickable(onClick = onExpand),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = ExpandMiniIcon,
-                        contentDescription = null,
-                        tint = Ink,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .semantics { contentDescription = "Stop background audio" }
-                        .clickable(onClick = onClose),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(
-                        imageVector = CloseIcon,
-                        contentDescription = null,
-                        tint = Dim,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
+                CinemaIcon(ExpandMiniIcon, "Return to video", Ink, onClick = onExpand)
+                CinemaIcon(CloseIcon, "Stop background audio", Dim, onClick = onClose)
             }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.5.dp)
-                    .background(GlassHighlight),
-            ) {
-                val clampedProgress = progress.coerceIn(0f, 1f)
-                if (clampedProgress > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(clampedProgress)
-                            .background(Brand),
-                    )
-                }
-            }
+            PlaybackProgressHairline(progress)
         }
     }
 }
@@ -2197,7 +2036,6 @@ internal fun MiniPlayerContent(
     var initialized by remember { mutableStateOf(false) }
     var dragging by remember { mutableStateOf(false) }
     var showControls by remember { mutableStateOf(true) }
-    // Double tap toggles a bigger in-app mini player; only the Expand button goes fullscreen.
     var enlarged by remember { mutableStateOf(false) }
     val toggleSizeOnDoubleTap = {
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -2414,7 +2252,6 @@ internal fun MiniPlayerContent(
                 Box(Modifier.fillMaxSize().background(Bg))
             }
 
-            // Tap-to-reveal obsidian glass controls (auto-hides after 3 s while playing for unobstructed video)
             AnimatedVisibility(
                 visible = showControls || !playing || busy,
                 enter = fadeIn(tween(120)),
@@ -2427,7 +2264,6 @@ internal fun MiniPlayerContent(
                         .background(MiniScrim)
                         .padding(bottom = 2.5.dp),
                 ) {
-                    // Top bar: truncated title + accessible 44dp touch-target Background Audio, Expand & Close buttons
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2465,7 +2301,6 @@ internal fun MiniPlayerContent(
                         )
                     }
 
-                    // Center controls: -10s | 44dp Pearl Play/Pause | +10s
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -2526,24 +2361,7 @@ internal fun MiniPlayerContent(
                 }
             }
 
-            // Always-visible subtle 2.5dp playback progress hairline along bottom edge (zero layout shift)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(2.5.dp)
-                    .background(GlassHighlight),
-            ) {
-                val clampedProgress = progress.coerceIn(0f, 1f)
-                if (clampedProgress > 0f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .fillMaxWidth(clampedProgress)
-                            .background(Brand),
-                    )
-                }
-            }
+            PlaybackProgressHairline(progress, Modifier.align(Alignment.BottomCenter))
         }
     }
 }
@@ -2638,7 +2456,6 @@ private fun MiniSeekGlassButton(
     }
 }
 
-/** Backwards-compatible entry point delegating to [VideoSessionHost]. */
 @Composable
 fun PlayScreen(model: AppModel, host: PlayerHost, entry: Entry, startPositionMs: Long? = null) {
     VideoSessionHost(
@@ -2891,7 +2708,6 @@ private fun PlayerInfoPanel(
     }
 }
 
-// Darker at the edges, where the buttons and the clock are.
 private val Scrim = Brush.verticalGradient(
     0f to Color.Black.copy(alpha = 0.6f),
     0.3f to Color.Black.copy(alpha = 0.15f),
@@ -2949,12 +2765,6 @@ private fun OverlayButton(
     }
 }
 
-/**
- * The rows of controls over the picture: a bar at its top, a bar at its bottom and the transport between them, so
- * no row takes room from another one. The transport sits on the middle of the picture, and moves off it only to stay
- * 16 dp clear of each bar. Where the picture has no room for that, as on a narrow phone in portrait, it sits midway
- * between the bars.
- */
 @Composable
 private fun ControlBands(
     modifier: Modifier,
@@ -2985,7 +2795,6 @@ private fun ControlBands(
     }
 }
 
-/** A thin bar, thicker under the finger: tap or drag to seek. [fraction] is the position. */
 @Composable
 private fun SeekBar(
     fraction: Float,
@@ -3040,7 +2849,6 @@ private fun SeekBar(
             drawLine(Color.White.copy(alpha = 0.35f), Offset(0f, y), Offset(size.width, y), stroke, StrokeCap.Round)
             drawLine(Brand, Offset(0f, y), Offset(x, y), stroke, StrokeCap.Round)
         } else {
-            // Chapter segments: a small gap at each chapter start, played part in brand.
             val half = 1.5.dp.toPx()
             segments.forEachIndexed { i, seg ->
                 val from = seg.from * size.width + if (i > 0) half else 0f
@@ -3099,12 +2907,10 @@ private fun VideoPageDetails(
             .padding(top = 16.dp, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        // The title and its line read as one block, apart from the actions.
         Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(entry.title, color = Ink, fontWeight = FontWeight.Bold, fontSize = 19.sp, lineHeight = 24.sp)
             if (metadata.isNotBlank()) Text(metadata, color = Dim, fontSize = 13.sp)
         }
-        // Wrap, so no action hides past the screen edge.
         FlowRow(
             Modifier.padding(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),

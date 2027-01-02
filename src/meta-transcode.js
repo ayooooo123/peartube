@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process'
 import b4a from 'b4a'
+import { logger } from '#logger'
 import { MAX_ART_BYTES } from './meta-wire.js'
-import { encodeThumbHash, sniffArtHeader } from './meta-image.js'
+import { asBuffer, encodeThumbHash, sniffArtHeader } from './meta-image.js'
 
 export const ART_TIERS = Object.freeze({
   poster: Object.freeze({ w: 300, h: 450, q: 80 }),
@@ -9,13 +10,7 @@ export const ART_TIERS = Object.freeze({
   backdrop: Object.freeze({ w: 1280, h: 720, q: 78 })
 })
 
-function asBuffer (bytes) {
-  if (b4a.isBuffer(bytes)) return bytes
-  if (bytes instanceof Uint8Array) return b4a.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  return null
-}
-
-function thumbDims (width, height) {
+function thumbDims(width, height) {
   const scale = Math.min(1, 32 / Math.max(width, height))
   return {
     tw: Math.max(1, Math.round(width * scale)),
@@ -23,15 +18,15 @@ function thumbDims (width, height) {
   }
 }
 
-function killChild (child) {
+function killChild(child) {
   try {
     child.kill('SIGKILL')
   } catch (err) {
-    void err
+    logger.debug('ffmpeg kill skipped:', err?.message || err)
   }
 }
 
-function runFfmpeg (bin, args, input, { timeoutMs, maxBytes }) {
+function runFfmpeg(bin, args, input, { timeoutMs, maxBytes }) {
   if (timeoutMs <= 0) return Promise.reject(new Error('ffmpeg timed out'))
   return new Promise((resolve, reject) => {
     let settled = false
@@ -51,9 +46,11 @@ function runFfmpeg (bin, args, input, { timeoutMs, maxBytes }) {
     }, timeoutMs)
     timer.unref?.()
 
-    child.once('error', err => done(err))
-    child.stdin.on('error', err => { void err })
-    child.stdout.on('data', chunk => {
+    child.once('error', (err) => done(err))
+    child.stdin.on('error', (err) => {
+      logger.debug('ffmpeg stdin error:', err?.message || err)
+    })
+    child.stdout.on('data', (chunk) => {
       total += chunk.byteLength
       if (total > maxBytes) {
         killChild(child)
@@ -62,7 +59,7 @@ function runFfmpeg (bin, args, input, { timeoutMs, maxBytes }) {
       }
       chunks.push(chunk)
     })
-    child.once('close', code => {
+    child.once('close', (code) => {
       if (code === 0) done(null, b4a.concat(chunks))
       else done(new Error(`ffmpeg exited with code ${code}`))
     })
@@ -70,7 +67,7 @@ function runFfmpeg (bin, args, input, { timeoutMs, maxBytes }) {
   })
 }
 
-export async function transcodeArtAndThumbHash (bytes, opts = {}) {
+export async function transcodeArtAndThumbHash(bytes, opts = {}) {
   const {
     tier = 'poster',
     ffmpegBin = process.env.PEARTUBE_FFMPEG_BIN || 'ffmpeg',
@@ -92,41 +89,67 @@ export async function transcodeArtAndThumbHash (bytes, opts = {}) {
   })
 
   try {
-    const webpArgs = [
-      '-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-frames:v', '1',
-      '-vf', `scale=${spec.w}:${spec.h}:force_original_aspect_ratio=decrease`,
-      '-c:v', 'libwebp', '-q:v', String(spec.q), '-f', 'webp', 'pipe:1'
-    ]
-    const webpBytes = await runFfmpeg(ffmpegBin, webpArgs, buf, {
-      timeoutMs: deadline - Date.now(),
-      maxBytes: MAX_ART_BYTES
-    })
+    const webpBytes = await runFfmpeg(
+      ffmpegBin,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        'pipe:0',
+        '-frames:v',
+        '1',
+        '-vf',
+        `scale=${spec.w}:${spec.h}:force_original_aspect_ratio=decrease`,
+        '-c:v',
+        'libwebp',
+        '-q:v',
+        String(spec.q),
+        '-f',
+        'webp',
+        'pipe:1'
+      ],
+      buf,
+      { timeoutMs: deadline - Date.now(), maxBytes: MAX_ART_BYTES }
+    )
     const outInfo = sniffArtHeader(webpBytes)
     if (!outInfo || outInfo.mime !== 'image/webp') return fallback()
 
     const { tw, th } = thumbDims(sniffed.width, sniffed.height)
     const expectedRgba = tw * th * 4
-    const rgbaArgs = [
-      '-hide_banner', '-loglevel', 'error', '-i', 'pipe:0', '-frames:v', '1',
-      '-vf', `scale=${tw}:${th}`, '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1'
-    ]
-    const rgba = await runFfmpeg(ffmpegBin, rgbaArgs, buf, {
-      timeoutMs: deadline - Date.now(),
-      maxBytes: expectedRgba
-    })
+    const rgba = await runFfmpeg(
+      ffmpegBin,
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        'pipe:0',
+        '-frames:v',
+        '1',
+        '-vf',
+        `scale=${tw}:${th}`,
+        '-f',
+        'rawvideo',
+        '-pix_fmt',
+        'rgba',
+        'pipe:1'
+      ],
+      buf,
+      { timeoutMs: deadline - Date.now(), maxBytes: expectedRgba }
+    )
     if (rgba.byteLength !== expectedRgba) return fallback()
 
-    const thumbHash = encodeThumbHash(tw, th, rgba)
     return {
       bytes: webpBytes,
-      mime: 'image/webp',
+      mime: outInfo.mime,
       width: outInfo.width,
       height: outInfo.height,
-      thumbHash,
+      thumbHash: encodeThumbHash(tw, th, rgba),
       transcoded: true
     }
   } catch (err) {
-    void err
+    logger.debug('art transcode fallback:', err?.message || err)
     return fallback()
   }
 }

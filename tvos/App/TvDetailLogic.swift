@@ -1,7 +1,5 @@
 import Foundation
 
-// MARK: - One request at a time, with a deadline
-
 /// Runs the newest request only. `finish` runs once per request: with the answer, or with nil when
 /// nothing answered in time. A request that was replaced, cancelled or timed out never reports.
 @MainActor
@@ -44,9 +42,6 @@ final class TvLatestRequest {
     }
 }
 
-// MARK: - Optional JSON facts
-
-/// Reads title facts that a relay or Cinemeta may leave out. A missing fact is empty, never a placeholder.
 enum TvFacts {
     static func text(_ raw: Any?) -> String {
         let value = ((raw as? String) ?? (raw as? NSNumber)?.stringValue ?? "")
@@ -72,8 +67,6 @@ enum TvFacts {
     }
 }
 
-// MARK: - Title page
-
 enum TvEpisodeMark: Equatable {
     case none
     case watched
@@ -86,7 +79,6 @@ enum TvDetailLogic {
         "S\(season) E\(episode)"
     }
 
-    /// The facts after the score: years, status, runtime and genres.
     static func facts(detail: TvCatalogDetail?, isSeries: Bool, fallbackYear: Int?) -> [String] {
         var parts: [String] = []
         let years = (detail?.releaseInfo ?? "").replacingOccurrences(of: "-", with: "–")
@@ -130,8 +122,6 @@ enum TvDetailLogic {
             .min { ($0.season, $0.episode) < ($1.season, $1.episode) }
     }
 
-    /// Where Play or Resume starts: the asked episode, the one in progress, the one after a finished
-    /// one, or the first.
     static func startEpisode(
         in episodes: [TvCatalogEpisode],
         asked: (season: Int?, episode: Int?),
@@ -167,7 +157,6 @@ enum TvDetailLogic {
         return episode.id == upNextId ? .upNext : .none
     }
 
-    /// Episodes a shuffle may pick: no specials, and none that has not come out yet.
     static func shuffleable(_ episodes: [TvCatalogEpisode], now: Date) -> [TvCatalogEpisode] {
         let today = ISO8601DateFormatter.string(
             from: now,
@@ -177,8 +166,6 @@ enum TvDetailLogic {
         return episodes.filter { $0.season > 0 && ($0.released.isEmpty || String($0.released.prefix(10)) <= today) }
     }
 }
-
-// MARK: - Source descriptions
 
 enum TvSourceLogic {
     private static let languages: [String: String] = [
@@ -215,7 +202,6 @@ enum TvSourceLogic {
         return quality.isEmpty ? resolution : "\(resolution) · \(quality)"
     }
 
-    /// How soon a source can play, from what the relay reports about it.
     static func availability(kind: String, cached: Bool, rejected: Bool, relays: Int, seeders: Int) -> String {
         if rejected { return "May not play" }
         if cached || kind == "direct" { return "Ready to play" }

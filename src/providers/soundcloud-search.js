@@ -1,5 +1,4 @@
-// SoundCloud search parsing: the public `client_id` in the SoundCloud homepage or its script bundles, and the rows of
-// a `search/tracks` answer.
+import b4a from 'b4a'
 
 export const SOUNDCLOUD_SEARCH_CAP = 20
 export const SOUNDCLOUD_BITRATE = 128
@@ -8,6 +7,12 @@ const CLIENT_ID_PATTERNS = [
   /client_id\s*[:=]\s*["']([A-Za-z0-9_-]{16,64})["']/,
   /client_id=([A-Za-z0-9_-]{16,64})/
 ]
+
+function asText(body) {
+  if (typeof body === 'string') return body
+  return body ? b4a.toString(body, 'utf8') : ''
+}
+const httpErr = (msg, status) => Object.assign(new Error(msg), { status })
 
 export function extractClientId(text) {
   for (const re of CLIENT_ID_PATTERNS) {
@@ -29,25 +34,85 @@ export function extractScriptUrls(html, siteBase) {
     } catch {
       continue
     }
-    if (!/sndcdn\.com\/assets\/|\/assets\/[^/]+\.js/i.test(resolved)) continue
-    if (seen.has(resolved)) continue
+    if (!/sndcdn\.com\/assets\/|\/assets\/[^/]+\.js/i.test(resolved) || seen.has(resolved)) continue
     seen.add(resolved)
     urls.push(resolved)
   }
   return urls
 }
 
-function artworkUrlFor(e) {
-  let raw = null
-  if (typeof e?.artwork_url === 'string' && /^https?:\/\//i.test(e.artwork_url)) {
-    raw = e.artwork_url
-  } else if (typeof e?.user?.avatar_url === 'string' && /^https?:\/\//i.test(e.user.avatar_url)) {
-    raw = e.user.avatar_url
-  }
-  if (!raw) return null
+export function scArtwork(raw) {
+  if (typeof raw !== 'string' || !/^https?:\/\//i.test(raw)) return ''
   return /sndcdn\.com/i.test(raw)
     ? raw.replace(/-large\.(jpg|jpeg|png|webp)$/i, '-t300x300.$1')
     : raw
+}
+
+export function createSoundcloudApi({
+  getFetch,
+  siteBase = 'https://soundcloud.com',
+  apiBase = 'https://api-v2.soundcloud.com',
+  defaultTimeoutMs = 20_000,
+  preserve429 = false
+}) {
+  let cachedClientId = null
+
+  async function scrapeClientId(timeoutMs) {
+    const fetchBytes = getFetch()
+    const pageRes = await fetchBytes(siteBase, {
+      timeoutMs,
+      maxBytes: 4 * 1024 * 1024,
+      headers: { accept: 'text/html' }
+    })
+    if (pageRes.status < 200 || pageRes.status >= 300)
+      throw httpErr(`SoundCloud homepage answered ${pageRes.status}`, 502)
+    const html = asText(pageRes.body)
+    const inline = extractClientId(html)
+    if (inline) return inline
+    for (const src of extractScriptUrls(html, siteBase).slice(-8).reverse()) {
+      try {
+        const res = await fetchBytes(src, { timeoutMs, maxBytes: 6 * 1024 * 1024 })
+        if (res.status !== 200) continue
+        const found = extractClientId(asText(res.body))
+        if (found) return found
+      } catch {
+        continue
+      }
+    }
+    throw httpErr('Could not find a SoundCloud client_id', 502)
+  }
+
+  async function getJson(pathAndQuery, timeoutMs = defaultTimeoutMs) {
+    const fetchBytes = getFetch()
+    const base = apiBase.replace(/\/+$/, '')
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!cachedClientId) cachedClientId = await scrapeClientId(timeoutMs)
+      const sep = pathAndQuery.includes('?') ? '&' : '?'
+      const url = `${base}${pathAndQuery}${sep}client_id=${encodeURIComponent(cachedClientId)}`
+      const res = await fetchBytes(url, {
+        timeoutMs,
+        maxBytes: 2 * 1024 * 1024,
+        headers: { accept: 'application/json' }
+      })
+      if ((res.status === 401 || res.status === 403) && attempt === 0) {
+        cachedClientId = null
+        continue
+      }
+      if (res.status < 200 || res.status >= 300)
+        throw httpErr(
+          `SoundCloud API answered ${res.status}`,
+          preserve429 && res.status === 429 ? 429 : 502
+        )
+      try {
+        return JSON.parse(asText(res.body))
+      } catch {
+        throw httpErr('SoundCloud returned invalid JSON', 502)
+      }
+    }
+    throw httpErr('SoundCloud refused the client_id', 502)
+  }
+
+  return { getJson }
 }
 
 function trackListFrom(data) {
@@ -72,10 +137,9 @@ function trackLengthFor(e) {
 }
 
 export function normalizeSoundcloudResults(data, limit = SOUNDCLOUD_SEARCH_CAP, thumbUrls = null) {
-  const list = trackListFrom(data)
   const rows = []
   const seen = new Set()
-  for (const e of list) {
+  for (const e of trackListFrom(data)) {
     const trackId = String(e?.id ?? e?.trackId ?? '').trim()
     if (!TRACK_ID.test(trackId) || seen.has(trackId)) continue
     const url = trackUrlFor(e)
@@ -87,8 +151,7 @@ export function normalizeSoundcloudResults(data, limit = SOUNDCLOUD_SEARCH_CAP, 
       )
         .trim()
         .slice(0, 120) || null
-    const length = trackLengthFor(e)
-    const art = artworkUrlFor(e)
+    const art = scArtwork(e?.artwork_url) || scArtwork(e?.user?.avatar_url)
     if (thumbUrls && art) {
       thumbUrls.set(trackId, art)
       while (thumbUrls.size > 256) thumbUrls.delete(thumbUrls.keys().next().value)
@@ -99,7 +162,7 @@ export function normalizeSoundcloudResults(data, limit = SOUNDCLOUD_SEARCH_CAP, 
           .trim()
           .slice(0, 300) || trackId,
       artist,
-      length,
+      length: trackLengthFor(e),
       size: null,
       bitrate: SOUNDCLOUD_BITRATE,
       sample_rate: null,

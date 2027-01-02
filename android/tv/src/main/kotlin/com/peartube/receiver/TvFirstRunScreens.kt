@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -14,9 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -45,7 +44,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.peartube.app.formatSasAccessible
@@ -110,54 +110,78 @@ internal fun TvFirstRunHost(
             .padding(horizontal = TV_OVERSCAN_X, vertical = TV_OVERSCAN_Y),
     ) {
         when (step) {
-            TvFirstRunStep.Welcome -> TvWelcomeScreen(
-                onLinkPhone = onLinkPhone,
-                onJustBrowse = onJustBrowse,
-                onStartNewChannel = onStartNewChannel,
-                onExitApp = onExitApp,
-            )
-            is TvFirstRunStep.ShowQr -> TvLinkQrScreen(
-                step = step,
-                onNewCode = onNewCode,
-                onExpired = onExpired,
-                onUnlockVault = onUnlockVault,
-                onCancel = onCancel,
-            )
-            is TvFirstRunStep.CheckSas -> TvLinkSasScreen(
-                step = step,
-                onMismatch = onMismatch,
-                onTryAgain = onNewCode,
-                onCancel = onCancel,
-            )
-            is TvFirstRunStep.Finishing -> TvLinkFinishingScreen(
-                step = step,
-                onBackPressed = onBackFromFinishing,
-                onTryAgain = onNewCode,
-                onBackToBrowsing = onCancel,
-            )
-            is TvFirstRunStep.Linked -> TvLinkSuccessScreen(
-                step = step,
-                onRenameDevice = onRenameDevice,
-                onContinue = onContinue,
-            )
-            is TvFirstRunStep.GuestDataPrompt -> TvGuestDataImportScreen(
-                step = step,
-                onImport = onImportGuestData,
-                onKeepSeparate = onKeepGuestDataSeparate,
-            )
-            is TvFirstRunStep.ConfirmNewChannel -> TvStartNewChannelScreen(
-                step = step,
-                onConfirm = onConfirmNewChannel,
-                onBack = onDismissNewChannel,
-            )
+            TvFirstRunStep.Welcome -> TvWelcomeScreen(onLinkPhone, onJustBrowse, onStartNewChannel, onExitApp)
+            is TvFirstRunStep.ShowQr -> TvLinkQrScreen(step, onNewCode, onExpired, onUnlockVault, onCancel)
+            is TvFirstRunStep.CheckSas -> TvLinkSasScreen(step, onMismatch, onNewCode, onCancel)
+            is TvFirstRunStep.Finishing -> TvLinkFinishingScreen(step, onBackFromFinishing, onNewCode, onCancel)
+            is TvFirstRunStep.Linked -> TvLinkSuccessScreen(step, onRenameDevice, onContinue)
+            is TvFirstRunStep.GuestDataPrompt -> TvGuestDataImportScreen(step, onImportGuestData, onKeepGuestDataSeparate)
+            is TvFirstRunStep.ConfirmNewChannel -> TvStartNewChannelScreen(step, onConfirmNewChannel, onDismissNewChannel)
         }
     }
 }
 
-/**
- * S1 Welcome — shown on every launch while `accountMode == unset`.
- * Back or Menu leaves the app without saving any choice.
- */
+@Composable
+private fun TvFirstRunScaffold(
+    title: String,
+    titleSize: TextUnit = 32.sp,
+    titleSpacing: Dp = 24.dp,
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(
+        modifier = modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.Start,
+    ) {
+        Text(text = title, color = TvInk, fontSize = titleSize, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(titleSpacing))
+        content()
+    }
+}
+
+@Composable
+private fun TvFirstRunPromptBlock(
+    message: String,
+    primaryLabel: String,
+    onPrimary: () -> Unit,
+    primaryFocus: FocusRequester,
+    messageColor: Color = TvInk,
+    messageSize: TextUnit = 20.sp,
+    messageWeight: FontWeight = FontWeight.Normal,
+    secondaryLabel: String? = null,
+    onSecondary: () -> Unit = {},
+) {
+    Text(
+        text = message,
+        color = messageColor,
+        fontSize = messageSize,
+        fontWeight = messageWeight,
+        lineHeight = 28.sp,
+        modifier = Modifier.widthIn(max = 760.dp),
+    )
+    Spacer(Modifier.height(24.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        TvFocusButton(primaryLabel, primary = true, onClick = onPrimary, modifier = Modifier.focusRequester(primaryFocus))
+        if (secondaryLabel != null) {
+            TvFocusButton(secondaryLabel, onClick = onSecondary)
+        }
+    }
+}
+
+@Composable
+private fun TvPoliteLiveRegion(text: String) {
+    if (text.isEmpty()) return
+    Box(
+        modifier = Modifier
+            .size(1.dp)
+            .semantics {
+                liveRegion = LiveRegionMode.Polite
+                contentDescription = text
+            },
+    )
+}
+
 @Composable
 private fun TvWelcomeScreen(
     onLinkPhone: () -> Unit,
@@ -166,33 +190,22 @@ private fun TvWelcomeScreen(
     onExitApp: () -> Unit,
 ) {
     val firstCardFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        delay(80)
-        runCatching { firstCardFocus.requestFocus() }
-    }
+    TvDelayedFocus(Unit, target = firstCardFocus)
     BackHandler(enabled = true) { onExitApp() }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .onPreviewKeyEvent { ev ->
-                if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_MENU) {
-                    onExitApp()
-                    true
-                } else {
-                    false
-                }
-            },
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.Start,
+    TvFirstRunScaffold(
+        title = "Welcome to PearTube",
+        titleSize = 36.sp,
+        titleSpacing = 10.dp,
+        modifier = Modifier.onPreviewKeyEvent { ev ->
+            if (ev.type == KeyEventType.KeyDown && ev.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_MENU) {
+                onExitApp()
+                true
+            } else {
+                false
+            }
+        },
     ) {
-        Text(
-            text = "Welcome to PearTube",
-            color = TvInk,
-            fontSize = 36.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(10.dp))
         Text(
             text = "Watch on this TV. Link it to your phone to bring your library with you.",
             color = TvDim,
@@ -201,18 +214,13 @@ private fun TvWelcomeScreen(
             modifier = Modifier.widthIn(max = 760.dp),
         )
         Spacer(Modifier.height(36.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
-        ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
             TvWelcomeOptionCard(
                 title = "Link with your phone",
                 description = "Scan a code with the PearTube app on your phone.",
                 emphasis = TvCardEmphasis.Primary,
                 onClick = onLinkPhone,
-                modifier = Modifier
-                    .weight(1f)
-                    .focusRequester(firstCardFocus),
+                modifier = Modifier.weight(1f).focusRequester(firstCardFocus),
             )
             TvWelcomeOptionCard(
                 title = "Just browse",
@@ -255,15 +263,6 @@ private fun TvWelcomeOptionCard(
         emphasis == TvCardEmphasis.Primary -> TvBrand
         else -> Color.Transparent
     }
-    val titleColor = when {
-        focused -> TvPearlInk
-        emphasis == TvCardEmphasis.Quiet -> TvInk.copy(alpha = 0.88f)
-        else -> TvInk
-    }
-    val descColor = when {
-        focused -> TvPearlInk.copy(alpha = 0.80f)
-        else -> TvDim
-    }
     Column(
         modifier = modifier
             .height(210.dp)
@@ -275,32 +274,30 @@ private fun TvWelcomeOptionCard(
             .clip(shape)
             .background(bg)
             .border(if (focused) 2.5.dp else if (emphasis == TvCardEmphasis.Primary) 1.5.dp else 0.dp, borderColor, shape)
-            .tvClickable(
-                onFocusChange = { focused = it },
-                onClick = onClick,
-            )
+            .tvClickable(onFocusChange = { focused = it }, onClick = onClick)
             .padding(24.dp),
         verticalArrangement = Arrangement.SpaceBetween,
     ) {
         Text(
             text = title,
-            color = titleColor,
+            color = when {
+                focused -> TvPearlInk
+                emphasis == TvCardEmphasis.Quiet -> TvInk.copy(alpha = 0.88f)
+                else -> TvInk
+            },
             fontSize = 22.sp,
             fontWeight = FontWeight.Bold,
             lineHeight = 28.sp,
         )
         Text(
             text = description,
-            color = descColor,
+            color = if (focused) TvPearlInk.copy(alpha = 0.80f) else TvDim,
             fontSize = 18.sp,
             lineHeight = 25.sp,
         )
     }
 }
 
-/**
- * S2 Link — show the QR code (QR-ONLY, no short code).
- */
 @Composable
 private fun TvLinkQrScreen(
     step: TvFirstRunStep.ShowQr,
@@ -316,11 +313,7 @@ private fun TvLinkQrScreen(
     var announcedThirtySec by remember(step.sessionId) { mutableStateOf(false) }
 
     BackHandler(enabled = true) { onCancel() }
-
-    LaunchedEffect(step.subState, step.sessionId) {
-        delay(80)
-        runCatching { primaryFocus.requestFocus() }
-    }
+    TvDelayedFocus(step.subState, step.sessionId, target = primaryFocus)
 
     LaunchedEffect(step.subState, step.expiresAtMs, step.sessionId) {
         if (step.subState != TvLinkQrSubState.Waiting || step.expiresAtMs <= 0L) return@LaunchedEffect
@@ -344,222 +337,95 @@ private fun TvLinkQrScreen(
         }
     }
 
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text(
-            text = "Link with your phone",
-            color = TvInk,
-            fontSize = 32.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(28.dp))
-
+    TvFirstRunScaffold(title = "Link with your phone", titleSpacing = 28.dp) {
         when (step.subState) {
             TvLinkQrSubState.Preparing -> {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    CircularProgressIndicator(
-                        color = TvBrand,
-                        strokeWidth = 3.dp,
-                        modifier = Modifier.size(30.dp),
-                    )
-                    Text(
-                        text = "Getting a code ready…",
-                        color = TvInk,
-                        fontSize = 20.sp,
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    CircularProgressIndicator(color = TvBrand, strokeWidth = 3.dp, modifier = Modifier.size(30.dp))
+                    Text("Getting a code ready…", color = TvInk, fontSize = 20.sp)
                 }
                 Spacer(Modifier.height(28.dp))
-                TvFocusButton(
-                    label = "Cancel",
-                    onClick = onCancel,
-                    modifier = Modifier.focusRequester(primaryFocus),
-                )
+                TvFocusButton("Cancel", onClick = onCancel, modifier = Modifier.focusRequester(primaryFocus))
             }
 
             TvLinkQrSubState.Waiting -> {
-                val remainingSec = if (step.expiresAtMs > 0L) {
-                    ((step.expiresAtMs - nowMs).coerceAtLeast(0L) / 1_000L).toInt()
-                } else {
-                    0
-                }
-                val countdownText = TvFirstRunLogic.formatCountdown(remainingSec)
+                val remainingSec = if (step.expiresAtMs > 0L) ((step.expiresAtMs - nowMs).coerceAtLeast(0L) / 1_000L).toInt() else 0
                 val isWarning = remainingSec in 1..TvFirstRunLogic.QR_WARNING_THRESHOLD_SEC
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(48.dp),
-                ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(48.dp)) {
                     Box(
                         modifier = Modifier
                             .size(368.dp)
                             .clip(RoundedCornerShape(18.dp))
                             .background(TvWhite)
                             .focusProperties { canFocus = false }
-                            .semantics {
-                                contentDescription = "QR code to link this TV with your phone"
-                            },
+                            .semantics { contentDescription = "QR code to link this TV with your phone" },
                         contentAlignment = Alignment.Center,
                     ) {
-                        QrCodeView(
-                            data = step.qrPayload,
-                            modifier = Modifier
-                                .size(360.dp)
-                                .focusProperties { canFocus = false },
-                        )
+                        QrCodeView(step.qrPayload, Modifier.size(360.dp).focusProperties { canFocus = false })
                     }
-
-                    Column(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                    ) {
-                        Text(
-                            text = "1. Open PearTube on your phone.",
-                            color = TvInk,
-                            fontSize = 18.sp,
-                            lineHeight = 26.sp,
-                        )
-                        Text(
-                            text = "2. Go to Settings → Linked Devices → Link a TV.",
-                            color = TvInk,
-                            fontSize = 18.sp,
-                            lineHeight = 26.sp,
-                        )
-                        Text(
-                            text = "3. Scan this code.",
-                            color = TvInk,
-                            fontSize = 18.sp,
-                            lineHeight = 26.sp,
-                        )
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                        listOf(
+                            "1. Open PearTube on your phone.",
+                            "2. Go to Settings → Linked Devices → Link a TV.",
+                            "3. Scan this code.",
+                        ).forEach { Text(it, color = TvInk, fontSize = 18.sp, lineHeight = 26.sp) }
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "Code works for $countdownText",
+                            text = "Code works for ${TvFirstRunLogic.formatCountdown(remainingSec)}",
                             color = if (isWarning) TvWarn else TvDim,
                             fontSize = 18.sp,
                             fontWeight = if (isWarning) FontWeight.Bold else FontWeight.Medium,
                         )
-                        if (liveAnnouncement.isNotEmpty()) {
-                            Box(
-                                modifier = Modifier
-                                    .size(1.dp)
-                                    .semantics {
-                                        liveRegion = LiveRegionMode.Polite
-                                        contentDescription = liveAnnouncement
-                                    },
-                            )
-                        }
+                        TvPoliteLiveRegion(liveAnnouncement)
                         Spacer(Modifier.height(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            TvFocusButton(
-                                label = "New code",
-                                primary = true,
-                                onClick = onNewCode,
-                                modifier = Modifier.focusRequester(primaryFocus),
-                            )
-                            TvFocusButton(
-                                label = "Cancel",
-                                onClick = onCancel,
-                            )
+                            TvFocusButton("New code", primary = true, onClick = onNewCode, modifier = Modifier.focusRequester(primaryFocus))
+                            TvFocusButton("Cancel", onClick = onCancel)
                         }
                     }
                 }
             }
 
-            TvLinkQrSubState.Expired -> {
-                Text(
-                    text = "This code has expired.",
-                    color = TvWarn,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.height(24.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    TvFocusButton(
-                        label = "New code",
-                        primary = true,
-                        onClick = onNewCode,
-                        modifier = Modifier.focusRequester(primaryFocus),
-                    )
-                    TvFocusButton(
-                        label = "Cancel",
-                        onClick = onCancel,
-                    )
-                }
-            }
+            TvLinkQrSubState.Expired -> TvFirstRunPromptBlock(
+                message = "This code has expired.",
+                messageColor = TvWarn,
+                messageSize = 22.sp,
+                messageWeight = FontWeight.SemiBold,
+                primaryLabel = "New code",
+                onPrimary = onNewCode,
+                primaryFocus = primaryFocus,
+                secondaryLabel = "Cancel",
+                onSecondary = onCancel,
+            )
 
-            TvLinkQrSubState.NoNetwork -> {
-                Text(
-                    text = "This TV can't make a code right now. Check its internet connection.",
-                    color = TvInk,
-                    fontSize = 20.sp,
-                    lineHeight = 28.sp,
-                    modifier = Modifier.widthIn(max = 720.dp),
-                )
-                Spacer(Modifier.height(24.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    TvFocusButton(
-                        label = "Try again",
-                        primary = true,
-                        onClick = onNewCode,
-                        modifier = Modifier.focusRequester(primaryFocus),
-                    )
-                    TvFocusButton(
-                        label = "Cancel",
-                        onClick = onCancel,
-                    )
-                }
-            }
+            TvLinkQrSubState.NoNetwork -> TvFirstRunPromptBlock(
+                message = "This TV can't make a code right now. Check its internet connection.",
+                primaryLabel = "Try again",
+                onPrimary = onNewCode,
+                primaryFocus = primaryFocus,
+                secondaryLabel = "Cancel",
+                onSecondary = onCancel,
+            )
 
-            TvLinkQrSubState.VaultLocked -> {
-                Text(
-                    text = "Unlock this TV's vault before linking with your phone.",
-                    color = TvInk,
-                    fontSize = 20.sp,
-                    lineHeight = 28.sp,
-                )
-                Spacer(Modifier.height(24.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    TvFocusButton(
-                        label = "Unlock Vault",
-                        primary = true,
-                        onClick = onUnlockVault,
-                        modifier = Modifier.focusRequester(primaryFocus),
-                    )
-                    TvFocusButton(
-                        label = "Cancel",
-                        onClick = onCancel,
-                    )
-                }
-            }
+            TvLinkQrSubState.VaultLocked -> TvFirstRunPromptBlock(
+                message = "Unlock this TV's vault before linking with your phone.",
+                primaryLabel = "Unlock Vault",
+                onPrimary = onUnlockVault,
+                primaryFocus = primaryFocus,
+                secondaryLabel = "Cancel",
+                onSecondary = onCancel,
+            )
 
-            TvLinkQrSubState.UnsupportedEngine -> {
-                Text(
-                    text = "Update PearTube on this TV to link with your phone.",
-                    color = TvInk,
-                    fontSize = 20.sp,
-                    lineHeight = 28.sp,
-                    modifier = Modifier.widthIn(max = 720.dp),
-                )
-                Spacer(Modifier.height(24.dp))
-                TvFocusButton(
-                    label = "Cancel",
-                    primary = true,
-                    onClick = onCancel,
-                    modifier = Modifier.focusRequester(primaryFocus),
-                )
-            }
+            TvLinkQrSubState.UnsupportedEngine -> TvFirstRunPromptBlock(
+                message = "Update PearTube on this TV to link with your phone.",
+                primaryLabel = "Cancel",
+                onPrimary = onCancel,
+                primaryFocus = primaryFocus,
+            )
         }
     }
 }
 
-/**
- * S3 Check the numbers — phone-only SAS approval.
- */
 @Composable
 private fun TvLinkSasScreen(
     step: TvFirstRunStep.CheckSas,
@@ -569,35 +435,15 @@ private fun TvLinkSasScreen(
 ) {
     val initialFocus = remember { FocusRequester() }
     BackHandler(enabled = true) { onCancel() }
+    TvDelayedFocus(step.failure, step.sasCode, target = initialFocus)
 
-    LaunchedEffect(step.failure, step.sasCode) {
-        delay(80)
-        runCatching { initialFocus.requestFocus() }
-    }
-
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.Start,
-    ) {
-        Text(
-            text = "Check the numbers",
-            color = TvInk,
-            fontSize = 32.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(24.dp))
-
+    TvFirstRunScaffold(title = "Check the numbers") {
         when (step.failure) {
             TvSasFailure.None -> {
                 val spaced = formatSasSpaced(step.sasCode)
                 val accessible = formatSasAccessible(step.sasCode)
                 if (spaced.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .tvPanel(RoundedCornerShape(18.dp))
-                            .padding(horizontal = 36.dp, vertical = 20.dp),
-                    ) {
+                    Box(Modifier.tvPanel(RoundedCornerShape(18.dp)).padding(horizontal = 36.dp, vertical = 20.dp)) {
                         Text(
                             text = spaced,
                             color = TvInk,
@@ -605,15 +451,13 @@ private fun TvLinkSasScreen(
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
                             letterSpacing = 12.sp,
-                            modifier = Modifier.semantics {
-                                contentDescription = accessible
-                            },
+                            modifier = Modifier.semantics { contentDescription = accessible },
                         )
                     }
                     Spacer(Modifier.height(24.dp))
                 }
                 Text(
-                    text = "Your phone shows 4 numbers too. If they match, tap Link on your phone.",
+                    "Your phone shows 4 numbers too. If they match, tap Link on your phone.",
                     color = TvInk,
                     fontSize = 18.sp,
                     lineHeight = 26.sp,
@@ -621,96 +465,41 @@ private fun TvLinkSasScreen(
                 )
                 if (step.phoneName.isNotBlank()) {
                     Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "Phone: ${step.phoneName}",
-                        color = TvDim,
-                        fontSize = 18.sp,
-                    )
+                    Text("Phone: ${step.phoneName}", color = TvDim, fontSize = 18.sp)
                 }
                 Spacer(Modifier.height(18.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    CircularProgressIndicator(
-                        color = TvBrand,
-                        strokeWidth = 2.5.dp,
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Text(
-                        text = "Waiting for your phone…",
-                        color = TvDim,
-                        fontSize = 18.sp,
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator(color = TvBrand, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+                    Text("Waiting for your phone…", color = TvDim, fontSize = 18.sp)
                 }
                 Spacer(Modifier.height(28.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    TvFocusButton(
-                        label = "Numbers don't match",
-                        accent = TvDanger,
-                        onClick = onMismatch,
-                    )
-                    TvFocusButton(
-                        label = "Cancel",
-                        onClick = onCancel,
-                        modifier = Modifier.focusRequester(initialFocus),
-                    )
+                    TvFocusButton("Numbers don't match", accent = TvDanger, onClick = onMismatch)
+                    TvFocusButton("Cancel", onClick = onCancel, modifier = Modifier.focusRequester(initialFocus))
                 }
             }
 
-            TvSasFailure.Mismatch -> {
-                Text(
-                    text = "Linking stopped. Nothing changed on this TV. If this keeps happening, make sure only your phone is scanning.",
-                    color = TvInk,
-                    fontSize = 20.sp,
-                    lineHeight = 28.sp,
-                    modifier = Modifier.widthIn(max = 760.dp),
-                )
-                Spacer(Modifier.height(24.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    TvFocusButton(
-                        label = "Try again",
-                        primary = true,
-                        onClick = onTryAgain,
-                        modifier = Modifier.focusRequester(initialFocus),
-                    )
-                    TvFocusButton(
-                        label = "Back",
-                        onClick = onCancel,
-                    )
-                }
-            }
+            TvSasFailure.Mismatch -> TvFirstRunPromptBlock(
+                message = "Linking stopped. Nothing changed on this TV. If this keeps happening, make sure only your phone is scanning.",
+                primaryLabel = "Try again",
+                onPrimary = onTryAgain,
+                primaryFocus = initialFocus,
+                secondaryLabel = "Back",
+                onSecondary = onCancel,
+            )
 
-            TvSasFailure.Denied -> {
-                Text(
-                    text = "Your phone didn't approve the link. Nothing changed on this TV.",
-                    color = TvInk,
-                    fontSize = 20.sp,
-                    lineHeight = 28.sp,
-                    modifier = Modifier.widthIn(max = 760.dp),
-                )
-                Spacer(Modifier.height(24.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    TvFocusButton(
-                        label = "Try again",
-                        primary = true,
-                        onClick = onTryAgain,
-                        modifier = Modifier.focusRequester(initialFocus),
-                    )
-                    TvFocusButton(
-                        label = "Back",
-                        onClick = onCancel,
-                    )
-                }
-            }
+            TvSasFailure.Denied -> TvFirstRunPromptBlock(
+                message = "Your phone didn't approve the link. Nothing changed on this TV.",
+                primaryLabel = "Try again",
+                onPrimary = onTryAgain,
+                primaryFocus = initialFocus,
+                secondaryLabel = "Back",
+                onSecondary = onCancel,
+            )
         }
     }
 }
 
-/**
- * S4 Finishing — 3-step checklist (`Connecting to your account` -> `Checking your channel` -> `Loading your library`).
- * No buttons while in progress; Back shows a wait note without cancelling.
- */
 @Composable
 private fun TvLinkFinishingScreen(
     step: TvFirstRunStep.Finishing,
@@ -720,85 +509,33 @@ private fun TvLinkFinishingScreen(
 ) {
     val retryFocus = remember { FocusRequester() }
     BackHandler(enabled = true) { onBackPressed() }
-
-    LaunchedEffect(step.failure) {
-        if (step.failure != null) {
-            delay(80)
-            runCatching { retryFocus.requestFocus() }
-        }
-    }
+    TvDelayedFocus(step.failure, target = retryFocus, enabled = step.failure != null)
 
     val lastCompletedAnnouncement = remember(step.completedStages) {
-        TvLinkingFinishStage.entries
-            .lastOrNull { it in step.completedStages }
-            ?.let { "${it.label} complete" }
-            .orEmpty()
+        TvLinkingFinishStage.entries.lastOrNull { it in step.completedStages }?.let { "${it.label} complete" }.orEmpty()
     }
 
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.Start,
-    ) {
-        Text(
-            text = "Linking this TV",
-            color = TvInk,
-            fontSize = 32.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(24.dp))
-
+    TvFirstRunScaffold(title = "Linking this TV") {
         if (step.failure != null) {
-            Text(
-                text = step.failure.userMessage,
-                color = TvInk,
-                fontSize = 20.sp,
-                lineHeight = 28.sp,
-                modifier = Modifier.widthIn(max = 760.dp),
+            TvFirstRunPromptBlock(
+                message = step.failure.userMessage,
+                primaryLabel = "Try again",
+                onPrimary = onTryAgain,
+                primaryFocus = retryFocus,
+                secondaryLabel = "Back to browsing",
+                onSecondary = onBackToBrowsing,
             )
-            Spacer(Modifier.height(24.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                TvFocusButton(
-                    label = "Try again",
-                    primary = true,
-                    onClick = onTryAgain,
-                    modifier = Modifier.focusRequester(retryFocus),
-                )
-                TvFocusButton(
-                    label = "Back to browsing",
-                    onClick = onBackToBrowsing,
-                )
-            }
         } else {
             Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
                 TvLinkingFinishStage.entries.forEach { item ->
                     val done = item in step.completedStages
                     val active = !done && step.stage == item
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        Box(
-                            modifier = Modifier.size(26.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                        Box(Modifier.size(26.dp), contentAlignment = Alignment.Center) {
                             when {
-                                done -> Text(
-                                    text = "✓",
-                                    color = TvAccent,
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                                active -> CircularProgressIndicator(
-                                    color = TvBrand,
-                                    strokeWidth = 2.5.dp,
-                                    modifier = Modifier.size(22.dp),
-                                )
-                                else -> Text(
-                                    text = "○",
-                                    color = TvDim,
-                                    fontSize = 20.sp,
-                                )
+                                done -> Text("✓", color = TvAccent, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                                active -> CircularProgressIndicator(color = TvBrand, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+                                else -> Text("○", color = TvDim, fontSize = 20.sp)
                             }
                         }
                         Text(
@@ -814,31 +551,15 @@ private fun TvLinkFinishingScreen(
                     }
                 }
             }
-            if (lastCompletedAnnouncement.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .size(1.dp)
-                        .semantics {
-                            liveRegion = LiveRegionMode.Polite
-                            contentDescription = lastCompletedAnnouncement
-                        },
-                )
-            }
+            TvPoliteLiveRegion(lastCompletedAnnouncement)
             step.backWaitNote?.let { note ->
                 Spacer(Modifier.height(24.dp))
-                Text(
-                    text = note,
-                    color = TvDim,
-                    fontSize = 18.sp,
-                )
+                Text(note, color = TvDim, fontSize = 18.sp)
             }
         }
     }
 }
 
-/**
- * S5 Linked — confirmation with optional TV rename and Continue button.
- */
 @Composable
 private fun TvLinkSuccessScreen(
     step: TvFirstRunStep.Linked,
@@ -849,29 +570,10 @@ private fun TvLinkSuccessScreen(
     var renaming by remember { mutableStateOf(false) }
     var draftName by remember(step.deviceName) { mutableStateOf(step.deviceName) }
 
-    BackHandler(enabled = true) {
-        if (renaming) renaming = false else onContinue()
-    }
+    BackHandler(enabled = true) { if (renaming) renaming = false else onContinue() }
+    TvDelayedFocus(renaming, target = continueFocus, enabled = !renaming)
 
-    LaunchedEffect(renaming) {
-        if (!renaming) {
-            delay(80)
-            runCatching { continueFocus.requestFocus() }
-        }
-    }
-
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.Start,
-    ) {
-        Text(
-            text = "This TV is linked",
-            color = TvInk,
-            fontSize = 32.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(14.dp))
+    TvFirstRunScaffold(title = "This TV is linked", titleSpacing = 14.dp) {
         Text(
             text = "Your library, history, and channels from ${step.accountName} are now on this TV.",
             color = TvDim,
@@ -882,72 +584,31 @@ private fun TvLinkSuccessScreen(
         Spacer(Modifier.height(24.dp))
 
         if (renaming) {
-            Column(
-                modifier = Modifier.widthIn(max = 520.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                TvTextField(
-                    value = draftName,
-                    onValueChange = { draftName = it },
-                    placeholder = "TV name",
-                    imeAction = ImeAction.Done,
-                    onSubmit = {
-                        val clean = draftName.trim()
-                        if (clean.isNotEmpty()) {
-                            onRenameDevice(clean)
-                            renaming = false
-                        }
-                    },
-                )
+            val saveName = {
+                val clean = draftName.trim()
+                if (clean.isNotEmpty()) {
+                    onRenameDevice(clean)
+                    renaming = false
+                }
+            }
+            Column(Modifier.widthIn(max = 520.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                TvTextField(draftName, { draftName = it }, "TV name", imeAction = ImeAction.Done, onSubmit = saveName)
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TvFocusButton(
-                        label = "Save",
-                        primary = true,
-                        onClick = {
-                            val clean = draftName.trim()
-                            if (clean.isNotEmpty()) {
-                                onRenameDevice(clean)
-                                renaming = false
-                            }
-                        },
-                    )
-                    TvFocusButton(
-                        label = "Cancel",
-                        onClick = { renaming = false },
-                    )
+                    TvFocusButton("Save", primary = true, onClick = saveName)
+                    TvFocusButton("Cancel", onClick = { renaming = false })
                 }
             }
         } else {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-            ) {
-                Text(
-                    text = "Device name: ${step.deviceName}",
-                    color = TvInk,
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                TvFocusButton(
-                    label = "Rename",
-                    onClick = { renaming = true },
-                )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text("Device name: ${step.deviceName}", color = TvInk, fontSize = 18.sp, fontWeight = FontWeight.Medium)
+                TvFocusButton("Rename", onClick = { renaming = true })
             }
             Spacer(Modifier.height(28.dp))
-            TvFocusButton(
-                label = "Continue",
-                primary = true,
-                onClick = onContinue,
-                modifier = Modifier.focusRequester(continueFocus),
-            )
+            TvFocusButton("Continue", primary = true, onClick = onContinue, modifier = Modifier.focusRequester(continueFocus))
         }
     }
 }
 
-/**
- * S6 Bring over guest data? — strictly non-destructive (no Replace option).
- * Initial focus and Back both map to Keep separate.
- */
 @Composable
 private fun TvGuestDataImportScreen(
     step: TvFirstRunStep.GuestDataPrompt,
@@ -957,61 +618,21 @@ private fun TvGuestDataImportScreen(
     val keepSeparateFocus = remember { FocusRequester() }
     val tryAgainFocus = remember { FocusRequester() }
     BackHandler(enabled = !step.busy) { onKeepSeparate() }
-
-    LaunchedEffect(step.error) {
-        delay(80)
-        if (step.error != null) {
-            runCatching { tryAgainFocus.requestFocus() }
-        } else {
-            runCatching { keepSeparateFocus.requestFocus() }
-        }
-    }
+    TvDelayedFocus(step.error, target = if (step.error != null) tryAgainFocus else keepSeparateFocus)
 
     val lines = remember(step.summary) { step.summary.nonZeroLines() }
 
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.Start,
-    ) {
-        Text(
-            text = "Bring over what you watched?",
-            color = TvInk,
-            fontSize = 32.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(16.dp))
-
+    TvFirstRunScaffold(title = "Bring over what you watched?", titleSpacing = 16.dp) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            lines.forEach { line ->
-                Text(
-                    text = "• $line",
-                    color = TvInk,
-                    fontSize = 18.sp,
-                    lineHeight = 26.sp,
-                )
-            }
+            lines.forEach { Text("• $it", color = TvInk, fontSize = 18.sp, lineHeight = 26.sp) }
         }
-
         step.error?.let { err ->
             Spacer(Modifier.height(20.dp))
-            Text(
-                text = err,
-                color = TvDanger,
-                fontSize = 18.sp,
-                lineHeight = 26.sp,
-            )
+            Text(err, color = TvDanger, fontSize = 18.sp, lineHeight = 26.sp)
         }
-
         Spacer(Modifier.height(28.dp))
-        Row(
-            modifier = Modifier.widthIn(max = 840.dp),
-            horizontalArrangement = Arrangement.spacedBy(20.dp),
-        ) {
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+        Row(modifier = Modifier.widthIn(max = 840.dp), horizontalArrangement = Arrangement.spacedBy(20.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 TvFocusButton(
                     label = if (step.error != null) "Try again" else "Add to my account",
                     primary = step.error != null,
@@ -1019,17 +640,9 @@ private fun TvGuestDataImportScreen(
                     onClick = onImport,
                     modifier = if (step.error != null) Modifier.focusRequester(tryAgainFocus) else Modifier,
                 )
-                Text(
-                    text = "These will show on all your linked devices.",
-                    color = TvDim,
-                    fontSize = 15.sp,
-                    lineHeight = 22.sp,
-                )
+                Text("These will show on all your linked devices.", color = TvDim, fontSize = 15.sp, lineHeight = 22.sp)
             }
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 TvFocusButton(
                     label = "Keep separate",
                     primary = step.error == null,
@@ -1037,20 +650,12 @@ private fun TvGuestDataImportScreen(
                     onClick = onKeepSeparate,
                     modifier = Modifier.focusRequester(keepSeparateFocus),
                 )
-                Text(
-                    text = "They stay on this TV only. You can add them later in Account.",
-                    color = TvDim,
-                    fontSize = 15.sp,
-                    lineHeight = 22.sp,
-                )
+                Text("They stay on this TV only. You can add them later in Account.", color = TvDim, fontSize = 15.sp, lineHeight = 22.sp)
             }
         }
     }
 }
 
-/**
- * S8 Start a new channel — explicit confirmation before creating a standalone TV channel.
- */
 @Composable
 private fun TvStartNewChannelScreen(
     step: TvFirstRunStep.ConfirmNewChannel,
@@ -1059,24 +664,9 @@ private fun TvStartNewChannelScreen(
 ) {
     val startFocus = remember { FocusRequester() }
     BackHandler(enabled = !step.busy) { onBack() }
+    TvDelayedFocus(Unit, target = startFocus)
 
-    LaunchedEffect(Unit) {
-        delay(80)
-        runCatching { startFocus.requestFocus() }
-    }
-
-    Column(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.Start,
-    ) {
-        Text(
-            text = "Start a new channel on this TV?",
-            color = TvInk,
-            fontSize = 32.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.height(14.dp))
+    TvFirstRunScaffold(title = "Start a new channel on this TV?", titleSpacing = 14.dp) {
         Text(
             text = "This TV gets its own channel and library. It won't share anything with your phone. To use your phone's account, choose Link with your phone instead.",
             color = TvDim,
@@ -1086,33 +676,16 @@ private fun TvStartNewChannelScreen(
         )
         step.error?.let { err ->
             Spacer(Modifier.height(16.dp))
-            Text(
-                text = err,
-                color = TvDanger,
-                fontSize = 18.sp,
-            )
+            Text(err, color = TvDanger, fontSize = 18.sp)
         }
         Spacer(Modifier.height(28.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            TvFocusButton(
-                label = "Start channel",
-                primary = true,
-                busy = step.busy,
-                onClick = onConfirm,
-                modifier = Modifier.focusRequester(startFocus),
-            )
-            TvFocusButton(
-                label = "Back",
-                enabled = !step.busy,
-                onClick = onBack,
-            )
+            TvFocusButton("Start channel", primary = true, busy = step.busy, onClick = onConfirm, modifier = Modifier.focusRequester(startFocus))
+            TvFocusButton("Back", enabled = !step.busy, onClick = onBack)
         }
     }
 }
 
-/**
- * S7 Inline guest gate for channel-only actions (no error toast).
- */
 @Composable
 fun TvGuestChannelGate(
     onLinkTv: () -> Unit,
@@ -1126,16 +699,7 @@ fun TvGuestChannelGate(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Text(
-            text = "Link this TV or start a channel to use this.",
-            color = TvInk,
-            fontSize = 16.sp,
-            modifier = Modifier.weight(1f, fill = false),
-        )
-        TvFocusButton(
-            label = "Link TV",
-            primary = true,
-            onClick = onLinkTv,
-        )
+        Text("Link this TV or start a channel to use this.", color = TvInk, fontSize = 16.sp, modifier = Modifier.weight(1f, fill = false))
+        TvFocusButton("Link TV", primary = true, onClick = onLinkTv)
     }
 }

@@ -7,18 +7,20 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const VALID_TIERS = new Set(['0', '1', '2', '3', '4', 'all'])
 const VALID_RUNTIMES = new Set(['js', 'rust', 'both'])
 
-function printHelp () {
-  console.log([
-    'Usage: node test/e2e_unified/run.mjs [options]',
-    '',
-    'Options:',
-    '  --tier=0|1|2|3|4|all    Select test tier to run (default: all)',
-    '  --runtime=js|rust|both  Target relay runtime (default: js)',
-    '  --help, -h              Show this help message'
-  ].join('\n'))
+function printHelp() {
+  console.log(
+    [
+      'Usage: node test/e2e_unified/run.mjs [options]',
+      '',
+      'Options:',
+      '  --tier=0|1|2|3|4|all    Select test tier to run (default: all)',
+      '  --runtime=js|rust|both  Target relay runtime (default: js)',
+      '  --help, -h              Show this help message'
+    ].join('\n')
+  )
 }
 
-function parseArgs (argv) {
+function parseArgs(argv) {
   let tier = 'all'
   let runtime = 'js'
   let help = false
@@ -40,13 +42,14 @@ function parseArgs (argv) {
   return { tier, runtime, help }
 }
 
-function selectFiles (tier) {
+function selectFiles(tier) {
   const entries = readdirSync(HERE).sort()
-  const prefix = tier === 'all' ? /^tier[0-4]_.*\.test\.js$/ : new RegExp(`^tier${tier}_.*\\.test\\.js$`)
-  return entries.filter(name => prefix.test(name)).map(name => join(HERE, name))
+  const prefix =
+    tier === 'all' ? /^tier[0-4]_.*\.test\.js$/ : new RegExp(`^tier${tier}_.*\\.test\\.js$`)
+  return entries.filter((name) => prefix.test(name)).map((name) => join(HERE, name))
 }
 
-function runNodeTest (files, runtime) {
+function runNodeTest(files, runtime) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ['--test', '--test-force-exit', ...files], {
       stdio: 'inherit',
@@ -60,7 +63,7 @@ function runNodeTest (files, runtime) {
   })
 }
 
-async function main () {
+async function main() {
   const parsed = parseArgs(process.argv.slice(2))
   if (parsed.help) {
     printHelp()
@@ -75,10 +78,10 @@ async function main () {
 }
 
 main()
-  .then(code => {
+  .then((code) => {
     process.exitCode = code
   })
-  .catch(err => {
+  .catch((err) => {
     console.error(err.message || err)
     process.exitCode = 1
   })

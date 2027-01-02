@@ -5,27 +5,26 @@ import android.content.Intent
 import android.os.Environment
 import android.os.PowerManager
 import android.os.StatFs
+import android.util.Log
 import com.peartube.app.AccountState
 import com.peartube.app.AccountSyncStatus
 import com.peartube.app.CastStatus
-import com.peartube.app.ClaimDeviceResult
 import com.peartube.app.Entry
-import com.peartube.app.GlobalHit
 import com.peartube.app.IdentityInfo
 import com.peartube.app.OpenUriResult
 import com.peartube.app.PairEvent
 import com.peartube.app.PairStatus
-import com.peartube.app.RecoveryPhraseDraft
 import com.peartube.app.Settings
 import com.peartube.app.SourceSpec
 import com.peartube.app.Status
-import com.peartube.app.VaultSetupResult
 import com.peartube.app.VaultStatus
-import com.peartube.app.VaultUnlockResult
+import com.peartube.shared.BaseWorkerRpc
 import com.peartube.shared.EngineBridge
 import com.peartube.shared.EngineTransport
 import com.peartube.shared.IpcTransport
 import com.peartube.shared.NativeTransport
+import com.peartube.shared.dispatchCommonWorkerEvent
+import com.peartube.shared.startBareWorklet
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -49,10 +48,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
-import to.holepunch.bare.kit.Ipc
 import to.holepunch.bare.kit.Worklet
 import to.holepunch.bare.stow.host.Ipc as StowIpc
-import kotlin.time.Duration.Companion.seconds
 import java.io.File
 import java.util.concurrent.Executors
 
@@ -167,7 +164,7 @@ class ReceiverWorkletSession(
     private val onCommandWake: ((TvCommand) -> Unit)? = null,
     private val autoRead: Boolean = false,
     internal val available: StateFlow<Boolean> = MutableStateFlow(true),
-) {
+) : BaseWorkerRpc() {
     private val castDir = File(storeDir, "cast").path
 
     private val _info = MutableStateFlow<TvReceiverInfo?>(null)
@@ -516,158 +513,24 @@ class ReceiverWorkletSession(
         return res
     }
 
-    suspend fun normalizeSettings(raw: JSONObject, requireChannel: Boolean = false): Settings {
-        val params = JSONObject()
-            .put("settings", raw)
-            .put("requireChannel", requireChannel)
-        val res = call("normalizeSettings", params) as? JSONObject ?: JSONObject()
-        return Settings.fromJson(res)
+    override suspend fun status(): Status =
+        super.status().also { updateApiUrl(it.apiUrl) }
+
+    override suspend fun pairStart(
+        deviceName: String,
+        ttlMs: Long?,
+        mode: String,
+    ): PairStatus = if (mode.equals("candidate", ignoreCase = true)) {
+        // Serialize candidate host start with startLock so any already-running startNodeAndReceiver
+        // finishes first, and any queued stale reopen observes the bumped Linking epoch inside
+        // startLock and aborts before tearing down the live candidate node.
+        startLock.withLock { super.pairStart(deviceName, ttlMs, mode) }
+    } else {
+        super.pairStart(deviceName, ttlMs, mode)
     }
-
-    suspend fun status(): Status {
-        val st = Status.from(call("status") as? JSONObject ?: JSONObject())
-        updateApiUrl(st.apiUrl)
-        return st
-    }
-
-    suspend fun search(id: String? = null): List<Entry> {
-        val list = call("search", JSONObject().put("id", id ?: JSONObject.NULL)) as? JSONArray ?: return emptyList()
-        return List(list.length()) { Entry.from(list.getJSONObject(it)) }
-    }
-
-    // `cached`: only the rows the engine already holds for this search; no relay is asked.
-    suspend fun searchGlobal(query: String, id: String = "", cached: Boolean = false): List<GlobalHit> {
-        val params = JSONObject().put("query", query).put("id", id.ifBlank { JSONObject.NULL }).put("cached", cached)
-        val list = call("searchGlobal", params) as? JSONArray ?: return emptyList()
-        return List(list.length()) { GlobalHit.from(list.getJSONObject(it)) }
-    }
-
-    suspend fun openUri(uri: String): OpenUriResult =
-        OpenUriResult.from(call("openUri", JSONObject().put("uri", uri)) as? JSONObject ?: JSONObject())
-
-    suspend fun focusSource(key: String) {
-        call("focusSource", JSONObject().put("key", key))
-    }
-
-    suspend fun identity(revealMnemonic: Boolean = false): IdentityInfo =
-        IdentityInfo.from(call("identity", JSONObject().put("revealMnemonic", revealMnemonic)) as? JSONObject ?: JSONObject())
-
-    suspend fun ensureVault(): JSONObject =
-        (call("ensureVault", JSONObject()) as? JSONObject) ?: JSONObject()
-
-    suspend fun migrateLocalLibrary(): JSONObject =
-        (call("migrateLocalLibrary", JSONObject()) as? JSONObject) ?: JSONObject()
-
-    suspend fun pairStart(
-        deviceName: String = "",
-        ttlMs: Long? = null,
-        mode: String = "inviter",
-    ): PairStatus {
-        val params = JSONObject().put("mode", mode)
-        if (deviceName.isNotBlank()) params.put("deviceName", deviceName)
-        if (ttlMs != null && ttlMs > 0L) params.put("ttlMs", ttlMs)
-        return if (mode.equals("candidate", ignoreCase = true)) {
-            // Serialize candidate host start with startLock so any already-running startNodeAndReceiver
-            // finishes first, and any queued stale reopen observes the bumped Linking epoch inside
-            // startLock and aborts before tearing down the live candidate node.
-            startLock.withLock {
-                PairStatus.from(call("pairStart", params) as? JSONObject)
-            }
-        } else {
-            PairStatus.from(call("pairStart", params) as? JSONObject)
-        }
-    }
-
-    suspend fun pairCancel(reason: String = "cancelled"): PairStatus =
-        PairStatus.from(call("pairCancel", JSONObject().put("reason", reason)) as? JSONObject)
-
-    suspend fun pairStatus(): PairStatus =
-        PairStatus.from(call("pairStatus") as? JSONObject)
-
-    suspend fun pairApprove(requestId: String): JSONObject =
-        (call("pairApprove", JSONObject().put("requestId", requestId)) as? JSONObject) ?: JSONObject()
-
-    suspend fun pairDeny(requestId: String, reason: String = "denied"): JSONObject =
-        (call("pairDeny", JSONObject().put("requestId", requestId).put("reason", reason)) as? JSONObject) ?: JSONObject()
-
-    suspend fun claimDevice(
-        masterSeed: String = "",
-        mnemonic: String = "",
-        alias: String = "",
-    ): ClaimDeviceResult {
-        val params = JSONObject().put("alias", alias)
-        if (masterSeed.isNotBlank()) {
-            params.put("masterSeed", masterSeed)
-        } else if (mnemonic.isNotBlank()) {
-            params.put("mnemonic", mnemonic)
-        }
-        return ClaimDeviceResult.from(call("claimDevice", params) as? JSONObject)
-    }
-
-    suspend fun generateRecoveryPhrase(wordCount: Int = 12): RecoveryPhraseDraft =
-        RecoveryPhraseDraft.from(
-            call("generateRecoveryPhrase", JSONObject().put("wordCount", wordCount)) as? JSONObject,
-        )
-
-    suspend fun renameWriter(writer: String, name: String) {
-        call("renameWriter", JSONObject().put("writer", writer).put("name", name))
-    }
-
-    suspend fun revokeWriter(writer: String, purgeEntries: Boolean = false) {
-        call("revokeWriter", JSONObject().put("writer", writer).put("purgeEntries", purgeEntries))
-    }
-
-    suspend fun vaultStatus(): VaultStatus =
-        VaultStatus.from(call("vaultStatus") as? JSONObject)
-
-    suspend fun vaultSetup(params: JSONObject = JSONObject()): VaultSetupResult =
-        VaultSetupResult.from(call("vaultSetup", params) as? JSONObject)
-
-    suspend fun vaultUnlock(params: JSONObject): VaultUnlockResult =
-        VaultUnlockResult.from(call("vaultUnlock", params) as? JSONObject)
-
-    suspend fun vaultLock(): VaultStatus =
-        VaultStatus.from(call("vaultLock") as? JSONObject)
-
-    suspend fun accountSyncStatus(): AccountSyncStatus =
-        AccountSyncStatus.from(call("accountSyncStatus") as? JSONObject)
-
-    suspend fun accountState(): AccountState =
-        AccountState.from(call("accountState") as? JSONObject)
-
-    suspend fun accountPut(key: String, value: JSONObject): JSONObject =
-        (call("accountPut", JSONObject().put("key", key).put("value", value)) as? JSONObject) ?: JSONObject()
-
-    suspend fun accountDelete(key: String): JSONObject =
-        (call("accountDelete", JSONObject().put("key", key)) as? JSONObject) ?: JSONObject()
-
-    suspend fun removeEntry(key: String) {
-        call("remove", JSONObject().put("key", key))
-    }
-
-    suspend fun clearCache(key: String? = null): Pair<Long, Long> {
-        val res = call("clearCache", JSONObject().put("key", key ?: JSONObject.NULL)) as? JSONObject
-        return (res?.optLong("clearedBytes", 0L) ?: 0L) to (res?.optLong("reclaimedBytes", 0L) ?: 0L)
-    }
-
-    suspend fun setCacheMax(bytes: Long): Long {
-        val res = call("setCacheMax", JSONObject().put("maxBytes", bytes)) as? JSONObject
-        return res?.optLong("cacheMaxBytes", 0L) ?: 0L
-    }
-
-    suspend fun setPlayerActive(active: Boolean) {
-        call("setPlayerActive", JSONObject().put("active", active))
-    }
-
-    suspend fun warm(key: String) {
-        call("warm", JSONObject().put("key", key))
-    }
-
-    suspend fun castStatus(): CastStatus =
-        CastStatus.from(call("castStatus") as? JSONObject)
 
     suspend fun receiverReportState(state: JSONObject) {
-        call("receiverReportState", JSONObject().put("state", state))
+        rpcCall("receiverReportState", JSONObject().put("state", state))
     }
 
     suspend fun reportState(state: JSONObject) {
@@ -682,10 +545,13 @@ class ReceiverWorkletSession(
         bridge.resume()
     }
 
-    private suspend fun call(method: String, params: JSONObject = JSONObject()): Any? {
+    override suspend fun rpcCall(method: String, params: JSONObject): Any? {
         ensureInit()
         return callRaw(method, params)
     }
+
+    internal suspend fun invokeRpc(method: String, params: JSONObject = JSONObject()): Any? =
+        rpcCall(method, params)
 
     private suspend fun callRaw(method: String, params: JSONObject): Any? {
         awaitActive()
@@ -693,21 +559,24 @@ class ReceiverWorkletSession(
     }
 
     internal fun dispatchEvent(event: String, msg: JSONObject) {
+        if (dispatchCommonWorkerEvent(
+                event = event,
+                msg = msg,
+                onUpdate = { _events.tryEmit(ReceiverEvent.Update) },
+                onSources = { _events.tryEmit(ReceiverEvent.Sources(it)) },
+                onVault = { _events.tryEmit(ReceiverEvent.Vault(it)) },
+                onAccount = { _events.tryEmit(ReceiverEvent.Account) },
+                onPair = { _events.tryEmit(ReceiverEvent.Pair(it)) },
+                onPairUpdate = { _events.tryEmit(ReceiverEvent.PairUpdate(it)) },
+                onFatal = { err ->
+                    _error.value = err
+                    _events.tryEmit(ReceiverEvent.Fatal(err))
+                },
+            )
+        ) {
+            return
+        }
         when (event) {
-            "update" -> _events.tryEmit(ReceiverEvent.Update)
-            "sources" -> {
-                val arr = msg.optJSONArray("sources")
-                if (arr != null) {
-                    _events.tryEmit(ReceiverEvent.Sources(List(arr.length()) { SourceSpec.from(arr.getJSONObject(it)) }))
-                }
-                _events.tryEmit(ReceiverEvent.Update)
-            }
-            "vault" -> _events.tryEmit(ReceiverEvent.Vault(VaultStatus.from(msg.optJSONObject("vault"))))
-            "account" -> _events.tryEmit(ReceiverEvent.Account)
-            "pair" -> _events.tryEmit(ReceiverEvent.Pair(PairStatus.from(msg.optJSONObject("pair"))))
-            "pairEvent" -> PairEvent.from(msg.optJSONObject("pairEvent"))?.let {
-                _events.tryEmit(ReceiverEvent.PairUpdate(it))
-            }
             "cast" -> {
                 val castObj = msg.optJSONObject("cast")
                 val recInfo = castObj?.optJSONObject("receiverMode")?.let { raw ->
@@ -730,11 +599,6 @@ class ReceiverWorkletSession(
                     _events.tryEmit(ReceiverEvent.Command(cmd))
                 }
             }
-            "fatal" -> {
-                val err = msg.optString("error")
-                _error.value = err
-                _events.tryEmit(ReceiverEvent.Fatal(err))
-            }
         }
     }
 }
@@ -742,7 +606,7 @@ class ReceiverWorkletSession(
 class ReceiverWorker(
     private val appContext: Context,
     private val canWakeForCast: () -> Boolean = { false },
-) {
+) : BaseWorkerRpc() {
     private val active = MutableStateFlow(false)
     private var castWakeLock: PowerManager.WakeLock? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -793,14 +657,8 @@ class ReceiverWorker(
         active.first { it }
         if (!native) {
             try {
-                val bundle = appContext.assets.open("worker.bundle").use { it.readBytes() }
-                val w = Worklet(appContext)
-                val pipe = Ipc(w)
                 // The receiver setting can change at runtime. Storage must always be suspend-safe.
-                w.start("/worker.bundle", bundle)
-                val stowPipe = StowIpc.fromSlices(pipe::readSlices, pipe::write, kill = { w.terminate() }, timeout = 30.seconds)
-                scope.launch { stowPipe.exited(w.wait()) }
-                stowPipe.ready()
+                val (w, stowPipe) = startBareWorklet(appContext, scope)
                 worklet = w
                 ready.complete(stowPipe)
             } catch (e: Exception) {
@@ -835,38 +693,28 @@ class ReceiverWorker(
                     Intent(appContext, ReceiverActivity::class.java)
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
                 )
-            }
+            }.onFailure { err -> Log.w("PearTubeTV", "wakeActivityForCast failed: ${err.message}") }
         }
     }
 
-    /** Lists mounted external `peer-seed` directories without creating new ones (for legacy identity probing). */
-    fun listExternalPeerStorageDirs(): List<File> {
-        val candidates = buildList {
-            runCatching { appContext.getExternalFilesDirs(null) }.getOrNull()?.filterNotNull()?.let(::addAll)
-            runCatching { appContext.externalMediaDirs }.getOrNull()?.filterNotNull()?.let(::addAll)
-        }
-        return buildList {
-            for (base in candidates) {
-                val state = runCatching { Environment.getExternalStorageState(base) }.getOrDefault("")
-                if (state != Environment.MEDIA_MOUNTED) continue
-                val dir = File(base, "peer-seed")
-                if (dir.isDirectory) add(dir)
-            }
-        }
+    private fun mountedExternalBases(): List<File> = buildList {
+        runCatching { appContext.getExternalFilesDirs(null) }.getOrNull()?.filterNotNull()?.let(::addAll)
+        @Suppress("DEPRECATION")
+        runCatching { appContext.externalMediaDirs }.getOrNull()?.filterNotNull()?.let(::addAll)
+    }.filter { base ->
+        runCatching { Environment.getExternalStorageState(base) }.getOrDefault("") == Environment.MEDIA_MOUNTED
     }
+
+    /** Lists mounted external `peer-seed` directories without creating new ones (for legacy identity probing). */
+    fun listExternalPeerStorageDirs(): List<File> =
+        mountedExternalBases().map { File(it, "peer-seed") }.filter { it.isDirectory }
 
     /** Picks the mounted external SSD / expanded volume with the most free space for P2P seed storage. */
     fun pickPeerStorageDir(): File {
         val internal = File(appContext.noBackupFilesDir, "cast").apply { mkdirs() }
         var bestDir = internal
         var bestAvail = runCatching { StatFs(internal.path).availableBytes }.getOrDefault(0L)
-        val candidates = buildList {
-            runCatching { appContext.getExternalFilesDirs(null) }.getOrNull()?.filterNotNull()?.let(::addAll)
-            runCatching { appContext.externalMediaDirs }.getOrNull()?.filterNotNull()?.let(::addAll)
-        }
-        for (base in candidates) {
-            val state = runCatching { Environment.getExternalStorageState(base) }.getOrDefault("")
-            if (state != Environment.MEDIA_MOUNTED) continue
+        for (base in mountedExternalBases()) {
             val dir = File(base, "peer-seed")
             if (!runCatching { dir.mkdirs(); dir.isDirectory && dir.canWrite() }.getOrDefault(false)) continue
             val avail = runCatching { StatFs(dir.path).availableBytes }.getOrDefault(0L)
@@ -888,17 +736,7 @@ class ReceiverWorker(
         guest: Boolean = false,
         storageDirOverride: String? = null,
         skipAutoMigrate: Boolean = false,
-    ): TvReceiverInfo = session.ensureStarted(
-        name = name,
-        openAuth = openAuth,
-        settings = settings,
-        vaultKey = vaultKey,
-        masterSeed = masterSeed,
-        forceRefreshStorage = forceRefreshStorage,
-        guest = guest,
-        storageDirOverride = storageDirOverride,
-        skipAutoMigrate = skipAutoMigrate,
-    )
+    ): TvReceiverInfo = session.ensureStarted(name, openAuth, settings, vaultKey, masterSeed, forceRefreshStorage, guest, storageDirOverride, skipAutoMigrate)
 
     suspend fun startNodeAndReceiver(
         settings: Settings,
@@ -911,18 +749,7 @@ class ReceiverWorker(
         keepCurrentStorage: Boolean = false,
         skipAutoMigrate: Boolean = false,
         shouldProceed: () -> Boolean = { true },
-    ): Pair<Status, TvReceiverInfo> = session.startNodeAndReceiver(
-        settings = settings,
-        name = name,
-        openAuth = openAuth,
-        masterSeed = masterSeed,
-        vaultKey = vaultKey,
-        guest = guest,
-        storageDirOverride = storageDirOverride,
-        keepCurrentStorage = keepCurrentStorage,
-        skipAutoMigrate = skipAutoMigrate,
-        shouldProceed = shouldProceed,
-    )
+    ): Pair<Status, TvReceiverInfo> = session.startNodeAndReceiver(settings, name, openAuth, masterSeed, vaultKey, guest, storageDirOverride, keepCurrentStorage, skipAutoMigrate, shouldProceed)
 
     suspend fun start(
         settings: Settings,
@@ -933,92 +760,15 @@ class ReceiverWorker(
         storageDirOverride: String? = null,
         keepCurrentStorage: Boolean = false,
         skipAutoMigrate: Boolean = false,
-    ): Status = session.start(
-        settings = settings,
-        masterSeed = masterSeed,
-        vaultKey = vaultKey,
-        useReceiverKey = useReceiverKey,
-        guest = guest,
-        storageDirOverride = storageDirOverride,
-        keepCurrentStorage = keepCurrentStorage,
-        skipAutoMigrate = skipAutoMigrate,
-    )
+    ): Status = session.start(settings, masterSeed, vaultKey, useReceiverKey, guest, storageDirOverride, keepCurrentStorage, skipAutoMigrate)
 
-    suspend fun normalizeSettings(raw: JSONObject, requireChannel: Boolean = false): Settings =
-        session.normalizeSettings(raw, requireChannel)
+    override suspend fun rpcCall(method: String, params: JSONObject): Any? =
+        session.invokeRpc(method, params)
 
-    suspend fun status(): Status = session.status()
+    override suspend fun status(): Status = session.status()
 
-    suspend fun search(id: String? = null): List<Entry> = session.search(id)
-
-    suspend fun searchGlobal(query: String, id: String = "", cached: Boolean = false): List<GlobalHit> =
-        session.searchGlobal(query, id, cached)
-
-    suspend fun openUri(uri: String): OpenUriResult = session.openUri(uri)
-
-    suspend fun focusSource(key: String) = session.focusSource(key)
-
-    suspend fun identity(revealMnemonic: Boolean = false): IdentityInfo = session.identity(revealMnemonic)
-
-    suspend fun ensureVault(): JSONObject = session.ensureVault()
-
-    suspend fun migrateLocalLibrary(): JSONObject = session.migrateLocalLibrary()
-
-    suspend fun pairStart(
-        deviceName: String = "",
-        ttlMs: Long? = null,
-        mode: String = "inviter",
-    ): PairStatus = session.pairStart(deviceName = deviceName, ttlMs = ttlMs, mode = mode)
-
-    suspend fun pairCancel(reason: String = "cancelled"): PairStatus = session.pairCancel(reason)
-
-    suspend fun pairStatus(): PairStatus = session.pairStatus()
-
-    suspend fun pairApprove(requestId: String): JSONObject = session.pairApprove(requestId)
-
-    suspend fun pairDeny(requestId: String, reason: String = "denied"): JSONObject =
-        session.pairDeny(requestId, reason)
-
-    suspend fun claimDevice(masterSeed: String = "", mnemonic: String = "", alias: String = ""): ClaimDeviceResult =
-        session.claimDevice(masterSeed, mnemonic, alias)
-
-    suspend fun generateRecoveryPhrase(wordCount: Int = 12): RecoveryPhraseDraft =
-        session.generateRecoveryPhrase(wordCount)
-
-    suspend fun renameWriter(writer: String, name: String) =
-        session.renameWriter(writer, name)
-
-    suspend fun revokeWriter(writer: String, purgeEntries: Boolean = false) =
-        session.revokeWriter(writer, purgeEntries)
-
-    suspend fun vaultStatus(): VaultStatus = session.vaultStatus()
-
-    suspend fun vaultSetup(params: JSONObject = JSONObject()): VaultSetupResult =
-        session.vaultSetup(params)
-
-    suspend fun vaultUnlock(params: JSONObject): VaultUnlockResult = session.vaultUnlock(params)
-
-    suspend fun vaultLock(): VaultStatus = session.vaultLock()
-
-    suspend fun accountSyncStatus(): AccountSyncStatus = session.accountSyncStatus()
-
-    suspend fun accountState(): AccountState = session.accountState()
-
-    suspend fun accountPut(key: String, value: JSONObject): JSONObject = session.accountPut(key, value)
-
-    suspend fun accountDelete(key: String): JSONObject = session.accountDelete(key)
-
-    suspend fun removeEntry(key: String) = session.removeEntry(key)
-
-    suspend fun clearCache(key: String? = null): Pair<Long, Long> = session.clearCache(key)
-
-    suspend fun setCacheMax(bytes: Long): Long = session.setCacheMax(bytes)
-
-    suspend fun setPlayerActive(active: Boolean) = session.setPlayerActive(active)
-
-    suspend fun warm(key: String) = session.warm(key)
-
-    suspend fun castStatus(): CastStatus = session.castStatus()
+    override suspend fun pairStart(deviceName: String, ttlMs: Long?, mode: String): PairStatus =
+        session.pairStart(deviceName, ttlMs, mode)
 
     suspend fun receiverStart(
         peerStorage: String? = null,
@@ -1029,9 +779,7 @@ class ReceiverWorker(
         masterSeed: String? = null,
         guest: Boolean = false,
     ): TvReceiverInfo = session.receiverStart(peerStorage, name, openAuth, settings, vaultKey, masterSeed, guest)
-
     suspend fun receiverReportState(state: JSONObject) = session.receiverReportState(state)
-
     suspend fun reportState(state: JSONObject) = session.reportState(state)
 
     internal val available: StateFlow<Boolean> get() = session.available

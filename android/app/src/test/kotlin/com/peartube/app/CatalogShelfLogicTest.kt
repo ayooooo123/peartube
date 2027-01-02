@@ -3,9 +3,12 @@ package com.peartube.app
 import com.peartube.shared.BecauseYouWatchedLogic
 import com.peartube.shared.CatalogShelf
 import com.peartube.shared.CatalogShelfLogic
+import com.peartube.shared.CatalogShelvesEngine
 import com.peartube.shared.RecentWatchEntry
 import com.peartube.shared.RecentWatchStoreLogic
 import com.peartube.shared.SimilarTitlesLogic
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -500,5 +503,60 @@ class CatalogShelfLogicTest {
             limit = 2,
         )
         assertEquals(2, limited.size)
+    }
+
+    @Test
+    fun parsesEngineCatalogShelvesResponseWithGenresAndPaginationMetadata() {
+        val payload = JSONObject()
+            .put("surface", "home")
+            .put("source", "cinemeta")
+            .put("totalShelves", 20)
+            .put("offset", 0)
+            .put("hasMoreShelves", true)
+            .put(
+                "genres",
+                JSONArray()
+                    .put(JSONObject().put("id", "").put("label", "All"))
+                    .put(JSONObject().put("id", "Sci-Fi").put("label", "Sci-Fi")),
+            )
+            .put(
+                "shelves",
+                JSONArray().put(
+                    JSONObject()
+                        .put("id", "home_trending_movies")
+                        .put("title", "Trending Movies")
+                        .put("type", "movie")
+                        .put("list", "top")
+                        .put("genre", "")
+                        .put("hasMore", true)
+                        .put("nextSkip", 20)
+                        .put(
+                            "items",
+                            JSONArray().put(
+                                JSONObject()
+                                    .put("imdbId", "tt1160419")
+                                    .put("id", "imdb:tt1160419")
+                                    .put("type", "movie")
+                                    .put("title", "Dune")
+                                    .put("year", 2021)
+                                    .put("poster", "/v1/poster/tt1160419"),
+                            ),
+                        ),
+                ),
+            )
+
+        val parsed = CatalogShelvesEngine.parseShelvesResponse(payload, "http://127.0.0.1:8174")
+        assertEquals("home", parsed.surface)
+        assertEquals(20, parsed.totalShelves)
+        assertTrue(parsed.hasMoreShelves)
+        assertEquals(listOf("" to "All", "Sci-Fi" to "Sci-Fi"), parsed.genres)
+        assertEquals(1, parsed.shelves.size)
+        val shelf = parsed.shelves.single()
+        assertEquals("home_trending_movies", shelf.id)
+        assertEquals(20, shelf.nextSkip)
+        assertTrue(shelf.hasMore)
+        assertEquals(1, shelf.items.size)
+        assertEquals("tt1160419", shelf.items.single().imdbId)
+        assertEquals("http://127.0.0.1:8174/v1/poster/tt1160419", shelf.items.single().poster)
     }
 }

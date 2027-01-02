@@ -1,11 +1,11 @@
 import SwiftUI
 
-/// Physical 1px bidirectional optical hairline bound strictly to the artwork rect (Craft Constitution Law 1).
-/// Dark OLED: `rgba(140,145,160,0.18)` perimeter + top `#FFFFFF -> #EBEBEB` highlight roll-off.
-/// Light: `rgba(13,16,22,0.10)` perimeter with zero highlight roll-off.
-struct OpticalFrame: ViewModifier {
-    var cornerRadius: CGFloat = 10
-    var isActive: Bool = false
+private struct ArtworkFrame<Outline: InsettableShape>: ViewModifier {
+    let shape: Outline
+    let isActive: Bool
+    let edge: Color
+    let highlightOpacity: Double
+    let highlightLocation: CGFloat
 
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var colorScheme
@@ -15,7 +15,6 @@ struct OpticalFrame: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         content
             .clipShape(shape)
             .overlay {
@@ -25,12 +24,12 @@ struct OpticalFrame: ViewModifier {
                     shape.strokeBorder(Color(hex: 0x0D1016, alpha: 0.10), lineWidth: pixelWidth)
                 } else {
                     ZStack {
-                        shape.strokeBorder(PTColor.artEdge, lineWidth: pixelWidth)
+                        shape.strokeBorder(edge, lineWidth: pixelWidth)
                         shape.strokeBorder(
                             LinearGradient(
                                 stops: [
                                     .init(color: PTColor.ink.opacity(0.22), location: 0.0),
-                                    .init(color: PTColor.ink.opacity(0.08), location: 0.24),
+                                    .init(color: PTColor.ink.opacity(highlightOpacity), location: highlightLocation),
                                     .init(color: .clear, location: 0.55)
                                 ],
                                 startPoint: .top,
@@ -44,43 +43,25 @@ struct OpticalFrame: ViewModifier {
     }
 }
 
-/// Physical 1px optical hairline for circular artist portraits.
-struct OpticalCircleFrame: ViewModifier {
-    var isActive: Bool = false
-
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var pixelWidth: CGFloat {
-        1.0 / max(1.0, displayScale)
-    }
+struct OpticalFrame: ViewModifier {
+    var cornerRadius: CGFloat = 10
+    var isActive = false
 
     func body(content: Content) -> some View {
-        content
-            .clipShape(Circle())
-            .overlay {
-                if isActive {
-                    Circle().strokeBorder(PTColor.brandHover, lineWidth: max(1.0, pixelWidth * 2))
-                } else if colorScheme == .light {
-                    Circle().strokeBorder(Color(hex: 0x0D1016, alpha: 0.10), lineWidth: pixelWidth)
-                } else {
-                    ZStack {
-                        Circle().strokeBorder(PTColor.artEdge, lineWidth: pixelWidth)
-                        Circle().strokeBorder(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: PTColor.ink.opacity(0.22), location: 0.0),
-                                    .init(color: PTColor.ink.opacity(0.07), location: 0.26),
-                                    .init(color: .clear, location: 0.55)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            ),
-                            lineWidth: pixelWidth
-                        )
-                    }
-                }
-            }
+        content.modifier(ArtworkFrame(
+            shape: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
+            isActive: isActive, edge: PTColor.artEdge, highlightOpacity: 0.08, highlightLocation: 0.24
+        ))
+    }
+}
+
+struct OpticalCircleFrame: ViewModifier {
+    var isActive = false
+
+    func body(content: Content) -> some View {
+        content.modifier(ArtworkFrame(
+            shape: Circle(), isActive: isActive, edge: PTColor.artEdge, highlightOpacity: 0.07, highlightLocation: 0.26
+        ))
     }
 }
 
@@ -94,8 +75,6 @@ extension View {
     }
 }
 
-/// Deterministic drawn album sleeve matching `albumArt` in `src/ui.js`.
-/// Uses the album's per-artist wheel `hue`, FNV-1a avalanche `seed`, and `monogram`.
 struct SleeveView: View {
     let hue: Int
     let seed: UInt32
@@ -146,7 +125,6 @@ struct SleeveView: View {
 
         switch cut {
         case 1:
-            // Record cut: concentric subtle rings over a center label
             ZStack {
                 RadialGradient(
                     stops: [
@@ -171,7 +149,6 @@ struct SleeveView: View {
                 }
             }
         case 2:
-            // Hard split cut at 54%
             ZStack {
                 LinearGradient(
                     stops: [
@@ -186,7 +163,6 @@ struct SleeveView: View {
                 shine
             }
         default:
-            // Sweep cut
             ZStack {
                 LinearGradient(colors: [baseColor, deepColor], startPoint: start, endPoint: end)
                 shine
@@ -195,7 +171,6 @@ struct SleeveView: View {
     }
 }
 
-/// Stacked sleeves representing an artist (Rule 6: no artist photos).
 struct ArtistSleeveStack: View {
     let albums: [LibraryTile]
 
@@ -217,8 +192,6 @@ struct ArtistSleeveStack: View {
     }
 }
 
-/// Atmospheric hero panel backdrop matching `.hero` in `sketch.css`:
-/// hue-based gradient, optional top-right radial orb accent, subtle 118° diagonal pinstripes, and left readability scrim.
 struct PTHeroBackground: View {
     let hue: Double
     var showOrb: Bool = true
@@ -231,7 +204,6 @@ struct PTHeroBackground: View {
 
             let fullRect = CGRect(origin: .zero, size: size)
 
-            // Base 120deg linear gradient: hsl(h, 60%, 30%) -> hsl(h + 55, 66%, 9%)
             let c1 = Color.hsl(hue: hue, saturation: 0.60, lightness: 0.30)
             let c2 = Color.hsl(hue: hue + 55, saturation: 0.66, lightness: 0.09)
             ctx.fill(
@@ -243,7 +215,6 @@ struct PTHeroBackground: View {
                 )
             )
 
-            // Optional radial orb accent (.hero::before)
             if showOrb {
                 let orbDiam = max(w * 0.58, h * 0.85)
                 let orbX = w - orbDiam + w * 0.06
@@ -267,7 +238,6 @@ struct PTHeroBackground: View {
                 )
             }
 
-            // Subtle diagonal pinstripe overlay (.hero::after 118deg, 46pt gap, 2pt line)
             let rad = 118.0 * Double.pi / 180.0
             let dx = cos(rad)
             let dy = sin(rad)
@@ -288,7 +258,6 @@ struct PTHeroBackground: View {
             }
             ctx.stroke(stripes, with: .color(PTColor.ink.opacity(0.045)), lineWidth: 2)
 
-            // Left readability scrim
             ctx.fill(
                 Path(fullRect),
                 with: .linearGradient(
@@ -305,7 +274,6 @@ struct PTHeroBackground: View {
     }
 }
 
-/// 4-variant geometric poster fallback matching `.poster.v0`–`v3` in `sketch.css`.
 struct GeometricPosterArt: View {
     let title: String
     let kindLabel: String
@@ -342,7 +310,6 @@ struct GeometricPosterArt: View {
 
                     switch variant {
                     case 0:
-                        // v0: off-center circle (inset: -18% -42% 44% 22%)
                         let circleRect = CGRect(
                             x: cw * 0.22,
                             y: -ch * 0.18,
@@ -352,7 +319,6 @@ struct GeometricPosterArt: View {
                         let fill = Color.hsl(hue: Double(hue + 170), saturation: 0.78, lightness: 0.62).opacity(0.62)
                         ctx.fill(Path(ellipseIn: circleRect), with: .color(fill))
                     case 1:
-                        // v1: diagonal stripes (118deg, 9cqi gap, 1cqi stripe)
                         let rad = 118.0 * Double.pi / 180.0
                         let dx = cos(rad)
                         let dy = sin(rad)
@@ -372,7 +338,6 @@ struct GeometricPosterArt: View {
                         }
                         ctx.stroke(stripes, with: .color(PTColor.ink.opacity(0.10)), lineWidth: stripeW)
                     case 2:
-                        // v2: angled band (left -30%, right -30%, top 26%, height 34%, rotate -16deg)
                         let bandRect = CGRect(x: -cw * 0.30, y: ch * 0.26, width: cw * 1.60, height: ch * 0.34)
                         let center = CGPoint(x: bandRect.midX, y: bandRect.midY)
                         let angle = -16.0 * Double.pi / 180.0
@@ -382,14 +347,12 @@ struct GeometricPosterArt: View {
                         let fill = Color.hsl(hue: Double(hue + 140), saturation: 0.78, lightness: 0.56).opacity(0.62)
                         ctx.fill(Path(bandRect).applying(transform), with: .color(fill))
                     default:
-                        // v3: stroked ring (right -22%, top -12%, width 92%, border 9cqi)
                         let diam = cw * 0.92
                         let ringRect = CGRect(x: cw - diam + cw * 0.22, y: -ch * 0.12, width: diam, height: diam)
                         let stroke = Color.hsl(hue: Double(hue + 200), saturation: 0.82, lightness: 0.72).opacity(0.50)
                         ctx.stroke(Path(ellipseIn: ringRect), with: .color(stroke), lineWidth: max(3, cw * 0.09))
                     }
 
-                    // Bottom readability wash
                     ctx.fill(
                         Path(rect),
                         with: .linearGradient(
@@ -455,7 +418,6 @@ private func posterKindLabel(for kind: TileKind?, defaultLabel: String) -> Strin
     }
 }
 
-/// 2:3 film/series poster loaded from the local relay `/v1/poster/<imdb>`, with a 4-variant geometric poster fallback.
 struct PosterView: View {
     let title: String
     let year: String?
@@ -484,7 +446,6 @@ struct PosterView: View {
     }
 }
 
-/// 16:9 wide tile artwork for Keep playing/watching and Clips, with a 4-variant geometric poster fallback.
 struct WideArtView: View {
     let title: String
     var kind: TileKind? = nil

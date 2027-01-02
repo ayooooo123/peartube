@@ -2,59 +2,44 @@ import BareRPC
 import BareStowHost
 import Foundation
 import HRPC
+import os
 import Schema
 
 extension IPC: @retroactive BareStowHost.Transport {}
 
-/// Pure helper classifying whether a `MediaEntry` should be opened directly over
-/// PearTube HRPC `mediaOpen`/`mediaRead` instead of HTTP.
+private func isLocalIpcHost(_ host: String?) -> Bool {
+    guard let h = host?.lowercased() else { return false }
+    return h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "peartube.ipc"
+}
+
 func isP2PEntry(_ entry: MediaEntry) -> Bool {
     guard !entry.locked else { return false }
     let key = entry.key.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !key.isEmpty else { return false }
-    if key.hasPrefix("ext:") || key.hasPrefix("disc:") || key.hasPrefix("seed-") {
-        return false
-    }
+    guard !key.isEmpty, !key.hasPrefix("ext:"), !key.hasPrefix("disc:"), !key.hasPrefix("seed-") else { return false }
     let stream = entry.streamURL.trimmingCharacters(in: .whitespacesAndNewlines)
     if stream.isEmpty { return true }
-    if stream.contains("/v1/external/stream/") || stream.contains("/v1/discover/stream/") {
-        return false
-    }
+    if stream.contains("/v1/external/stream/") || stream.contains("/v1/discover/stream/") { return false }
     if stream.hasPrefix("/v1/blob") { return true }
-    guard let url = URL(string: stream), let host = url.host?.lowercased() else {
-        return false
-    }
-    return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "peartube.ipc"
+    return isLocalIpcHost(URL(string: stream)?.host)
 }
 
-/// Parses a loopback/IPC artwork path into `(kind, id, provider)` for HRPC `artGet`.
 func parseIpcArtRequest(url: URL) -> (kind: String, id: String, provider: String)? {
-    guard let host = url.host?.lowercased(),
-          host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "peartube.ipc" else {
-        return nil
-    }
+    guard isLocalIpcHost(url.host) else { return nil }
     let path = url.path
     if path.hasPrefix("/v1/art/") {
         let hex = String(path.dropFirst("/v1/art/".count))
-        guard !hex.isEmpty else { return nil }
-        return ("p2p", hex.removingPercentEncoding ?? hex, "")
+        return hex.isEmpty ? nil : ("p2p", hex.removingPercentEncoding ?? hex, "")
     }
     if path.hasPrefix("/v1/discover/thumb/") {
         let tok = String(path.dropFirst("/v1/discover/thumb/".count))
-        guard !tok.isEmpty else { return nil }
-        return ("discover-thumb", tok.removingPercentEncoding ?? tok, "")
+        return tok.isEmpty ? nil : ("discover-thumb", tok.removingPercentEncoding ?? tok, "")
     }
     if path.hasPrefix("/v1/providers/") {
         let rest = String(path.dropFirst("/v1/providers/".count))
         if let range = rest.range(of: "/thumb/") {
-            let prov = String(rest[..<range.lowerBound])
-            let tok = String(rest[range.upperBound...])
+            let prov = String(rest[..<range.lowerBound]), tok = String(rest[range.upperBound...])
             guard !prov.isEmpty, !tok.isEmpty else { return nil }
-            return (
-                "provider-thumb",
-                tok.removingPercentEncoding ?? tok,
-                prov.removingPercentEncoding ?? prov
-            )
+            return ("provider-thumb", tok.removingPercentEncoding ?? tok, prov.removingPercentEncoding ?? prov)
         }
     }
     return nil
@@ -62,26 +47,17 @@ func parseIpcArtRequest(url: URL) -> (kind: String, id: String, provider: String
 
 private final class RPCDelegateForwarder: RPCDelegate {
     weak var owner: WorkerRPCTransport?
-
-    func rpc(_ rpc: RPC, send data: Data) {
-        owner?.enqueueWrite(data)
-    }
-
-    func rpc(_ rpc: RPC, didFailWith error: Error) {
-        owner?.handleFailure(error.localizedDescription)
-    }
+    func rpc(_ rpc: RPC, send data: Data) { owner?.enqueueWrite(data) }
+    func rpc(_ rpc: RPC, didFailWith error: Error) { owner?.handleFailure(error.localizedDescription) }
 }
 
-/// Non-`@MainActor` multiplexed HRPC transport over `BareStowHost.IPC`.
-/// Keeping this off `@MainActor` guarantees background media read-ahead threads
-/// (`peartube-source-readahead`) can never deadlock with UI teardown on `@MainActor`.
 final class WorkerRPCTransport: @unchecked Sendable {
+    private static let log = Logger(subsystem: "com.peartube.app", category: "WorkerRPC")
     private static let currentLock = NSLock()
     private static var _current: WorkerRPCTransport?
 
     static var current: WorkerRPCTransport? {
-        currentLock.lock()
-        defer { currentLock.unlock() }
+        currentLock.lock(); defer { currentLock.unlock() }
         return _current
     }
 
@@ -94,54 +70,37 @@ final class WorkerRPCTransport: @unchecked Sendable {
     private let lock = NSLock()
     private var closed = false
     private var failure: String?
-    /// Fails each call that waits for the worker. Whoever removes an entry finishes that call.
     private var pendingCalls: [UUID: (Error) -> Void] = [:]
     private var eventCallback: (@Sendable (String, String) -> Void)?
     private var fatalCallback: (@Sendable (String) -> Void)?
 
     init(
-        worklet: Worklet,
-        stow: BareStowHost.IPC,
+        worklet: Worklet, stow: BareStowHost.IPC,
         onEvent: @escaping @Sendable (String, String) -> Void,
         onFatal: @escaping @Sendable (String) -> Void
     ) {
-        self.worklet = worklet
-        self.stow = stow
-        self.eventCallback = onEvent
-        self.fatalCallback = onFatal
-
+        self.worklet = worklet; self.stow = stow; self.eventCallback = onEvent; self.fatalCallback = onFatal
         let fwd = RPCDelegateForwarder()
-        self.forwarder = fwd
-        self.hrpc = HRPC(delegate: fwd)
-
+        self.forwarder = fwd; self.hrpc = HRPC(delegate: fwd)
         let (writeStream, writeCont) = AsyncStream<Data>.makeStream()
         self.writeContinuation = writeCont
         fwd.owner = self
 
         PearTubeArtURLProtocol.registerIfNeeded()
-
-        Self.currentLock.lock()
-        Self._current = self
-        Self.currentLock.unlock()
+        Self.currentLock.lock(); Self._current = self; Self.currentLock.unlock()
 
         hrpc.onWorkerEvent { [weak self] msg in
             guard let self, let msg else { return }
             self.dispatchWorkerEvent(name: msg.name, payloadJson: msg.payloadJson)
         }
 
-        // Ordered writer loop running off `@MainActor`.
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 try await stow.ready()
-                for await frame in writeStream {
-                    try await stow.write(frame)
-                }
-            } catch {
-                self?.handleFailure(Self.reason(error))
-            }
+                for await frame in writeStream { try await stow.write(frame) }
+            } catch { self?.handleFailure(Self.reason(error)) }
         }
 
-        // Reader loop feeding incoming `bare-rpc` frames off `@MainActor`.
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 try await stow.ready()
@@ -158,23 +117,12 @@ final class WorkerRPCTransport: @unchecked Sendable {
         }
     }
 
-    /// `BareStowHost.WorkerError` has no localized text, so its message would be lost.
     private static func reason(_ error: Error) -> String {
         (error as? BareStowHost.WorkerError)?.message ?? error.localizedDescription
     }
 
-    var isClosed: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return closed
-    }
-
-    /// Why the transport closed, or `nil` while it is open.
-    var closeReason: String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return failure
-    }
+    var isClosed: Bool { lock.lock(); defer { lock.unlock() }; return closed }
+    var closeReason: String? { lock.lock(); defer { lock.unlock() }; return failure }
 
     fileprivate func enqueueWrite(_ data: Data) {
         guard !isClosed else { return }
@@ -182,56 +130,37 @@ final class WorkerRPCTransport: @unchecked Sendable {
     }
 
     private func dispatchWorkerEvent(name: String, payloadJson: String) {
-        lock.lock()
-        let cb = closed ? nil : eventCallback
-        lock.unlock()
+        lock.lock(); let cb = closed ? nil : eventCallback; lock.unlock()
         cb?(name, payloadJson)
     }
 
     fileprivate func handleFailure(_ message: String) {
         lock.lock()
-        let alreadyClosed = closed
-        closed = true
+        let alreadyClosed = closed; closed = true
         if !alreadyClosed { failure = message }
-        let cb = fatalCallback
-        fatalCallback = nil
-        eventCallback = nil
-        let calls = pendingCalls.values
-        pendingCalls = [:]
+        let cb = fatalCallback; fatalCallback = nil; eventCallback = nil
+        let calls = pendingCalls.values; pendingCalls = [:]
         lock.unlock()
 
         for fail in calls { fail(WorkerError(message: message)) }
-
-        if !alreadyClosed {
-            Self.currentLock.lock()
-            if Self._current === self { Self._current = nil }
-            Self.currentLock.unlock()
-
-            writeContinuation.finish()
-            let rpc = self.hrpc
-            // `BareRPC.RPC` has no public way to close. An oversized frame length makes it drop its own state,
-            // unless part of a frame is buffered, so callers never depend on this.
-            Task.detached {
-                await rpc.receive(Data([0xFF, 0xFF, 0xFF, 0xFF]))
-            }
-            cb?(message)
-        }
+        guard !alreadyClosed else { return }
+        Self.currentLock.lock(); if Self._current === self { Self._current = nil }; Self.currentLock.unlock()
+        writeContinuation.finish()
+        let rpc = self.hrpc
+        // BareRPC.RPC has no public close; an oversized length drops its state.
+        Task.detached { await rpc.receive(Data([0xFF, 0xFF, 0xFF, 0xFF])) }
+        cb?(message)
     }
 
-    /// Runs one RPC call and fails it as soon as the transport closes.
     private func call<T>(_ body: @escaping (HRPC) async throws -> T) async throws -> T {
-        let rpc = self.hrpc
-        let id = UUID()
+        let rpc = self.hrpc, id = UUID()
         do {
             return try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
                 let open = !closed
                 if open { pendingCalls[id] = { continuation.resume(throwing: $0) } }
                 lock.unlock()
-                guard open else {
-                    return continuation.resume(throwing: WorkerError(message: "The P2P worker is closed."))
-                }
-                // Weak: `BareRPC.RPC` can keep this task waiting after the transport closed.
+                guard open else { return continuation.resume(throwing: WorkerError(message: "The P2P worker is closed.")) }
                 Task { [weak self] in
                     let result: Result<T, Error>
                     do { result = .success(try await body(rpc)) } catch { result = .failure(error) }
@@ -246,14 +175,12 @@ final class WorkerRPCTransport: @unchecked Sendable {
     }
 
     private func takePendingCall(_ id: UUID) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        lock.lock(); defer { lock.unlock() }
         return pendingCalls.removeValue(forKey: id) != nil
     }
 
     func controlCallRaw(_ method: String, params: [String: Any] = [:]) async throws -> Data {
-        let paramsData = try JSONSerialization.data(withJSONObject: params)
-        let paramsJson = String(decoding: paramsData, as: UTF8.self)
+        let paramsJson = String(decoding: try JSONSerialization.data(withJSONObject: params), as: UTF8.self)
         let res = try await call { try await $0.controlCall(ControlReq(method: method, paramsJson: paramsJson)) }
         return Data(res.resultJson.utf8)
     }
@@ -265,23 +192,12 @@ final class WorkerRPCTransport: @unchecked Sendable {
     }
 
     func controlStream(_ method: String, params: [String: Any] = [:]) async throws -> IncomingStream {
-        let paramsData = try JSONSerialization.data(withJSONObject: params)
-        let paramsJson = String(decoding: paramsData, as: UTF8.self)
+        let paramsJson = String(decoding: try JSONSerialization.data(withJSONObject: params), as: UTF8.self)
         return try await call { try await $0.controlStream(ControlReq(method: method, paramsJson: paramsJson)) }
     }
 
-    func mediaOpen(
-        kind: String,
-        key: String,
-        blobs: String = "",
-        blobSpec: Data = Data(),
-        purpose: String = "play"
-    ) async throws -> MediaOpenRes {
-        try await call {
-            try await $0.mediaOpen(
-                MediaOpenReq(kind: kind, key: key, blobs: blobs, blobSpec: blobSpec, purpose: purpose)
-            )
-        }
+    func mediaOpen(kind: String, key: String, blobs: String = "", blobSpec: Data = Data(), purpose: String = "play") async throws -> MediaOpenRes {
+        try await call { try await $0.mediaOpen(MediaOpenReq(kind: kind, key: key, blobs: blobs, blobSpec: blobSpec, purpose: purpose)) }
     }
 
     func mediaRead(handle: UInt, offset: UInt, length: UInt) async throws -> IncomingStream {
@@ -293,42 +209,36 @@ final class WorkerRPCTransport: @unchecked Sendable {
         _ = try await call { try await $0.mediaClose(MediaCloseReq(handle: handle)) }
     }
 
+    func mediaCloseBestEffort(handle: UInt) async {
+        do { try await mediaClose(handle: handle) }
+        catch { Self.log.debug("mediaClose(\(handle)) failed: \(error.localizedDescription, privacy: .public)") }
+    }
+
     func artGet(kind: String, id: String, provider: String = "") async throws -> ArtGetRes {
         try await call { try await $0.artGet(ArtGetReq(kind: kind, id: id, provider: provider)) }
     }
 
     func sendHostEvent(_ name: String, payload: [String: Any]) {
         guard !isClosed else { return }
-        guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
-        let payloadJson = String(decoding: data, as: UTF8.self)
-        let rpc = self.hrpc
+        let data: Data
+        do { data = try JSONSerialization.data(withJSONObject: payload) }
+        catch { Self.log.debug("sendHostEvent(\(name, privacy: .public)) encode failed: \(error.localizedDescription, privacy: .public)"); return }
+        let payloadJson = String(decoding: data, as: UTF8.self), rpc = self.hrpc
         Task.detached(priority: .userInitiated) {
-            try? await rpc.hostEvent(EventMsg(name: name, payloadJson: payloadJson))
+            do { try await rpc.hostEvent(EventMsg(name: name, payloadJson: payloadJson)) }
+            catch { Self.log.debug("sendHostEvent(\(name, privacy: .public)) failed: \(error.localizedDescription, privacy: .public)") }
         }
     }
 
-    func suspend(linger: Int32 = 5000) {
-        guard !isClosed else { return }
-        worklet.suspend(linger: linger)
-    }
-
-    func resume() {
-        guard !isClosed else { return }
-        worklet.resume()
-    }
+    func suspend(linger: Int32 = 5000) { if !isClosed { worklet.suspend(linger: linger) } }
+    func resume() { if !isClosed { worklet.resume() } }
 
     func close() {
         handleFailure("The P2P worker was closed.")
-        let activeStow = self.stow
-        let activeWorklet = self.worklet
-        Task.detached {
-            _ = await activeStow.terminate()
-            _ = activeWorklet
-        }
+        let activeStow = self.stow, activeWorklet = self.worklet
+        Task.detached { _ = await activeStow.terminate(); _ = activeWorklet }
     }
 }
-
-// MARK: - C ByteSource Bridge for peartube-media
 
 private final class ReadWaitState: @unchecked Sendable {
     private let lock = NSLock()
@@ -339,53 +249,31 @@ private final class ReadWaitState: @unchecked Sendable {
     private var buffer = Data()
     private let maxBytes: Int
 
-    init(maxBytes: Int) {
-        self.maxBytes = maxBytes
-        self.buffer.reserveCapacity(min(maxBytes, 262_144))
-    }
+    init(maxBytes: Int) { self.maxBytes = maxBytes; self.buffer.reserveCapacity(min(maxBytes, 262_144)) }
 
     func append(_ chunk: Data) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        lock.lock(); defer { lock.unlock() }
         if cancelled || signaled { return false }
         let remaining = maxBytes - buffer.count
-        if remaining <= 0 { return false }
-        if chunk.count <= remaining {
-            buffer.append(chunk)
-        } else {
-            buffer.append(chunk.prefix(remaining))
-        }
+        guard remaining > 0 else { return false }
+        buffer.append(chunk.count <= remaining ? chunk : chunk.prefix(remaining))
         return buffer.count < maxBytes
     }
 
     func finish(error: String? = nil) {
         lock.lock()
-        if signaled {
-            lock.unlock()
-            return
-        }
-        signaled = true
-        self.error = error
-        lock.unlock()
-        sem.signal()
+        if signaled { lock.unlock(); return }
+        signaled = true; self.error = error; lock.unlock(); sem.signal()
     }
 
     func cancel() {
-        lock.lock()
-        cancelled = true
-        if signaled {
-            lock.unlock()
-            return
-        }
-        signaled = true
-        lock.unlock()
-        sem.signal()
+        lock.lock(); cancelled = true
+        if signaled { lock.unlock(); return }
+        signaled = true; lock.unlock(); sem.signal()
     }
 
     func wait() -> (cancelled: Bool, error: String?, data: Data) {
-        sem.wait()
-        lock.lock()
-        defer { lock.unlock() }
+        sem.wait(); lock.lock(); defer { lock.unlock() }
         return (cancelled, error, buffer)
     }
 }
@@ -400,40 +288,22 @@ private final class OpenWaitState: @unchecked Sendable {
 
     func finish(handle: UInt?, error: String? = nil) {
         lock.lock()
-        if signaled {
-            lock.unlock()
-            return
-        }
-        signaled = true
-        self.handle = handle
-        self.error = error
-        lock.unlock()
-        sem.signal()
+        if signaled { lock.unlock(); return }
+        signaled = true; self.handle = handle; self.error = error; lock.unlock(); sem.signal()
     }
 
     func cancel() {
-        lock.lock()
-        cancelled = true
-        if signaled {
-            lock.unlock()
-            return
-        }
-        signaled = true
-        lock.unlock()
-        sem.signal()
+        lock.lock(); cancelled = true
+        if signaled { lock.unlock(); return }
+        signaled = true; lock.unlock(); sem.signal()
     }
 
     func wait() -> (cancelled: Bool, handle: UInt?, error: String?) {
-        sem.wait()
-        lock.lock()
-        defer { lock.unlock() }
+        sem.wait(); lock.lock(); defer { lock.unlock() }
         return (cancelled, handle, error)
     }
 }
 
-/// Non-`@MainActor` `ByteSource` adapter owned by `peartube_player_open_source`.
-/// All reads happen synchronously on `peartube-media`'s background read-ahead thread
-/// and stream 60 KiB HRPC chunks directly into the player buffer.
 final class IpcByteSourceBox: @unchecked Sendable {
     private let transport: WorkerRPCTransport
     private let entryKey: String
@@ -445,47 +315,32 @@ final class IpcByteSourceBox: @unchecked Sendable {
     private var activeRead: ReadWaitState?
     private var activeStream: IncomingStream?
 
-    init(transport: WorkerRPCTransport, entryKey: String) {
-        self.transport = transport
-        self.entryKey = entryKey
-    }
-
-    deinit {
-        release()
-    }
+    init(transport: WorkerRPCTransport, entryKey: String) { self.transport = transport; self.entryKey = entryKey }
+    deinit { release() }
 
     private func ensureHandle() -> (handle: UInt?, cancelled: Bool) {
         lock.lock()
-        if cancelled {
-            lock.unlock()
-            return (nil, true)
-        }
-        if let existing = handle {
-            lock.unlock()
-            return (existing, false)
-        }
+        if cancelled { lock.unlock(); return (nil, true) }
+        if let existing = handle { lock.unlock(); return (existing, false) }
         let waiter = OpenWaitState()
         activeOpen = waiter
         lock.unlock()
 
-        let transport = self.transport
-        let key = self.entryKey
+        let transport = self.transport, key = self.entryKey
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let opened = try await transport.mediaOpen(kind: "p2p", key: key, purpose: "play")
                 guard let self else {
-                    try? await transport.mediaClose(handle: opened.handle)
+                    await transport.mediaCloseBestEffort(handle: opened.handle)
                     waiter.finish(handle: nil, error: "Source released")
                     return
                 }
                 self.lock.lock()
                 let wasCancelled = self.cancelled || self.released
-                if !wasCancelled {
-                    self.handle = opened.handle
-                }
+                if !wasCancelled { self.handle = opened.handle }
                 self.lock.unlock()
                 if wasCancelled {
-                    try? await transport.mediaClose(handle: opened.handle)
+                    await transport.mediaCloseBestEffort(handle: opened.handle)
                     waiter.finish(handle: nil, error: "Cancelled")
                 } else {
                     waiter.finish(handle: opened.handle)
@@ -500,8 +355,7 @@ final class IpcByteSourceBox: @unchecked Sendable {
         if activeOpen === waiter { activeOpen = nil }
         let nowCancelled = cancelled || res.cancelled
         lock.unlock()
-        if nowCancelled { return (nil, true) }
-        return (res.handle, false)
+        return nowCancelled ? (nil, true) : (res.handle, false)
     }
 
     func readAt(offset: UInt64, outBuf: UnsafeMutablePointer<UInt8>, outLen: Int) -> Int {
@@ -511,10 +365,7 @@ final class IpcByteSourceBox: @unchecked Sendable {
         guard let h = opened.handle else { return -1 }
 
         lock.lock()
-        if cancelled {
-            lock.unlock()
-            return -2
-        }
+        if cancelled { lock.unlock(); return -2 }
         let waiter = ReadWaitState(maxBytes: outLen)
         activeRead = waiter
         lock.unlock()
@@ -522,32 +373,15 @@ final class IpcByteSourceBox: @unchecked Sendable {
         let transport = self.transport
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let stream = try await transport.mediaRead(
-                    handle: h,
-                    offset: UInt(offset),
-                    length: UInt(outLen)
-                )
-                guard let self else {
-                    await stream.destroy()
-                    waiter.cancel()
-                    return
-                }
+                let stream = try await transport.mediaRead(handle: h, offset: UInt(offset), length: UInt(outLen))
+                guard let self else { await stream.destroy(); waiter.cancel(); return }
                 self.lock.lock()
-                if self.cancelled {
-                    self.lock.unlock()
-                    await stream.destroy()
-                    waiter.cancel()
-                    return
-                }
+                if self.cancelled { self.lock.unlock(); await stream.destroy(); waiter.cancel(); return }
                 self.activeStream = stream
                 self.lock.unlock()
 
                 for try await chunk in stream {
-                    let wantMore = waiter.append(chunk)
-                    if !wantMore {
-                        await stream.destroy()
-                        break
-                    }
+                    if !waiter.append(chunk) { await stream.destroy(); break }
                 }
                 waiter.finish()
             } catch {
@@ -565,135 +399,80 @@ final class IpcByteSourceBox: @unchecked Sendable {
         if wasCancelled { return -2 }
         if res.error != nil && res.data.isEmpty { return -1 }
         let count = min(outLen, res.data.count)
-        if count > 0 {
-            res.data.copyBytes(to: outBuf, count: count)
-        }
+        if count > 0 { res.data.copyBytes(to: outBuf, count: count) }
         return count
     }
 
     func cancel() {
         lock.lock()
         cancelled = true
-        let openWaiter = activeOpen
-        let readWaiter = activeRead
-        let stream = activeStream
+        let openWaiter = activeOpen, readWaiter = activeRead, stream = activeStream
         activeStream = nil
         lock.unlock()
 
-        openWaiter?.cancel()
-        readWaiter?.cancel()
-        if let stream {
-            Task.detached(priority: .userInitiated) {
-                await stream.destroy()
-            }
-        }
+        openWaiter?.cancel(); readWaiter?.cancel()
+        if let stream { Task.detached(priority: .userInitiated) { await stream.destroy() } }
     }
 
     func release() {
         lock.lock()
-        if released {
-            lock.unlock()
-            return
-        }
-        released = true
-        let h = handle
-        handle = nil
+        if released { lock.unlock(); return }
+        released = true; let h = handle; handle = nil
         lock.unlock()
 
         cancel()
         if let h {
             let transport = self.transport
-            Task.detached(priority: .utility) {
-                try? await transport.mediaClose(handle: h)
-            }
+            Task.detached(priority: .utility) { await transport.mediaCloseBestEffort(handle: h) }
         }
     }
 }
 
-func ipcSourceRead(
-    _ userdata: UnsafeMutableRawPointer?,
-    _ offset: UInt64,
-    _ outBuf: UnsafeMutablePointer<UInt8>?,
-    _ outLen: Int
-) -> Int64 {
+func ipcSourceRead(_ userdata: UnsafeMutableRawPointer?, _ offset: UInt64, _ outBuf: UnsafeMutablePointer<UInt8>?, _ outLen: Int) -> Int64 {
     guard let userdata, let outBuf else { return -1 }
-    let box = Unmanaged<IpcByteSourceBox>.fromOpaque(userdata).takeUnretainedValue()
-    return Int64(box.readAt(offset: offset, outBuf: outBuf, outLen: outLen))
+    return Int64(Unmanaged<IpcByteSourceBox>.fromOpaque(userdata).takeUnretainedValue().readAt(offset: offset, outBuf: outBuf, outLen: outLen))
 }
 
 func ipcSourceCancel(_ userdata: UnsafeMutableRawPointer?) {
     guard let userdata else { return }
-    let box = Unmanaged<IpcByteSourceBox>.fromOpaque(userdata).takeUnretainedValue()
-    box.cancel()
+    Unmanaged<IpcByteSourceBox>.fromOpaque(userdata).takeUnretainedValue().cancel()
 }
 
 func ipcSourceRelease(_ userdata: UnsafeMutableRawPointer?) {
     guard let userdata else { return }
-    let box = Unmanaged<IpcByteSourceBox>.fromOpaque(userdata).takeRetainedValue()
-    box.release()
+    Unmanaged<IpcByteSourceBox>.fromOpaque(userdata).takeUnretainedValue().release()
 }
 
-// MARK: - URLProtocol for AsyncImage Artwork Over HRPC
-
-/// Intercepts `URLSession.shared` requests for `/v1/art/*`, `/v1/discover/thumb/*`,
-/// and `/v1/providers/*/thumb/*` on local peer URLs and serves them over HRPC `artGet`.
 final class PearTubeArtURLProtocol: URLProtocol {
-    private static let registerOnce: Void = {
-        URLProtocol.registerClass(PearTubeArtURLProtocol.self)
-    }()
-
-    static func registerIfNeeded() {
-        _ = registerOnce
-    }
-
+    private static let registerOnce: Void = { URLProtocol.registerClass(PearTubeArtURLProtocol.self) }()
+    static func registerIfNeeded() { _ = registerOnce }
     private var loadTask: Task<Void, Never>?
 
     override class func canInit(with request: URLRequest) -> Bool {
-        guard WorkerRPCTransport.current != nil,
-              let url = request.url,
-              parseIpcArtRequest(url: url) != nil else {
-            return false
-        }
-        return true
+        guard WorkerRPCTransport.current != nil, let url = request.url else { return false }
+        return parseIpcArtRequest(url: url) != nil
     }
 
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
-        request
-    }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        guard let url = request.url,
-              let parsed = parseIpcArtRequest(url: url),
-              let transport = WorkerRPCTransport.current else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
-            return
+        guard let url = request.url, let parsed = parseIpcArtRequest(url: url), let transport = WorkerRPCTransport.current else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL)); return
         }
-
         loadTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
-                let res = try await transport.artGet(
-                    kind: parsed.kind,
-                    id: parsed.id,
-                    provider: parsed.provider
-                )
+                let res = try await transport.artGet(kind: parsed.kind, id: parsed.id, provider: parsed.provider)
                 guard !Task.isCancelled else { return }
                 let status = res.found && !res.bytes.isEmpty ? 200 : 204
                 var headers: [String: String] = ["Cache-Control": "private, max-age=86400"]
                 if !res.mime.isEmpty { headers["Content-Type"] = res.mime }
                 if !res.etag.isEmpty { headers["ETag"] = res.etag }
                 if status == 200 { headers["Content-Length"] = String(res.bytes.count) }
-                if let response = HTTPURLResponse(
-                    url: url,
-                    statusCode: status,
-                    httpVersion: "HTTP/1.1",
-                    headerFields: headers
-                ) {
+                if let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers) {
                     self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .allowedInMemoryOnly)
                 }
-                if status == 200 {
-                    self.client?.urlProtocol(self, didLoad: res.bytes)
-                }
+                if status == 200 { self.client?.urlProtocol(self, didLoad: res.bytes) }
                 self.client?.urlProtocolDidFinishLoading(self)
             } catch {
                 guard !Task.isCancelled else { return }
@@ -702,8 +481,5 @@ final class PearTubeArtURLProtocol: URLProtocol {
         }
     }
 
-    override func stopLoading() {
-        loadTask?.cancel()
-        loadTask = nil
-    }
+    override func stopLoading() { loadTask?.cancel(); loadTask = nil }
 }

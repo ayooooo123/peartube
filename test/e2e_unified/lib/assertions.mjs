@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict'
 
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms))
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-function toBuf (value, name) {
+function toBuf(value, name) {
   if (Buffer.isBuffer(value)) return value
-  if (value instanceof Uint8Array) return Buffer.from(value.buffer, value.byteOffset, value.byteLength)
+  if (value instanceof Uint8Array)
+    return Buffer.from(value.buffer, value.byteOffset, value.byteLength)
   if (value instanceof ArrayBuffer) return Buffer.from(value)
   throw new TypeError(`${name} must be a Buffer, Uint8Array, or ArrayBuffer`)
 }
 
-export async function waitFor (fn, opts = {}) {
+export async function waitFor(fn, opts = {}) {
   const { timeoutMs = 15_000, intervalMs = 100, label = 'condition' } = opts
   const deadline = Date.now() + timeoutMs
   let lastErr = null
@@ -31,11 +32,14 @@ export async function waitFor (fn, opts = {}) {
   throw new Error(`Timed out after ${timeoutMs}ms waiting for ${label}${suffix}`)
 }
 
-export function verifyByteSlices (actualBuf, expectedBuf, startOffset) {
+export function verifyByteSlices(actualBuf, expectedBuf, startOffset) {
   const actual = toBuf(actualBuf, 'actualBuf')
   const expected = toBuf(expectedBuf, 'expectedBuf')
 
-  assert.ok(Number.isInteger(startOffset) && startOffset >= 0, `Invalid startOffset: ${startOffset}`)
+  assert.ok(
+    Number.isInteger(startOffset) && startOffset >= 0,
+    `Invalid startOffset: ${startOffset}`
+  )
   assert.ok(actual.length > 0, 'actualBuf must not be empty')
   assert.ok(
     startOffset + actual.length <= expected.length,
@@ -56,14 +60,14 @@ export function verifyByteSlices (actualBuf, expectedBuf, startOffset) {
   }
 }
 
-export async function measureTiming (fn) {
+export async function measureTiming(fn) {
   const start = performance.now()
   const result = await fn()
   const elapsedMs = performance.now() - start
   return { result, elapsedMs }
 }
 
-export function assertNever (value, message = '') {
+export function assertNever(value, message = '') {
   let formatted = ''
   try {
     formatted = JSON.stringify(value)

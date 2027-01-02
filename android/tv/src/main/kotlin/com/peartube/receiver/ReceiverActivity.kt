@@ -1,6 +1,7 @@
 package com.peartube.receiver
 
 import android.app.Activity
+import android.util.Log
 import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.IpcByteSource
 import android.os.Bundle
@@ -86,9 +87,8 @@ import androidx.lifecycle.lifecycleScope
 import com.peartube.app.MediaSegments
 import com.peartube.app.NOTICE_BANNER_AUTO_DISMISS_MS
 import com.peartube.app.SkipPrompt
-import com.peartube.app.detectSkipCreditsOrNextPrompt
-import com.peartube.app.detectSkipIntroPrompt
 import com.peartube.app.StoryboardFrameSource
+import com.peartube.shared.detectVisibleSkipPrompt
 import com.peartube.app.chapterEndMs
 import com.peartube.app.chapterSegments
 import com.peartube.app.chapterSnapTarget
@@ -678,6 +678,28 @@ internal inline fun BufferingStallTracker.canSamplePlayback(active: Boolean, awa
 }
 
 @Composable
+private fun TvRecoveryProgressPill(label: String, modifier: Modifier = Modifier) {
+    Row(
+        modifier
+            .tvPanel(RoundedCornerShape(18.dp), TvCardElevated.copy(alpha = 0.94f))
+            .padding(horizontal = 24.dp, vertical = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        CircularProgressIndicator(color = TvAccent, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
+        Text(label, color = TvInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+private suspend fun ReceiverWorker.reportStateLogged(payload: JSONObject) {
+    runCatching { reportState(payload) }.onFailure { Log.w("ReceiverActivity", "reportState failed", it) }
+}
+
+private suspend fun ReceiverWorker.setPlayerActiveLogged(active: Boolean) {
+    runCatching { setPlayerActive(active) }.onFailure { Log.w("ReceiverActivity", "setPlayerActive($active) failed", it) }
+}
+
+@Composable
 private fun TvAppRoot(
     activity: Activity,
     model: TvModel,
@@ -748,52 +770,35 @@ private fun TvAppRoot(
                         model.updateRemoteVideoSnapshot(curPlay, snap)
                     }
                     if (TvStateLogic.shouldReportCastState(curPlay?.kind)) {
-                        runCatching { worker.reportState(playerStateJson(snap)) }
+                        worker.reportStateLogged(playerStateJson(snap))
                     }
                 }
             }
         }
     }
 
-    fun playActiveStream() {
+    fun setActiveStreamPlaying(wantPlaying: Boolean) {
         val h = handle
         val sessionId = loadedPlayback?.sessionId ?: activePlayback?.sessionId
         if (h == 0L) {
-            model.playbackPauseState.setPaused(sessionId, false)
+            model.playbackPauseState.setPaused(sessionId, !wantPlaying)
             return
         }
         val act = activity as? ReceiverActivity
         if (act != null && act.activePlayerHandle == h) {
-            act.playerLifecycle.onUserPlay()
+            if (wantPlaying) act.playerLifecycle.onUserPlay() else act.playerLifecycle.onUserPause()
         } else {
-            model.playbackPauseState.setPaused(sessionId, false)
-            NativePlayer.play(h)
+            model.playbackPauseState.setPaused(sessionId, !wantPlaying)
+            if (wantPlaying) NativePlayer.play(h) else NativePlayer.pause(h)
         }
-        val next = state.copy(playing = true)
+        val next = state.copy(playing = wantPlaying)
         state = next
         loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
         syncStateSoon()
     }
 
-    fun pauseActiveStream() {
-        val h = handle
-        val sessionId = loadedPlayback?.sessionId ?: activePlayback?.sessionId
-        if (h == 0L) {
-            model.playbackPauseState.setPaused(sessionId, true)
-            return
-        }
-        val act = activity as? ReceiverActivity
-        if (act != null && act.activePlayerHandle == h) {
-            act.playerLifecycle.onUserPause()
-        } else {
-            model.playbackPauseState.setPaused(sessionId, true)
-            NativePlayer.pause(h)
-        }
-        val next = state.copy(playing = false)
-        state = next
-        loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
-        syncStateSoon()
-    }
+    fun playActiveStream() = setActiveStreamPlaying(true)
+    fun pauseActiveStream() = setActiveStreamPlaying(false)
 
     fun toggleActiveStreamPlayPause() {
         val h = handle
@@ -931,17 +936,15 @@ private fun TvAppRoot(
             // `seq` names the load this player played, so the receiver can tell this report from one for a newer load.
             val loadSeq = closingPlay?.castCommandSeq
             scope.launch {
-                runCatching {
-                    worker.reportState(
-                        JSONObject()
-                            .put("idle", true)
-                            .put("playing", false)
-                            .put("buffering", false)
-                            .put("ended", true)
-                            .put("positionMs", 0)
-                            .apply { if (loadSeq != null) put("seq", loadSeq) },
-                    )
-                }
+                worker.reportStateLogged(
+                    JSONObject()
+                        .put("idle", true)
+                        .put("playing", false)
+                        .put("buffering", false)
+                        .put("ended", true)
+                        .put("positionMs", 0)
+                        .apply { if (loadSeq != null) put("seq", loadSeq) },
+                )
             }
         }
         val preserveSessionPause = !clearModelPlayback &&
@@ -968,7 +971,7 @@ private fun TvAppRoot(
             NativePlayer.close(h)
             scope.launch {
                 if (!model.isAnyPlaybackActive(videoClosing = clearModelPlayback)) {
-                    runCatching { worker.setPlayerActive(false) }
+                    worker.setPlayerActiveLogged(false)
                 }
             }
         }
@@ -989,28 +992,19 @@ private fun TvAppRoot(
             override fun play() = playActiveStream()
             override fun pause() = pauseActiveStream()
             override fun togglePlay() = toggleActiveStreamPlayPause()
-            override fun seekTo(positionMs: Long) {
+            private fun seekRemote(rawMs: Long) {
                 val h = handle
                 if (h == 0L) return
-                val clamped = state.durationMs?.takeIf { it > 0L }?.let { positionMs.coerceIn(0L, it) }
-                    ?: positionMs.coerceAtLeast(0L)
+                val nonNeg = rawMs.coerceAtLeast(0L)
+                val clamped = state.durationMs?.takeIf { it > 0L }?.let { nonNeg.coerceAtMost(it) } ?: nonNeg
                 seekForViewer(h, clamped)
                 val next = state.copy(positionMs = clamped).orStoppedAt(state.positionMs)
                 state = next
                 loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
                 syncStateSoon()
             }
-            override fun skipBy(deltaMs: Long) {
-                val h = handle
-                if (h == 0L) return
-                val raw = (state.positionMs + deltaMs).coerceAtLeast(0L)
-                val clamped = state.durationMs?.takeIf { it > 0L }?.let { raw.coerceAtMost(it) } ?: raw
-                seekForViewer(h, clamped)
-                val next = state.copy(positionMs = clamped).orStoppedAt(state.positionMs)
-                state = next
-                loadedPlayback?.let { model.updateRemoteVideoSnapshot(it, next) }
-                syncStateSoon()
-            }
+            override fun seekTo(positionMs: Long) = seekRemote(positionMs)
+            override fun skipBy(deltaMs: Long) = seekRemote(state.positionMs + deltaMs)
             override fun selectAudio(stream: Int) {
                 val h = handle
                 if (h == 0L) return
@@ -1103,7 +1097,7 @@ private fun TvAppRoot(
         if (!isActive) {
             if (opened != 0L) {
                 withContext(Dispatchers.IO + NonCancellable) {
-                    runCatching { NativePlayer.close(opened) }
+                    runCatching { NativePlayer.close(opened) }.onFailure { Log.w("ReceiverActivity", "close cancelled handle failed", it) }
                 }
             }
             host.close()
@@ -1118,7 +1112,7 @@ private fun TvAppRoot(
             val openedState = state.copy(playing = lifecycle?.userPaused != true)
             state = openedState
             model.updateRemoteVideoSnapshot(play, openedState)
-            runCatching { worker.setPlayerActive(true) }
+            worker.setPlayerActiveLogged(true)
         } else {
             loadedPlayback = null
             host.close()
@@ -1132,16 +1126,14 @@ private fun TvAppRoot(
                 // The cast ends here: tell the receiver, so it stops reading for this load.
                 val loadSeq = play.castCommandSeq
                 scope.launch {
-                    runCatching {
-                        worker.reportState(
-                            JSONObject()
-                                .put("failed", true)
-                                .put("error", errMsg)
-                                .put("playing", false)
-                                .put("buffering", false)
-                                .apply { if (loadSeq != null) put("seq", loadSeq) },
-                        )
-                    }
+                    worker.reportStateLogged(
+                        JSONObject()
+                            .put("failed", true)
+                            .put("error", errMsg)
+                            .put("playing", false)
+                            .put("buffering", false)
+                            .apply { if (loadSeq != null) put("seq", loadSeq) },
+                    )
                 }
                 model.clearActivePlayback()
             }
@@ -1166,14 +1158,14 @@ private fun TvAppRoot(
     LaunchedEffect(state.error, playbackRecovery.active, playbackRecovery.exhausted, navState.overlay) {
         if (handle != 0L && state.error != null && !playbackRecovery.active && navState.overlay == TvOverlay.None) {
             delay(80)
-            runCatching { errorRetryFocus.requestFocus() }
+            errorRetryFocus.tryRequestFocus()
         }
     }
 
     LaunchedEffect(upNextCountdown?.id) {
         val active = upNextCountdown ?: return@LaunchedEffect
         delay(80)
-        runCatching { countdownPlayNowFocus.requestFocus() }
+        countdownPlayNowFocus.tryRequestFocus()
         var remaining = active.secondsLeft
         while (remaining > 0) {
             delay(1_000L)
@@ -1201,7 +1193,7 @@ private fun TvAppRoot(
         activity.setImmersive(playingVideo, view)
         if (playingVideo && !minimized) {
             view.requestFocus()
-            runCatching { presentation.transportFocus.requestFocus() }
+            presentation.transportFocus.tryRequestFocus()
         }
         onDispose {}
     }
@@ -1265,23 +1257,17 @@ private fun TvAppRoot(
         ) {
             null
         } else {
-            val credits = detectSkipCreditsOrNextPrompt(
+            detectVisibleSkipPrompt(
                 positionMs = state.positionMs,
                 durationMs = state.durationMs,
                 chapters = normalizedChapters,
                 isEpisode = isEpisodePlayback,
-                isExternalVideo = isDiscoverPlayback,
+                isDiscoverVideo = isDiscoverPlayback,
                 hasNext = hasNextQueueItem,
                 nextTitle = nextQueuedTitle,
                 segments = activeSegments,
-            )?.takeIf { it.key !in dismissedSkipKeys }
-            credits ?: detectSkipIntroPrompt(
-                positionMs = state.positionMs,
-                durationMs = state.durationMs,
-                chapters = normalizedChapters,
-                isEpisode = isEpisodePlayback,
-                segments = activeSegments,
-            )?.takeIf { it.key !in dismissedSkipKeys }
+                dismissedKeys = dismissedSkipKeys,
+            )
         }
     }
     val latestActivePromptKey by rememberUpdatedState(activeSkipPrompt?.key)
@@ -1293,18 +1279,17 @@ private fun TvAppRoot(
             skipPillDismissFocused = false
         }
         if (state.error != null && !playbackRecovery.active) return@LaunchedEffect
-        if (overlaySheet != null && navState.overlay == TvOverlay.None) {
+        val target = when {
+            navState.overlay != TvOverlay.None -> null
+            overlaySheet != null -> sheetFirstFocus
+            handle != 0L && activeSkipPrompt != null -> skipPillFocus
+            handle != 0L && hudVisible -> presentation.transportFocus
+            handle != 0L && !hudVisible -> stageFocus
+            else -> null
+        }
+        if (target != null) {
             delay(80)
-            runCatching { sheetFirstFocus.requestFocus() }
-        } else if (handle != 0L && activeSkipPrompt != null && navState.overlay == TvOverlay.None) {
-            delay(80)
-            runCatching { skipPillFocus.requestFocus() }
-        } else if (handle != 0L && hudVisible && navState.overlay == TvOverlay.None) {
-            delay(80)
-            runCatching { presentation.transportFocus.requestFocus() }
-        } else if (handle != 0L && !hudVisible && overlaySheet == null && navState.overlay == TvOverlay.None) {
-            delay(80)
-            runCatching { stageFocus.requestFocus() }
+            target.tryRequestFocus()
         }
     }
 
@@ -1387,25 +1372,17 @@ private fun TvAppRoot(
                     val snapPromptKey = if (!readinessStep.promptReady) {
                         null
                     } else {
-                        (
-                            detectSkipCreditsOrNextPrompt(
-                                positionMs = snap.positionMs,
-                                durationMs = snap.durationMs,
-                                chapters = snapChapters,
-                                isEpisode = snapIsEpisode,
-                                isExternalVideo = snapIsDiscover,
-                                hasNext = snapHasNext,
-                                nextTitle = snapNextTitle,
-                                segments = snapSegments,
-                            )?.takeIf { it.key !in dismissedSkipKeys }
-                                ?: detectSkipIntroPrompt(
-                                    positionMs = snap.positionMs,
-                                    durationMs = snap.durationMs,
-                                    chapters = snapChapters,
-                                    isEpisode = snapIsEpisode,
-                                    segments = snapSegments,
-                                )?.takeIf { it.key !in dismissedSkipKeys }
-                            )?.key
+                        detectVisibleSkipPrompt(
+                            positionMs = snap.positionMs,
+                            durationMs = snap.durationMs,
+                            chapters = snapChapters,
+                            isEpisode = snapIsEpisode,
+                            isDiscoverVideo = snapIsDiscover,
+                            hasNext = snapHasNext,
+                            nextTitle = snapNextTitle,
+                            segments = snapSegments,
+                            dismissedKeys = dismissedSkipKeys,
+                        )?.key
                     }
                     val visibleChange = uiOpen ||
                         (inCorner && snap.positionMs != state.positionMs) ||
@@ -1470,9 +1447,7 @@ private fun TvAppRoot(
                     if (snap.ended) {
                         if (TvStateLogic.shouldReportCastState(curPlay.kind)) {
                             latestHolder.reportedTracksSig = sig
-                            scope.launch {
-                                runCatching { worker.reportState(playerStateJson(snap, endedOverride = true, includeTracks = includeTracks)) }
-                            }
+                            scope.launch { worker.reportStateLogged(playerStateJson(snap, endedOverride = true, includeTracks = includeTracks)) }
                             model.finishCast(curPlay)
                             closeStream(clearModelPlayback = true, reportCastIdle = false)
                             break
@@ -1507,9 +1482,7 @@ private fun TvAppRoot(
                     }
                     if (TvStateLogic.shouldReportCastState(curPlay.kind) && (ticks % 4 == 0 || includeTracks)) {
                         latestHolder.reportedTracksSig = sig
-                        scope.launch {
-                            runCatching { worker.reportState(playerStateJson(snap, includeTracks = includeTracks)) }
-                        }
+                        scope.launch { worker.reportStateLogged(playerStateJson(snap, includeTracks = includeTracks)) }
                     }
                 }
             }
@@ -1638,22 +1611,10 @@ private fun TvAppRoot(
                 }
             }
             if (playbackRecovery.active) {
-                Row(
-                    Modifier
-                        .align(Alignment.Center)
-                        .tvPanel(RoundedCornerShape(18.dp), TvCardElevated.copy(alpha = 0.94f))
-                        .padding(horizontal = 24.dp, vertical = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    CircularProgressIndicator(color = TvAccent, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
-                    Text(
-                        playbackRecovery.statusText.ifBlank { "Switching to another source…" },
-                        color = TvInk,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
+                TvRecoveryProgressPill(
+                    label = playbackRecovery.statusText.ifBlank { "Switching to another source…" },
+                    modifier = Modifier.align(Alignment.Center),
+                )
             }
         }
         return
@@ -1713,7 +1674,7 @@ private fun TvAppRoot(
                 upNextCountdown = null
                 model.playNextInVideoQueue()
             } else if (!hudVisible) {
-                runCatching { stageFocus.requestFocus() }
+                stageFocus.tryRequestFocus()
             }
         } else {
             val livePos = latestHolder.snap?.positionMs ?: state.positionMs
@@ -1731,7 +1692,7 @@ private fun TvAppRoot(
                 }
             }
             if (!hudVisible) {
-                runCatching { stageFocus.requestFocus() }
+                stageFocus.tryRequestFocus()
             }
         }
     }
@@ -1740,7 +1701,7 @@ private fun TvAppRoot(
         skipPillPrimaryFocused = false
         skipPillDismissFocused = false
         if (!hudVisible) {
-            runCatching { stageFocus.requestFocus() }
+            stageFocus.tryRequestFocus()
         }
     }
     fun handlePlayerBack() {
@@ -1764,7 +1725,7 @@ private fun TvAppRoot(
                     scrubPendingMs = null
                     touchHud()
                 } else {
-                    runCatching { stageFocus.requestFocus() }
+                    stageFocus.tryRequestFocus()
                 }
             }
             TvStateLogic.PlayerBack.CancelUpNext -> stopPlayback()
@@ -1779,7 +1740,7 @@ private fun TvAppRoot(
             }
             TvStateLogic.PlayerBack.HideHud -> {
                 hudVisible = false
-                runCatching { stageFocus.requestFocus() }
+                stageFocus.tryRequestFocus()
             }
             TvStateLogic.PlayerBack.Stop -> leaveFullscreen()
         }
@@ -1893,21 +1854,10 @@ private fun TvAppRoot(
             CircularProgressIndicator(color = TvWhite, modifier = Modifier.align(Alignment.Center))
         }
         if (externalPlayBusy || playbackRecovery.active) {
-            val statusLabel = when {
-                playbackRecovery.active -> playbackRecovery.statusText.ifBlank { "Recovering stream…" }
-                else -> "Loading next stream…"
-            }
-            Row(
-                Modifier
-                    .align(Alignment.Center)
-                    .tvPanel(RoundedCornerShape(18.dp), TvCardElevated.copy(alpha = 0.94f))
-                    .padding(horizontal = 24.dp, vertical = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                CircularProgressIndicator(color = TvAccent, strokeWidth = 2.5.dp, modifier = Modifier.size(22.dp))
-                Text(statusLabel, color = TvInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-            }
+            TvRecoveryProgressPill(
+                label = if (playbackRecovery.active) playbackRecovery.statusText.ifBlank { "Recovering stream…" } else "Loading next stream…",
+                modifier = Modifier.align(Alignment.Center),
+            )
         }
         val showTerminalError = state.error != null &&
             !playbackRecovery.active &&
@@ -2236,68 +2186,20 @@ private fun TvAppRoot(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (skipPillPrimaryFocused) TvPearl else TvPearl.copy(alpha = 0.92f))
-                                .border(
-                                    width = if (skipPillPrimaryFocused) 2.5.dp else 1.5.dp,
-                                    color = if (skipPillPrimaryFocused) TvWhite else TvPearl.copy(alpha = 0.85f),
-                                    shape = CircleShape,
-                                )
-                                .focusRequester(skipPillFocus)
-                                .tvClickable(
-                                    onFocusChange = { skipPillPrimaryFocused = it },
-                                    onClick = { triggerSkipPrompt(prompt) },
-                                )
-                                .padding(horizontal = 22.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            if (skipPillPrimaryFocused) {
-                                Text(
-                                    text = "OK",
-                                    color = TvPearl,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(TvPearlInk)
-                                        .padding(horizontal = 7.dp, vertical = 2.dp),
-                                )
-                            }
-                            Text(
-                                text = "Play Now",
-                                color = TvPearlInk,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(if (skipPillDismissFocused) TvPearl else TvCard.copy(alpha = 0.86f))
-                                .border(
-                                    width = if (skipPillDismissFocused) TvStrokeFocus else TvStrokeHairline,
-                                    color = if (skipPillDismissFocused) TvWhite else TvOverVideoEdge,
-                                    shape = CircleShape,
-                                )
-                                .tvClickable(
-                                    onFocusChange = { skipPillDismissFocused = it },
-                                    onClick = { dismissSkipPrompt(prompt) },
-                                )
-                                .padding(horizontal = 16.dp, vertical = 11.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "Dismiss",
-                                color = if (skipPillDismissFocused) TvPearlInk else TvDim,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                            )
-                        }
+                        TvSkipPromptPrimaryPill(
+                            label = "Play Now",
+                            focused = skipPillPrimaryFocused,
+                            focusRequester = skipPillFocus,
+                            upNext = true,
+                            onFocusChange = { skipPillPrimaryFocused = it },
+                            onClick = { triggerSkipPrompt(prompt) },
+                        )
+                        TvSkipPromptDismissPill(
+                            focused = skipPillDismissFocused,
+                            upNext = true,
+                            onFocusChange = { skipPillDismissFocused = it },
+                            onClick = { dismissSkipPrompt(prompt) },
+                        )
                     }
                 }
             } else {
@@ -2311,70 +2213,21 @@ private fun TvAppRoot(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .widthIn(max = 520.dp)
-                            .clip(CircleShape)
-                            .background(if (skipPillPrimaryFocused) TvPearl else TvCard.copy(alpha = 0.92f))
-                            .border(
-                                width = if (skipPillPrimaryFocused) 2.5.dp else 1.5.dp,
-                                color = if (skipPillPrimaryFocused) TvWhite else TvPearl.copy(alpha = 0.85f),
-                                shape = CircleShape,
-                            )
-                            .focusRequester(skipPillFocus)
-                            .tvClickable(
-                                onFocusChange = { skipPillPrimaryFocused = it },
-                                onClick = { triggerSkipPrompt(prompt) },
-                            )
-                            .padding(horizontal = 24.dp, vertical = 13.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        if (skipPillPrimaryFocused) {
-                            Text(
-                                text = "OK",
-                                color = TvPearl,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(TvPearlInk)
-                                    .padding(horizontal = 7.dp, vertical = 2.dp),
-                            )
-                        }
-                        Text(
-                            text = prompt.label,
-                            color = if (skipPillPrimaryFocused) TvPearlInk else TvWhite,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(if (skipPillDismissFocused) TvPearl else TvCard.copy(alpha = 0.86f))
-                            .border(
-                                width = if (skipPillDismissFocused) TvStrokeFocus else TvStrokeHairline,
-                                color = if (skipPillDismissFocused) TvWhite else TvOverVideoEdge,
-                                shape = CircleShape,
-                            )
-                            .tvClickable(
-                                onFocusChange = { skipPillDismissFocused = it },
-                                onClick = { dismissSkipPrompt(prompt) },
-                            )
-                            .padding(horizontal = 16.dp, vertical = 13.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "Dismiss",
-                            color = if (skipPillDismissFocused) TvPearlInk else TvDim,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                        )
-                    }
+                    TvSkipPromptPrimaryPill(
+                        label = prompt.label,
+                        focused = skipPillPrimaryFocused,
+                        focusRequester = skipPillFocus,
+                        upNext = false,
+                        modifier = Modifier.widthIn(max = 520.dp),
+                        onFocusChange = { skipPillPrimaryFocused = it },
+                        onClick = { triggerSkipPrompt(prompt) },
+                    )
+                    TvSkipPromptDismissPill(
+                        focused = skipPillDismissFocused,
+                        upNext = false,
+                        onFocusChange = { skipPillDismissFocused = it },
+                        onClick = { dismissSkipPrompt(prompt) },
+                    )
                 }
             }
         }
@@ -2479,6 +2332,10 @@ private fun TvAppRoot(
             TvSourcesPickerOverlay(model = model)
         }
 
+        val dismissSheet = {
+            overlaySheet = null
+            touchHud()
+        }
         if (overlaySheet == TvOverlaySheet.Chapters && normalizedChapters.isNotEmpty()) {
             TvChapterRail(
                 chapters = normalizedChapters,
@@ -2489,13 +2346,9 @@ private fun TvAppRoot(
                 apiUrl = tvApiUrl,
                 onSeek = { targetMs ->
                     issueUserSeek(targetMs)
-                    overlaySheet = null
-                    touchHud()
+                    dismissSheet()
                 },
-                onClose = {
-                    overlaySheet = null
-                    touchHud()
-                },
+                onClose = dismissSheet,
             )
         }
         overlaySheet?.takeIf { it != TvOverlaySheet.Chapters || normalizedChapters.isEmpty() }?.let { sheet ->
@@ -2504,25 +2357,14 @@ private fun TvAppRoot(
                 (sheet == TvOverlaySheet.Chapters && normalizedChapters.isEmpty()) ||
                 (sheet == TvOverlaySheet.UpNext && videoQueue.remainingCount == 0)
             Dialog(
-                onDismissRequest = {
-                    overlaySheet = null
-                    touchHud()
-                },
-                properties = DialogProperties(
-                    usePlatformDefaultWidth = false,
-                    decorFitsSystemWindows = false,
-                ),
+                onDismissRequest = dismissSheet,
+                properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
             ) {
                 Box(
                     Modifier
                         .fillMaxSize()
                         .background(TvBlack.copy(alpha = 0.60f))
-                        .pointerInput(Unit) {
-                            detectTapGestures {
-                                overlaySheet = null
-                                touchHud()
-                            }
-                        },
+                        .pointerInput(Unit) { detectTapGestures { dismissSheet() } },
                     contentAlignment = Alignment.Center,
                 ) {
                     Column(
@@ -2554,81 +2396,40 @@ private fun TvAppRoot(
                             TvHudButton(
                                 label = "Close",
                                 onInteraction = ::touchHud,
-                                onClick = {
-                                    overlaySheet = null
-                                    touchHud()
-                                },
+                                onClick = dismissSheet,
                                 modifier = if (closeGetsInitialFocus) Modifier.focusRequester(sheetFirstFocus) else Modifier,
                             )
                         }
                         when (sheet) {
-                            TvOverlaySheet.Chapters -> {
-                                Text("No chapters available", color = TvDim, fontSize = 14.sp)
-                            }
-                            TvOverlaySheet.Audio -> {
-                                if (audioTracks.isEmpty()) {
-                                    Text("No audio tracks available", color = TvDim, fontSize = 14.sp)
-                                } else {
-                                    LazyColumn(
-                                        Modifier.weight(1f, fill = false),
-                                        contentPadding = PaddingValues(vertical = 4.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        itemsIndexed(audioTracks, key = { _, t -> t.stream }) { idx, track ->
-                                            val selected = track.stream == activeAudio?.stream
-                                            TvHudButton(
-                                                label = "${if (selected) "✓  " else ""}${fullTrackTitle(track)}",
-                                                primary = selected,
-                                                onInteraction = ::touchHud,
-                                                onClick = {
-                                                    NativePlayer.selectAudio(handle, track.stream)
-                                                    loadedPlayback?.let { ChosenAudio.ask(handle, it.audioFile, track.stream) }
-                                                    overlaySheet = null
-                                                    syncStateSoon()
-                                                },
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .then(if (idx == 0) Modifier.focusRequester(sheetFirstFocus) else Modifier),
-                                            )
-                                        }
-                                    }
+                            TvOverlaySheet.Chapters -> Text("No chapters available", color = TvDim, fontSize = 14.sp)
+                            TvOverlaySheet.Audio -> if (audioTracks.isEmpty()) {
+                                Text("No audio tracks available", color = TvDim, fontSize = 14.sp)
+                            } else {
+                                TvOverlayTrackList(
+                                    tracks = audioTracks,
+                                    activeStream = activeAudio?.stream,
+                                    includeOffOption = false,
+                                    firstFocus = sheetFirstFocus,
+                                    onInteraction = ::touchHud,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                ) { stream ->
+                                    NativePlayer.selectAudio(handle, stream)
+                                    loadedPlayback?.let { ChosenAudio.ask(handle, it.audioFile, stream) }
+                                    overlaySheet = null
+                                    syncStateSoon()
                                 }
                             }
-                            TvOverlaySheet.Subtitles -> {
-                                LazyColumn(
-                                    Modifier.weight(1f, fill = false),
-                                    contentPadding = PaddingValues(vertical = 4.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    item(key = -1) {
-                                        val offSelected = activeSub == null
-                                        TvHudButton(
-                                            label = "${if (offSelected) "✓  " else ""}Subtitles Off",
-                                            primary = offSelected,
-                                            onInteraction = ::touchHud,
-                                            onClick = {
-                                                NativePlayer.selectSubtitle(handle, -1)
-                                                overlaySheet = null
-                                                syncStateSoon()
-                                            },
-                                            modifier = Modifier.fillMaxWidth().focusRequester(sheetFirstFocus),
-                                        )
-                                    }
-                                    itemsIndexed(subTracks, key = { _, t -> t.stream }) { _, track ->
-                                        val selected = track.stream == activeSub?.stream
-                                        TvHudButton(
-                                            label = "${if (selected) "✓  " else ""}${fullTrackTitle(track)}",
-                                            primary = selected,
-                                            onInteraction = ::touchHud,
-                                            onClick = {
-                                                NativePlayer.selectSubtitle(handle, track.stream)
-                                                overlaySheet = null
-                                                syncStateSoon()
-                                            },
-                                            modifier = Modifier.fillMaxWidth(),
-                                        )
-                                    }
-                                }
+                            TvOverlaySheet.Subtitles -> TvOverlayTrackList(
+                                tracks = subTracks,
+                                activeStream = activeSub?.stream,
+                                includeOffOption = true,
+                                firstFocus = sheetFirstFocus,
+                                onInteraction = ::touchHud,
+                                modifier = Modifier.weight(1f, fill = false),
+                            ) { stream ->
+                                NativePlayer.selectSubtitle(handle, stream)
+                                overlaySheet = null
+                                syncStateSoon()
                             }
                             TvOverlaySheet.UpNext -> {
                                 Row(
@@ -2667,78 +2468,31 @@ private fun TvAppRoot(
                                 if (videoQueue.items.isEmpty()) {
                                     Text("Queue is empty.", color = TvDim, fontSize = 14.sp)
                                 } else {
-                                    val startIdx = if (videoQueue.isActive) videoQueue.currentIndex else 0
-                                    val visibleRows = videoQueue.items.mapIndexed { idx, item -> idx to item }.drop(startIdx)
-                                    val firstUpcomingIdx = visibleRows.firstOrNull { (idx, _) -> !(videoQueue.isActive && idx == videoQueue.currentIndex) }?.first
-                                    LazyColumn(
-                                        Modifier.weight(1f, fill = false),
-                                        contentPadding = PaddingValues(vertical = 4.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                                    ) {
-                                        items(visibleRows, key = { (_, item) -> item.queueItemId }) { (idx, item) ->
-                                            val isNow = videoQueue.isActive && idx == videoQueue.currentIndex
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .tvPanel(RoundedCornerShape(14.dp), if (isNow) TvBrandSoft else TvSurface)
-                                                    .border(
-                                                        width = if (isNow) TvStrokeHairline else 0.dp,
-                                                        color = if (isNow) TvBrand else Color.Transparent,
-                                                        shape = RoundedCornerShape(14.dp),
-                                                    )
-                                                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                            ) {
-                                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                        if (isNow) {
-                                                            TvBadge("NOW PLAYING", color = TvAccent, background = TvAccentSoft)
-                                                        }
-                                                        Text(
-                                                            item.title,
-                                                            color = TvInk,
-                                                            fontSize = 15.sp,
-                                                            fontWeight = if (isNow) FontWeight.Bold else FontWeight.SemiBold,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis,
-                                                        )
-                                                    }
-                                                    val sub = if (isNow) {
-                                                        item.subtitle.ifBlank { "Now playing" }
-                                                    } else {
-                                                        item.subtitle.ifBlank {
-                                                            when (item.kind) {
-                                                                TvVideoQueueItemKind.Local -> "Library"
-                                                                TvVideoQueueItemKind.DiscoverVideo -> tvSourceDisplayLabel(item.discoverSource)
-                                                                TvVideoQueueItemKind.External -> "External / PearTube"
-                                                            }
-                                                        }
-                                                    }
-                                                    Text(sub, color = TvDim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                }
-                                                if (!isNow) {
-                                                    TvHudButton(
-                                                        label = "Play",
-                                                        primary = idx == firstUpcomingIdx,
-                                                        onInteraction = ::touchHud,
-                                                        onClick = {
-                                                            overlaySheet = null
-                                                            upNextCountdown = null
-                                                            model.jumpVideoQueue(idx)
-                                                        },
-                                                        modifier = if (idx == firstUpcomingIdx) Modifier.focusRequester(sheetFirstFocus) else Modifier,
-                                                    )
-                                                    TvHudButton(
-                                                        label = "Remove",
-                                                        accent = TvDanger,
-                                                        onInteraction = ::touchHud,
-                                                        onClick = { model.removeVideoQueueItem(idx) },
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
+                                    TvVideoQueueList(
+                                        queue = videoQueue,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                        rowSpacing = 8.dp,
+                                        rowVerticalPadding = 10.dp,
+                                        subtitleSizeSp = 12f,
+                                        playButton = { _, firstUpcoming, onPlay ->
+                                            TvHudButton(
+                                                label = "Play",
+                                                primary = firstUpcoming,
+                                                onInteraction = ::touchHud,
+                                                onClick = onPlay,
+                                                modifier = if (firstUpcoming) Modifier.focusRequester(sheetFirstFocus) else Modifier,
+                                            )
+                                        },
+                                        removeButton = { onRemove ->
+                                            TvHudButton("Remove", accent = TvDanger, onInteraction = ::touchHud, onClick = onRemove)
+                                        },
+                                        onPlay = { idx ->
+                                            overlaySheet = null
+                                            upNextCountdown = null
+                                            model.jumpVideoQueue(idx)
+                                        },
+                                        onRemove = model::removeVideoQueueItem,
+                                    )
                                 }
                             }
                             TvOverlaySheet.Info -> {
@@ -2763,6 +2517,134 @@ private fun TvAppRoot(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TvSkipPromptPrimaryPill(
+    label: String,
+    focused: Boolean,
+    focusRequester: FocusRequester,
+    upNext: Boolean,
+    modifier: Modifier = Modifier,
+    onFocusChange: (Boolean) -> Unit,
+    onClick: () -> Unit,
+) {
+    val bg = when {
+        focused -> TvPearl
+        upNext -> TvPearl.copy(alpha = 0.92f)
+        else -> TvCard.copy(alpha = 0.92f)
+    }
+    Row(
+        modifier = modifier
+            .clip(CircleShape)
+            .background(bg)
+            .border(
+                width = if (focused) 2.5.dp else 1.5.dp,
+                color = if (focused) TvWhite else TvPearl.copy(alpha = 0.85f),
+                shape = CircleShape,
+            )
+            .focusRequester(focusRequester)
+            .tvClickable(onFocusChange = onFocusChange, onClick = onClick)
+            .padding(
+                horizontal = if (upNext) 22.dp else 24.dp,
+                vertical = if (upNext) 11.dp else 13.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(if (upNext) 8.dp else 10.dp),
+    ) {
+        if (focused) {
+            Text(
+                text = "OK",
+                color = TvPearl,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.ExtraBold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(TvPearlInk)
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+            )
+        }
+        Text(
+            text = label,
+            color = if (focused || upNext) TvPearlInk else TvWhite,
+            fontSize = if (upNext) 15.sp else 16.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun TvSkipPromptDismissPill(
+    focused: Boolean,
+    upNext: Boolean,
+    onFocusChange: (Boolean) -> Unit,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(if (focused) TvPearl else TvCard.copy(alpha = 0.86f))
+            .border(
+                width = if (focused) TvStrokeFocus else TvStrokeHairline,
+                color = if (focused) TvWhite else TvOverVideoEdge,
+                shape = CircleShape,
+            )
+            .tvClickable(onFocusChange = onFocusChange, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = if (upNext) 11.dp else 13.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = "Dismiss",
+            color = if (focused) TvPearlInk else TvDim,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun TvOverlayTrackList(
+    tracks: List<Track>,
+    activeStream: Int?,
+    includeOffOption: Boolean,
+    firstFocus: FocusRequester,
+    onInteraction: () -> Unit,
+    modifier: Modifier = Modifier,
+    onSelect: (Int) -> Unit,
+) {
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (includeOffOption) {
+            item(key = -1) {
+                val offSelected = activeStream == null
+                TvHudButton(
+                    label = "${if (offSelected) "✓  " else ""}Subtitles Off",
+                    primary = offSelected,
+                    onInteraction = onInteraction,
+                    onClick = { onSelect(-1) },
+                    modifier = Modifier.fillMaxWidth().focusRequester(firstFocus),
+                )
+            }
+        }
+        itemsIndexed(tracks, key = { _, t -> t.stream }) { idx, track ->
+            val selected = track.stream == activeStream
+            TvHudButton(
+                label = "${if (selected) "✓  " else ""}${fullTrackTitle(track)}",
+                primary = selected,
+                onInteraction = onInteraction,
+                onClick = { onSelect(track.stream) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (!includeOffOption && idx == 0) Modifier.focusRequester(firstFocus) else Modifier),
+            )
         }
     }
 }

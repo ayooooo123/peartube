@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -777,7 +778,7 @@ fun TvModalOverlay(
     LaunchedEffect(autoFocusClose) {
         if (autoFocusClose) {
             delay(60)
-            runCatching { closeFocus.requestFocus() }
+            closeFocus.tryRequestFocus()
         }
     }
     Dialog(
@@ -865,5 +866,73 @@ fun TvBanner(
             Spacer(Modifier.width(12.dp))
             TvFocusButton(label = "Dismiss", onClick = onDismiss)
         }
+    }
+}
+
+internal fun FocusRequester.tryRequestFocus(): Boolean = runCatching { requestFocus() }.isSuccess
+
+@Composable
+internal fun TvDelayedFocus(
+    vararg keys: Any?,
+    target: FocusRequester,
+    delayMs: Long = 80L,
+    enabled: Boolean = true,
+) {
+    LaunchedEffect(*keys) {
+        if (enabled) {
+            delay(delayMs)
+            target.tryRequestFocus()
+        }
+    }
+}
+
+@Composable
+internal fun TvCardSection(
+    modifier: Modifier = Modifier,
+    padding: Dp = 18.dp,
+    spacing: Dp = 12.dp,
+    cornerRadius: Dp = 18.dp,
+    level: Color = TvCardElevated,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .tvPanel(RoundedCornerShape(cornerRadius), level)
+            .padding(padding),
+        verticalArrangement = Arrangement.spacedBy(spacing),
+        content = content,
+    )
+}
+
+@Composable
+internal fun TvActionListRow(
+    title: String,
+    subtitle: String,
+    modifier: Modifier = Modifier,
+    containerColor: Color = TvSurface,
+    cornerRadius: Dp = 12.dp,
+    padding: Dp = 12.dp,
+    titleColor: Color = TvInk,
+    titleSize: TextUnit = 15.sp,
+    subtitleColor: Color = TvDim,
+    subtitleSize: TextUnit = 12.sp,
+    actions: @Composable RowScope.() -> Unit,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .tvPanel(RoundedCornerShape(cornerRadius), containerColor)
+            .padding(padding),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, color = titleColor, fontSize = titleSize, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (subtitle.isNotBlank()) {
+                Text(subtitle, color = subtitleColor, fontSize = subtitleSize, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        actions()
     }
 }

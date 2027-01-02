@@ -1,8 +1,4 @@
-//! The P2P worker: the relay's own core, reached in newline-delimited JSON.
-//! The default build runs `worklet/worker.js` in a Bare worklet (bare-kit) over
-//! its IPC pipes; `--features engine-rust` runs the same lines in the pinned
-//! peartube-native engine through its C ABI (peartube_native.h). worker.js
-//! documents the messages.
+//! Binary HRPC over Bare worklet pipes or the native engine C ABI.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -11,6 +7,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
+#[cfg(not(feature = "engine-rust"))]
 use std::time::Duration;
 
 use bare_rpc::{BoxFuture, CancelSignal, Options as RpcOptions, OutgoingStream, RemoteError, Rpc};
@@ -30,7 +27,6 @@ use crate::ipc_schema::peartube_ipc::{
 };
 use crate::settings::{Settings, SourceSpec};
 
-// worklet/worker.js packed by build.rs with bare-pack.
 #[cfg(not(feature = "engine-rust"))]
 static BUNDLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/worker.bundle"));
 
@@ -136,7 +132,6 @@ pub struct Status {
     pub reciprocity: Reciprocity,
 }
 
-/// Track metadata carried on music entries (`music: { title, artist }`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MusicMeta {
@@ -148,7 +143,6 @@ pub struct MusicMeta {
     pub dz_album: Option<String>,
 }
 
-/// One tracker or channel entry, matching `/v1/search` results.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
@@ -271,13 +265,6 @@ pub struct VaultSetupResult {
 pub struct VaultUnlockResult {
     pub status: VaultStatus,
     pub pending: Vec<Value>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct VaultSealResult {
-    pub queued: bool,
-    pub pending_count: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -557,7 +544,6 @@ pub struct OpenUriResult {
     pub key: Option<String>,
 }
 
-/// One global search row (src/search.js): a file a relay this app does not follow holds whole. Play it with `open_uri`.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct GlobalHit {
@@ -726,21 +712,14 @@ pub struct ReceiverCommand {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// A tracker, channel, or peer set changed.
     Update,
     /// The followed channels changed (the node's own channel excluded), as settings.json stores them.
     Sources(Vec<SourceSpec>),
-    /// Cast receivers, remote session, or local TV receiver metadata changed.
     Cast(CastStatus),
-    /// Encrypted vault lock/unlock or slot configuration changed.
     Vault(VaultStatus),
-    /// Remote or local Account Sync Autobee state updated.
     Account,
-    /// Ephemeral device pairing session or pending approval status changed.
     Pair(PairStatus),
-    /// A remote sender pushed a playback command into our local TV Receiver mode.
     ReceiverCommand(ReceiverCommand),
-    /// The worker hit an uncaught error.
     Fatal(String),
     /// The engine stopped; no more replies will come.
     Exited,
@@ -752,13 +731,11 @@ unsafe extern "C" {
 
 type Reply = Result<Value, String>;
 
-/// State shared with the HRPC event handler and engine I/O threads.
 #[derive(Default)]
 struct Shared {
     subscribers: Mutex<Vec<mpsc::UnboundedSender<Event>>>,
 }
 
-/// Handles server-pushed `workerEvent` notifications from the engine.
 struct WorkerEventHandler {
     shared: Arc<Shared>,
 }
@@ -797,7 +774,6 @@ impl HrpcHandler for WorkerEventHandler {
     }
 }
 
-// The JS engine: Holepunch's bare-kit-rust + bare-stow-host crates (raw HRPC binary stream).
 
 #[cfg(not(feature = "engine-rust"))]
 struct Transport {
@@ -926,7 +902,10 @@ fn format_bare_worker_error(err: &std::io::Error) -> String {
 #[cfg(not(feature = "engine-rust"))]
 fn log_worker_error(detail: &str) {
     let dir = DATA_DIR.as_path();
-    let _ = std::fs::create_dir_all(dir);
+    if let Err(err) = std::fs::create_dir_all(dir) {
+        eprintln!("peartube: create data dir failed: {err}");
+        return;
+    }
     let path = dir.join("worker-error.log");
     let truncate = std::fs::metadata(&path).map(|m| m.len() > 64 * 1024).unwrap_or(false);
     if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -1148,12 +1127,10 @@ impl Worker {
         Ok(worker)
     }
 
-    /// Hands pending work to the node's peers and idles it, as the machine goes to sleep.
     pub fn suspend(&self, linger_ms: u64) {
         self.transport.suspend(linger_ms);
     }
 
-    /// Comes back from `suspend`.
     pub fn resume(&self) {
         self.transport.resume();
     }
@@ -1186,9 +1163,7 @@ impl Worker {
         self.start_engine(params).await
     }
 
-    /// A start in the account folder. If the engine cannot open that (its error then names the folder) and there is
-    /// another account, the error says where both are. If nobody can tell whether there is an account, the engine
-    /// does not start: it takes a link to a missing identity.json or vault.enc for no account, and writes a new one.
+    // An unreadable identity is not a missing one. Starting could overwrite the account.
     async fn start_engine(&self, params: Value) -> Result<Status, String> {
         if engine_account() == AccountStorage::Unreadable {
             let note = other_account_note().map_or_else(
@@ -1248,7 +1223,6 @@ impl Worker {
             .await
     }
 
-    /// Applies the playback cache ceiling without restarting the engine.
     pub async fn set_cache_max(&self, max_bytes: u64) -> Result<u64, String> {
         let value = self.call("setCacheMax", json!({ "maxBytes": max_bytes })).await?;
         Ok(value.get("cacheMaxBytes").and_then(Value::as_u64).unwrap_or(0))
@@ -1313,9 +1287,6 @@ impl Worker {
     pub async fn vault_lock(&self) -> Result<VaultStatus, String> {
         self.call_as("vaultLock", json!({})).await
     }
-    pub async fn vault_seal_pending(&self, record: Value) -> Result<VaultSealResult, String> {
-        self.call_as("vaultSealPending", json!({ "record": record })).await
-    }
     pub async fn account_sync_status(&self) -> Result<AccountSyncStatus, String> {
         self.call_as("accountSyncStatus", json!({})).await
     }
@@ -1363,7 +1334,6 @@ impl Worker {
     pub async fn migrate_local_library(&self) -> Result<Value, String> {
         self.call("migrateLocalLibrary", json!({})).await
     }
-    /// Fire-and-forget synchronous `vaultLock` dispatch for app shutdown paths.
     pub fn lock_vault_now(&self) {
         let hrpc = self.hrpc.clone();
         self.rt.spawn(async move {
@@ -1397,19 +1367,6 @@ impl Worker {
 
     pub async fn cast_remove(&self, id: &str) -> Result<CastStatus, String> {
         self.call_as("castRemove", json!({ "id": id })).await
-    }
-
-    pub async fn cast_play(&self, receiver_id: &str, key: &str, prefer_mode: &str, start_position_ms: u64) -> Result<CastStatus, String> {
-        self.cast_play_target(
-            receiver_id,
-            &CastPlayTarget {
-                key: key.to_string(),
-                start_pos_ms: start_position_ms,
-                ..CastPlayTarget::default()
-            },
-            prefer_mode,
-        )
-        .await
     }
 
     pub async fn cast_play_target(
@@ -1461,7 +1418,6 @@ impl Worker {
         open_auth: bool,
         settings: &Settings,
     ) -> Result<ReceiverInfo, String> {
-        // Nothing in it is worth keeping, so it stays in Caches.
         let mut params = receiver_start_params(name, open_auth, &STORE_DIR.join("guest"));
         params["settings"] = serde_json::to_value(settings).map_err(|e| e.to_string())?;
         params["guest"] = json!(true);
@@ -1498,7 +1454,6 @@ impl Worker {
         rx
     }
 
-    /// Executes an HRPC `controlCall` asynchronously (safe to await on GPUI's executor).
     pub async fn call(&self, method: &str, params: Value) -> Reply {
         self.call_as(method, params).await
     }
@@ -1523,7 +1478,6 @@ impl Worker {
         rx.await.map_err(|_| "The P2P worker stopped".to_string())?
     }
 
-    /// Blocking HRPC `controlCall` for background worker threads (`ApiClient`, downloads, etc.).
     pub fn control_call_blocking(&self, method: &str, params: Value) -> Result<Value, String> {
         let hrpc = self.hrpc.clone();
         let req = ControlReq {
@@ -1537,7 +1491,6 @@ impl Worker {
         })
     }
 
-    /// Blocking HRPC `controlStream` (e.g. `search.sources`), invoking `on_frame` per JSON frame.
     pub fn control_stream_blocking<F>(&self, method: &str, params: Value, mut on_frame: F) -> Result<(), String>
     where
         F: FnMut(Value),
@@ -1559,7 +1512,6 @@ impl Worker {
         })
     }
 
-    /// Blocking HRPC `artGet` for raw binary P2P artwork and thumbnails.
     pub fn art_get_blocking(&self, kind: &str, id: &str, provider: &str) -> Result<ArtGetRes, String> {
         let hrpc = self.hrpc.clone();
         let req = ArtGetReq {
@@ -1571,7 +1523,6 @@ impl Worker {
             .block_on(async move { hrpc.art_get(&req).await.map_err(|e| e.to_string()) })
     }
 
-    /// Blocking HRPC `mediaOpen` returning a session handle and sniffed metadata.
     pub fn media_open_blocking(&self, req: MediaOpenReq) -> Result<MediaOpenRes, String> {
         let hrpc = self.hrpc.clone();
         self.rt
@@ -1625,7 +1576,6 @@ impl Worker {
         })
     }
 
-    /// Fires a non-blocking `mediaClose` so the worker frees the Hypercore session.
     pub fn media_close_async(&self, handle: u64) {
         let hrpc = self.hrpc.clone();
         self.rt.spawn(async move {
@@ -1646,6 +1596,7 @@ async fn wait_cancelled(flag: &AtomicBool, notify: &tokio::sync::Notify) {
 
 impl Shared {
     fn dispatch_worker_event(&self, name: &str, payload_json: &str) {
+        // ast-grep-ignore: rs-state-file-outside-loader -- HRPC event payload JSON (not a persisted state file)
         let msg = serde_json::from_str::<Value>(payload_json).unwrap_or_else(|_| json!({}));
         match name {
             "update" => self.broadcast(Event::Update),
@@ -1729,17 +1680,14 @@ fn app_dir_name() -> &'static str {
 static FOLDERS: LazyLock<engine_folders::Folders> =
     LazyLock::new(|| engine_folders::choose(&STORE_DIR, &DATA_DIR));
 
-/// The engine folder: `<DATA_DIR>/node`, or the one in Caches when it did not move (engine_folders.rs).
 pub fn node_storage_dir() -> PathBuf {
     FOLDERS.node.clone()
 }
 
-/// Whether the engine has an account to start with (engine_folders.rs).
 pub fn engine_account() -> AccountStorage {
     engine_folders::account(&FOLDERS.node)
 }
 
-/// What the user reads when the engine cannot open the account, if there is another one in Caches. Nothing chooses it.
 pub fn other_account_note() -> Option<&'static str> {
     static NOTE: LazyLock<Option<String>> = LazyLock::new(|| FOLDERS.other_account_note());
     NOTE.as_deref()
@@ -1747,7 +1695,6 @@ pub fn other_account_note() -> Option<&'static str> {
 
 const ACCOUNT_MISSING: &str = "PearTube did not start and made no new account";
 
-/// Whether `Worker::start` stopped because the account is gone.
 pub fn is_account_missing(err: &str) -> bool {
     err.starts_with(ACCOUNT_MISSING)
 }
@@ -1829,7 +1776,6 @@ fn receiver_start_params(name: &str, open_auth: bool, folder: &Path) -> Value {
     json!({ "name": name, "openAuth": open_auth, "peerStorage": folder.to_string_lossy() })
 }
 
-/// Whether an engine folder holds an account (`identity.json` or `vault.enc`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountStorage {
     Present,
@@ -1845,12 +1791,10 @@ pub fn account_storage(dir: &Path) -> AccountStorage {
     storage_with(dir, ACCOUNT_FILES)
 }
 
-/// Whether an engine folder holds a saved vault.
 pub fn vault_storage(dir: &Path) -> AccountStorage {
     storage_with(dir, &["vault.enc"])
 }
 
-/// Whether `dir` holds one of `files`.
 pub(crate) fn storage_with(dir: &Path, files: &[&str]) -> AccountStorage {
     let mut found = AccountStorage::Absent;
     for file in files.iter().map(|file| dir.join(file)) {
@@ -1867,16 +1811,12 @@ pub(crate) fn storage_with(dir: &Path, files: &[&str]) -> AccountStorage {
     found
 }
 
-/// Where the app keeps its settings, the engine's unpacked assets and the
-/// engine's folders: the same place the Dioxus app used, so an upgrade keeps
-/// them. PEARTUBE_STORAGE overrides this and STORE_DIR.
+/// Persistent app and account state. PEARTUBE_STORAGE overrides both storage roots.
 pub static DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     app_dir(&format!("Library/Application Support/{}", app_dir_name()))
 });
 
-/// Only for what can be made again, such as the OTA updater's store (update.rs):
-/// macOS may empty Library/Caches. The engine's folders lived here before they
-/// moved to DATA_DIR.
+/// Rebuildable files only: macOS may purge Library/Caches.
 pub static STORE_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     app_dir(&format!("Library/Caches/{}", app_dir_name()))
 });
@@ -1904,7 +1844,9 @@ mod tests {
     fn an_account_folder_that_cannot_be_read_is_not_an_empty_one() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let root = std::env::temp_dir().join(format!("peartube-account-storage-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        if root.exists() {
+            std::fs::remove_dir_all(&root).expect("clean temp dir");
+        }
         let folder = |name: &str, file: Option<&str>| {
             let dir = root.join(name);
             std::fs::create_dir_all(&dir).expect("create a folder");

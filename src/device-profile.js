@@ -30,28 +30,39 @@ export const PROFILES = Object.freeze({
 })
 
 const LEGACY_GEN_RE = /\b(1st|2nd|3rd|gen\s*[123]|first|second|third|audio)\b|eureka\s+dongle/i
-const ULTRA_4K_RE = /\bultra\b|\b4k\b|google\s*tv|ccwgtv|sabrina|boreal|nvidia\s*shield|\bshield\b|android\s*tv|streamer/i
+const ULTRA_4K_RE =
+  /\bultra\b|\b4k\b|google\s*tv|ccwgtv|sabrina|boreal|nvidia\s*shield|\bshield\b|android\s*tv|streamer/i
 
-export function parseChromeMajor (userAgent) {
+export function parseChromeMajor(userAgent) {
   const m = /\bChrom(?:e|ium)\/(\d+)\b/i.exec(String(userAgent || ''))
   if (!m) return null
   const major = Number(m[1])
   return Number.isFinite(major) ? major : null
 }
 
-export function getProfileById (id) {
+export function getProfileById(id) {
   if (!id) return null
   const key = String(id).trim().toLowerCase()
   if (key === CHROMECAST_2ND_GEN.id || key === '2nd-gen' || key === 'chromecast2ndgen') {
     return CHROMECAST_2ND_GEN
   }
-  if (key === CHROMECAST_ULTRA_4K.id || key === 'ultra' || key === '4k' || key === 'chromecastultra4k') {
+  if (
+    key === CHROMECAST_ULTRA_4K.id ||
+    key === 'ultra' ||
+    key === '4k' ||
+    key === 'chromecastultra4k'
+  ) {
     return CHROMECAST_ULTRA_4K
   }
   return null
 }
 
-export function profileForDevice ({ model = '', userAgent = '', friendlyName = '', profileId = '' } = {}) {
+export function profileForDevice({
+  model = '',
+  userAgent = '',
+  friendlyName = '',
+  profileId = ''
+} = {}) {
   const explicit = getProfileById(profileId)
   if (explicit) return explicit
 
@@ -72,20 +83,4 @@ export function profileForDevice ({ model = '', userAgent = '', friendlyName = '
 
   // Default conservative Cast profile for unknown/generic "Chromecast" models.
   return CHROMECAST_2ND_GEN
-}
-
-export function profileSupports (profile, candidate = {}) {
-  const p = profile || CHROMECAST_2ND_GEN
-  const { container, video, audio, height = 0, hls = false, audioOnly = false } = candidate
-  if (hls && !p.hls) return false
-  if (!container || !p.containers.includes(container)) return false
-  if (!audioOnly) {
-    if (!video || !p.video.includes(video)) return false
-    if (Number(height) > 0 && Number(height) > p.maxHeight) return false
-  }
-  if (audio && audio !== 'none' && !p.audio.includes(audio)) return false
-  if (!audio || audio === 'none') {
-    if (audioOnly) return false
-  }
-  return true
 }

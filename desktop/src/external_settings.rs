@@ -14,15 +14,14 @@ use serde_json::{Value, json};
 use crate::api::run_blocking;
 use crate::app::{PearTube, Screen};
 use crate::external_api::{
-    DEBRID_PROVIDERS, DebridProviderView, ExternalCapabilities, ExternalConfig, INDEXER_TYPES,
-    IndexerView, MAX_RESOLUTIONS, USENET_BRIDGE_TYPES, UsenetServerView, debrid_label,
-    indexer_label,
+    DEBRID_PROVIDERS, ExternalCapabilities, ExternalConfig, INDEXER_TYPES, MAX_RESOLUTIONS,
+    USENET_BRIDGE_TYPES, debrid_label, format_test_reply, indexer_label, patch_add_debrid,
+    patch_add_indexer, patch_add_usenet_server, patch_home_relay, patch_ranking,
+    patch_remove_debrid, patch_remove_indexer, patch_remove_usenet_server, patch_usenet_bridge,
 };
 use crate::list::format_bytes;
 use crate::settings_screen::{SettingsForm, card_section, inline_error};
 use crate::theme::{ACCENT, BG, BRAND_HOVER, DIM, WARN, divider};
-
-const KEEP_SECRET: &str = "__KEEP__";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClearField {
@@ -216,53 +215,64 @@ impl ExternalSettingsState {
     }
 }
 
-fn serialize_debrid_item(d: &DebridProviderView) -> Value {
-    json!({
-        "id": d.id,
-        "type": d.provider_type,
-        "name": d.name,
-        "enabled": d.enabled,
-        "priority": d.priority,
-        "apiKey": KEEP_SECRET,
-        "baseUrl": d.base_url,
-        "autoClearQueue": d.auto_clear_queue,
-    })
+fn provider_item_row(
+    title: String,
+    meta: String,
+    test_id: String,
+    remove_id: String,
+    busy: bool,
+    on_test: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_remove: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    h_flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(px(10.))
+        .bg(rgb(BG))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(title))
+                .child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta)),
+        )
+        .child(
+            h_flex()
+                .gap_1()
+                .child(Button::new(SharedString::from(test_id)).ghost().small().disabled(busy).label("Test").on_click(on_test))
+                .child(Button::new(SharedString::from(remove_id)).ghost().small().disabled(busy).label("Remove").on_click(on_remove)),
+        )
 }
 
-fn serialize_indexer_item(ix: &IndexerView) -> Value {
-    json!({
-        "id": ix.id,
-        "type": ix.indexer_type,
-        "preset": ix.preset,
-        "name": ix.name,
-        "enabled": ix.enabled,
-        "priority": ix.priority,
-        "url": ix.url,
-        "apiKey": KEEP_SECRET,
-        "categories": ix.categories,
-    })
+fn section_block(title: &'static str) -> Div {
+    v_flex()
+        .gap_2()
+        .pt_2()
+        .border_t_1()
+        .border_color(divider())
+        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(rgb(DIM)).child(title))
 }
 
-fn serialize_usenet_server(s: &UsenetServerView) -> Value {
-    json!({
-        "id": s.id,
-        "name": s.name,
-        "enabled": s.enabled,
-        "host": s.host,
-        "port": s.port,
-        "tls": s.tls,
-        "username": s.username,
-        "password": KEEP_SECRET,
-        "connections": s.connections,
-    })
+fn choice_btn(
+    id: String,
+    label: &'static str,
+    selected: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    let btn = Button::new(SharedString::from(id)).small().label(label);
+    let btn = if selected { btn.primary() } else { btn.ghost() };
+    btn.on_click(on_click)
 }
 
-fn subheading(title: &'static str) -> Div {
-    div()
-        .text_xs()
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgb(DIM))
-        .child(title)
+fn labeled_num_input(label: &'static str, state: &Entity<InputState>) -> Div {
+    v_flex()
+        .w(px(160.))
+        .gap_1()
+        .child(div().text_xs().text_color(rgb(DIM)).child(label))
+        .child(Input::new(state))
 }
 
 fn format_seed_ratio(ratio: f64) -> String {
@@ -493,26 +503,14 @@ impl PearTube {
                 if let Screen::Settings(form) = &mut this.screen {
                     form.external.busy = false;
                     match outcome {
-                        Ok(reply) if reply.ok => {
-                            let msg = if reply.detail.is_empty() {
-                                "Connection succeeded.".to_string()
-                            } else {
-                                format!("Test passed: {}", reply.detail)
-                            };
-                            form.external.notice = Some(msg.into());
-                            form.external.error = None;
-                        }
-                        Ok(reply) => {
-                            let msg = if reply.detail.is_empty() {
-                                "Connection test failed.".to_string()
-                            } else {
-                                reply.detail
-                            };
-                            form.external.error = Some(msg.into());
-                        }
-                        Err(err) => {
-                            form.external.error = Some(err.into());
-                        }
+                        Ok(reply) => match format_test_reply(&reply) {
+                            Ok(msg) => {
+                                form.external.notice = Some(msg.into());
+                                form.external.error = None;
+                            }
+                            Err(msg) => form.external.error = Some(msg.into()),
+                        },
+                        Err(err) => form.external.error = Some(err.into()),
                     }
                     cx.notify();
                 }
@@ -531,37 +529,16 @@ impl PearTube {
                 cx.notify();
                 return;
             }
-            let ptype = ext.debrid_type.clone();
             let name = ext.debrid_name.read(cx).value().trim().to_string();
             let base_url = ext.debrid_base_url.read(cx).value().trim().to_string();
-            let mut list: Vec<Value> = ext
-                .config
-                .as_ref()
-                .map(|c| c.debrid.iter().map(serialize_debrid_item).collect())
-                .unwrap_or_default();
-            list.push(json!({
-                "type": ptype,
-                "name": if name.is_empty() { debrid_label(&ptype).to_string() } else { name },
-                "enabled": true,
-                "apiKey": key,
-                "baseUrl": base_url,
-            }));
-            json!({ "debrid": list })
+            patch_add_debrid(ext.config.as_ref(), &ext.debrid_type, &name, &key, &base_url)
         };
         self.apply_external_patch(patch, "Debrid provider added.", ClearField::Debrid, window, cx);
     }
 
     fn remove_debrid_provider(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let list: Vec<Value> = form
-                .external
-                .config
-                .as_ref()
-                .map(|c| c.debrid.iter().filter(|d| d.id != id).map(serialize_debrid_item).collect())
-                .unwrap_or_default();
-            json!({ "debrid": list })
-        };
+        let Screen::Settings(form) = &self.screen else { return };
+        let patch = patch_remove_debrid(form.external.config.as_ref(), &id);
         self.apply_external_patch(patch, "Debrid provider removed.", ClearField::None, window, cx);
     }
 
@@ -569,43 +546,22 @@ impl PearTube {
         let patch = {
             let Screen::Settings(form) = &mut self.screen else { return };
             let ext = &mut form.external;
-            let itype = ext.indexer_type.clone();
             let url = ext.indexer_url.read(cx).value().trim().to_string();
-            if url.is_empty() && itype != "nyaa" {
+            if url.is_empty() && ext.indexer_type != "nyaa" {
                 ext.error = Some("Enter the indexer URL (e.g. https://…).".into());
                 cx.notify();
                 return;
             }
             let name = ext.indexer_name.read(cx).value().trim().to_string();
             let key = ext.indexer_key.read(cx).value().trim().to_string();
-            let mut list: Vec<Value> = ext
-                .config
-                .as_ref()
-                .map(|c| c.indexers.iter().map(serialize_indexer_item).collect())
-                .unwrap_or_default();
-            list.push(json!({
-                "type": itype,
-                "name": if name.is_empty() { indexer_label(&itype).to_string() } else { name },
-                "enabled": true,
-                "url": url,
-                "apiKey": key,
-            }));
-            json!({ "indexers": list })
+            patch_add_indexer(ext.config.as_ref(), &ext.indexer_type, &name, &url, &key)
         };
         self.apply_external_patch(patch, "Indexer added.", ClearField::Indexer, window, cx);
     }
 
     fn remove_indexer(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let list: Vec<Value> = form
-                .external
-                .config
-                .as_ref()
-                .map(|c| c.indexers.iter().filter(|i| i.id != id).map(serialize_indexer_item).collect())
-                .unwrap_or_default();
-            json!({ "indexers": list })
-        };
+        let Screen::Settings(form) = &self.screen else { return };
+        let patch = patch_remove_indexer(form.external.config.as_ref(), &id);
         self.apply_external_patch(patch, "Indexer removed.", ClearField::None, window, cx);
     }
 
@@ -623,58 +579,23 @@ impl PearTube {
             let port = ext.usenet_port.read(cx).value().trim().parse::<u16>().unwrap_or(default_port);
             let username = ext.usenet_user.read(cx).value().trim().to_string();
             let password = ext.usenet_pass.read(cx).value().to_string();
-            let mut servers: Vec<Value> = ext
-                .config
-                .as_ref()
-                .map(|c| c.usenet.servers.iter().map(serialize_usenet_server).collect())
-                .unwrap_or_default();
-            servers.push(json!({
-                "name": host,
-                "enabled": true,
-                "host": host,
-                "port": port,
-                "tls": ext.usenet_tls,
-                "username": username,
-                "password": password,
-                "connections": 4,
-            }));
-            json!({ "usenet": { "servers": servers } })
+            patch_add_usenet_server(ext.config.as_ref(), &host, port, ext.usenet_tls, &username, &password)
         };
         self.apply_external_patch(patch, "Usenet NNTP server added.", ClearField::UsenetServer, window, cx);
     }
 
     fn remove_usenet_server(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let servers: Vec<Value> = form
-                .external
-                .config
-                .as_ref()
-                .map(|c| c.usenet.servers.iter().filter(|s| s.id != id).map(serialize_usenet_server).collect())
-                .unwrap_or_default();
-            json!({ "usenet": { "servers": servers } })
-        };
+        let Screen::Settings(form) = &self.screen else { return };
+        let patch = patch_remove_usenet_server(form.external.config.as_ref(), &id);
         self.apply_external_patch(patch, "Usenet server removed.", ClearField::None, window, cx);
     }
 
     fn save_usenet_bridge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let ext = &form.external;
-            let url = ext.bridge_url.read(cx).value().trim().to_string();
-            let raw_key = ext.bridge_key.read(cx).value().trim().to_string();
-            let key = if raw_key.is_empty() { KEEP_SECRET.to_string() } else { raw_key };
-            json!({
-                "usenet": {
-                    "bridge": {
-                        "enabled": ext.bridge_enabled,
-                        "type": ext.bridge_type,
-                        "url": url,
-                        "apiKey": key,
-                    }
-                }
-            })
-        };
+        let Screen::Settings(form) = &self.screen else { return };
+        let ext = &form.external;
+        let url = ext.bridge_url.read(cx).value().trim().to_string();
+        let raw_key = ext.bridge_key.read(cx).value().trim().to_string();
+        let patch = patch_usenet_bridge(ext.bridge_enabled, &ext.bridge_type, &url, &raw_key);
         self.apply_external_patch(patch, "Usenet bridge saved.", ClearField::UsenetBridgeKey, window, cx);
     }
 
@@ -742,37 +663,18 @@ impl PearTube {
     }
 
     fn save_home_relay_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let ext = &form.external;
-            let url = ext.home_relay_url.read(cx).value().trim().to_string();
-            let raw_tok = ext.home_relay_token.read(cx).value().trim().to_string();
-            let tok = if raw_tok.is_empty() { KEEP_SECRET.to_string() } else { raw_tok };
-            json!({
-                "homeRelay": {
-                    "enabled": ext.home_relay_enabled,
-                    "url": url,
-                    "apiToken": tok,
-                }
-            })
-        };
+        let Screen::Settings(form) = &self.screen else { return };
+        let ext = &form.external;
+        let url = ext.home_relay_url.read(cx).value().trim().to_string();
+        let raw_tok = ext.home_relay_token.read(cx).value().trim().to_string();
+        let patch = patch_home_relay(ext.home_relay_enabled, &url, &raw_tok);
         self.apply_external_patch(patch, "Home Relay settings saved.", ClearField::HomeRelayToken, window, cx);
     }
 
     fn save_external_ranking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let patch = {
-            let Screen::Settings(form) = &self.screen else { return };
-            let ext = &form.external;
-            json!({
-                "allowExternalOverClearnet": ext.allow_clearnet,
-                "ranking": {
-                    "maxResolution": ext.max_resolution,
-                    "preferCached": ext.prefer_cached,
-                    "preferHdr": ext.prefer_hdr,
-                    "excludeCam": ext.exclude_cam,
-                }
-            })
-        };
+        let Screen::Settings(form) = &self.screen else { return };
+        let ext = &form.external;
+        let patch = patch_ranking(ext.allow_clearnet, &ext.max_resolution, ext.prefer_cached, ext.prefer_hdr, ext.exclude_cam);
         self.apply_external_patch(patch, "Ranking & privacy preferences saved.", ClearField::None, window, cx);
     }
 
@@ -839,66 +741,28 @@ impl PearTube {
         let list = ext.config.as_ref().map(|c| c.debrid.clone()).unwrap_or_default();
         let busy = ext.busy;
 
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("DEBRID PROVIDERS"))
+        section_block("DEBRID PROVIDERS")
             .children(list.into_iter().enumerate().map(|(i, d)| {
                 let id_test = d.id.clone();
                 let id_rm = d.id.clone();
                 let meta = format!(
                     "{} · {}",
                     debrid_label(&d.provider_type),
-                    if d.has_api_key { d.api_key_preview.clone() } else { "no key".into() }
+                    if d.has_api_key { d.api_key_preview } else { "no key".into() }
                 );
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(10.))
-                    .bg(rgb(BG))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(d.name))
-                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(SharedString::from(format!("ext-debrid-test-{i}")))
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
-                                    .label("Test")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.test_external_target("debrid", Some(id_test.clone()), None, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("ext-debrid-rm-{i}")))
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
-                                    .label("Remove")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.remove_debrid_provider(id_rm.clone(), window, cx);
-                                    })),
-                            ),
-                    )
+                provider_item_row(
+                    d.name,
+                    meta,
+                    format!("ext-debrid-test-{i}"),
+                    format!("ext-debrid-rm-{i}"),
+                    busy,
+                    cx.listener(move |this, _, _, cx| this.test_external_target("debrid", Some(id_test.clone()), None, cx)),
+                    cx.listener(move |this, _, window, cx| this.remove_debrid_provider(id_rm.clone(), window, cx)),
+                )
             }))
             .child(
                 h_flex().gap_1p5().flex_wrap().children(DEBRID_PROVIDERS.iter().map(|&(id, lbl)| {
-                    let sel = ext.debrid_type == id;
-                    let btn = Button::new(SharedString::from(format!("ext-debrid-type-{id}"))).small().label(lbl);
-                    let btn = if sel { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                    choice_btn(format!("ext-debrid-type-{id}"), lbl, ext.debrid_type == id, cx.listener(move |this, _, _, cx| {
                         if let Screen::Settings(f) = &mut this.screen {
                             f.external.debrid_type = id.into();
                             cx.notify();
@@ -929,12 +793,7 @@ impl PearTube {
         let list = ext.config.as_ref().map(|c| c.indexers.clone()).unwrap_or_default();
         let busy = ext.busy;
 
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("INDEXERS"))
+        section_block("INDEXERS")
             .children(list.into_iter().enumerate().map(|(i, ix)| {
                 let id_test = ix.id.clone();
                 let id_rm = ix.id.clone();
@@ -943,52 +802,19 @@ impl PearTube {
                 } else {
                     format!("{} · {}", indexer_label(&ix.indexer_type), ix.url)
                 };
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(10.))
-                    .bg(rgb(BG))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(ix.name))
-                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(SharedString::from(format!("ext-ix-test-{i}")))
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
-                                    .label("Test")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.test_external_target("indexer", Some(id_test.clone()), None, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("ext-ix-rm-{i}")))
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
-                                    .label("Remove")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.remove_indexer(id_rm.clone(), window, cx);
-                                    })),
-                            ),
-                    )
+                provider_item_row(
+                    ix.name,
+                    meta,
+                    format!("ext-ix-test-{i}"),
+                    format!("ext-ix-rm-{i}"),
+                    busy,
+                    cx.listener(move |this, _, _, cx| this.test_external_target("indexer", Some(id_test.clone()), None, cx)),
+                    cx.listener(move |this, _, window, cx| this.remove_indexer(id_rm.clone(), window, cx)),
+                )
             }))
             .child(
                 h_flex().gap_1p5().flex_wrap().children(INDEXER_TYPES.iter().map(|&(id, lbl)| {
-                    let sel = ext.indexer_type == id;
-                    let btn = Button::new(SharedString::from(format!("ext-ix-type-{id}"))).small().label(lbl);
-                    let btn = if sel { btn.primary() } else { btn.ghost() };
-                    btn.on_click(cx.listener(move |this, _, _, cx| {
+                    choice_btn(format!("ext-ix-type-{id}"), lbl, ext.indexer_type == id, cx.listener(move |this, _, _, cx| {
                         if let Screen::Settings(f) = &mut this.screen {
                             f.external.indexer_type = id.into();
                             cx.notify();
@@ -1018,12 +844,7 @@ impl PearTube {
         let bridge_has_key = ext.config.as_ref().is_some_and(|c| c.usenet.bridge.has_api_key);
         let busy = ext.busy;
 
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("USENET (NNTP & HTTP BRIDGE)"))
+        section_block("USENET (NNTP & HTTP BRIDGE)")
             .children(servers.into_iter().enumerate().map(|(i, s)| {
                 let id_test = s.id.clone();
                 let id_rm = s.id.clone();
@@ -1034,45 +855,15 @@ impl PearTube {
                     if s.tls { "TLS" } else { "Plain" },
                     if s.has_password { "auth set" } else { "no pass" }
                 );
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(10.))
-                    .bg(rgb(BG))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_xs().font_weight(FontWeight::MEDIUM).truncate().child(s.name))
-                            .child(div().text_xs().text_color(rgb(DIM)).truncate().child(meta)),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(SharedString::from(format!("ext-nntp-test-{i}")))
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
-                                    .label("Test")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.test_external_target("usenet", Some(id_test.clone()), None, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!("ext-nntp-rm-{i}")))
-                                    .ghost()
-                                    .small()
-                                    .disabled(busy)
-                                    .label("Remove")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.remove_usenet_server(id_rm.clone(), window, cx);
-                                    })),
-                            ),
-                    )
+                provider_item_row(
+                    s.name,
+                    meta,
+                    format!("ext-nntp-test-{i}"),
+                    format!("ext-nntp-rm-{i}"),
+                    busy,
+                    cx.listener(move |this, _, _, cx| this.test_external_target("usenet", Some(id_test.clone()), None, cx)),
+                    cx.listener(move |this, _, window, cx| this.remove_usenet_server(id_rm.clone(), window, cx)),
+                )
             }))
             .child(
                 h_flex()
@@ -1131,10 +922,7 @@ impl PearTube {
             .when(ext.bridge_enabled, |col| {
                 col.child(
                     h_flex().gap_1p5().children(USENET_BRIDGE_TYPES.iter().map(|&(id, lbl)| {
-                        let sel = ext.bridge_type == id;
-                        let btn = Button::new(SharedString::from(format!("ext-bridge-type-{id}"))).small().label(lbl);
-                        let btn = if sel { btn.primary() } else { btn.ghost() };
-                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                        choice_btn(format!("ext-bridge-type-{id}"), lbl, ext.bridge_type == id, cx.listener(move |this, _, _, cx| {
                             if let Screen::Settings(f) = &mut this.screen {
                                 f.external.bridge_type = id.into();
                                 cx.notify();
@@ -1169,12 +957,7 @@ impl PearTube {
             .map(|c| format_torrent_status_line(&c.capabilities, enforced_by_private))
             .unwrap_or_else(|| "Embedded BitTorrent engine ready".into());
 
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("EMBEDDED BITTORRENT ENGINE"))
+        section_block("EMBEDDED BITTORRENT ENGINE")
             .child(div().text_xs().text_color(rgb(DIM)).child(status_line))
             .child(
                 h_flex()
@@ -1217,20 +1000,8 @@ impl PearTube {
                 h_flex()
                     .gap_2()
                     .flex_wrap()
-                    .child(
-                        v_flex()
-                            .w(px(160.))
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(DIM)).child("Cache limit (MB)"))
-                            .child(Input::new(&ext.torrent_cache_mb)),
-                    )
-                    .child(
-                        v_flex()
-                            .w(px(160.))
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(DIM)).child("Max connections"))
-                            .child(Input::new(&ext.torrent_max_conns)),
-                    ),
+                    .child(labeled_num_input("Cache limit (MB)", &ext.torrent_cache_mb))
+                    .child(labeled_num_input("Max connections", &ext.torrent_max_conns)),
             )
             .child(
                 h_flex()
@@ -1249,20 +1020,8 @@ impl PearTube {
                                 }
                             })),
                     )
-                    .child(
-                        v_flex()
-                            .w(px(160.))
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(DIM)).child("Max upload (KB/s)"))
-                            .child(Input::new(&ext.torrent_max_upload_kbps)),
-                    )
-                    .child(
-                        v_flex()
-                            .w(px(160.))
-                            .gap_1()
-                            .child(div().text_xs().text_color(rgb(DIM)).child("Seed ratio limit"))
-                            .child(Input::new(&ext.torrent_seed_ratio)),
-                    ),
+                    .child(labeled_num_input("Max upload (KB/s)", &ext.torrent_max_upload_kbps))
+                    .child(labeled_num_input("Seed ratio limit", &ext.torrent_seed_ratio)),
             )
     }
 
@@ -1317,12 +1076,7 @@ impl PearTube {
             "Disabled"
         };
 
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("P2P MAGNET INDEX"))
+        section_block("P2P MAGNET INDEX")
             .child(
                 div()
                     .text_xs()
@@ -1360,12 +1114,7 @@ impl PearTube {
             .map(|c| c.home_relay.api_token_preview.clone())
             .unwrap_or_default();
 
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("HOME RELAY HANDOFF"))
+        section_block("HOME RELAY HANDOFF")
             .child(
                 Checkbox::new("ext-home-relay-enabled")
                     .checked(ext.home_relay_enabled)
@@ -1434,22 +1183,14 @@ impl PearTube {
 
     fn render_ranking_section(&self, ext: &ExternalSettingsState, cx: &mut Context<Self>) -> Div {
         let busy = ext.busy;
-        v_flex()
-            .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(divider())
-            .child(subheading("MAX RESOLUTION & RANKING"))
+        section_block("MAX RESOLUTION & RANKING")
             .child(
                 h_flex()
                     .items_center()
                     .gap_1p5()
                     .flex_wrap()
                     .children(MAX_RESOLUTIONS.iter().map(|&res| {
-                        let sel = ext.max_resolution == res;
-                        let btn = Button::new(SharedString::from(format!("ext-res-{res}"))).small().label(res);
-                        let btn = if sel { btn.primary() } else { btn.ghost() };
-                        btn.on_click(cx.listener(move |this, _, window, cx| {
+                        choice_btn(format!("ext-res-{res}"), res, ext.max_resolution == res, cx.listener(move |this, _, window, cx| {
                             if let Screen::Settings(f) = &mut this.screen {
                                 f.external.max_resolution = res.into();
                             }

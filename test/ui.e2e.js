@@ -1,28 +1,3 @@
-// End-to-end checks of the relay web UI in headless Brave (`$PUPPETEER_EXECUTABLE_PATH`), driven over CDP.
-// The first test:
-//   1. Settings: token gate (401), settings.json > env > default precedence with a way back to the env value, 0600 file,
-//      round-trip from the UI with every change applied in the running relay, and the Restart relay action.
-//   2. Every plugin as a user intent from Home, counting presses: add from URL, import a folder,
-//      follow a feed, copy a channel, keep copies, ask a HiveRelay to seed; legacy migration hidden when there is none.
-//   3. Content identification against a stubbed Cinemeta and a stub `ubit` (`UBIT_BIN`): an exact match is
-//      published as `imdb:tt…` (the id MediaStorm searches by), an unknown file as a plain clip, a page link
-//      through ubit's metadata and NDJSON downloader.
-//   4. Music sources on Search against the stub `ubit`: source chips and their memory, a streamed two-source search,
-//      YouTube rows with relay-fetched thumbnails and the fixed lossy label, rows that stay put when the slower group
-//      lands above them (and no redraw mid-press), suggestions from messy titles, failure hints, a failing source on
-//      its own, the save dialog (suggestions, reorder, single track filed into the album that has it, Escape), job
-//      cards without a percentage, library labels for YouTube copies, alone and merged with a FLAC album, removing
-//      the YouTube copy on its own, and words that match nothing in the library leading on to a search outside.
-//   5. Taste gates on every place at 1440×900 and 390×844 in light and dark: no console errors or warnings, no
-//      sideways scroll, no internal plugin ids in visible text, no hint over 12 words, every field labelled
-//      with an example placeholder; again with search results on screen and with the save dialog open.
-// It writes `desktop/target/e2e/ui-result.json`, screenshots to `desktop/target/e2e/ui-audit/after/`, and the sources
-// screens to `desktop/target/e2e/sources-ux/` (the UX-fix evidence in its `fixes/`).
-// The second test is the one library (design/unified-library.md) on a relay of its own that holds a movie, a series,
-// a clip and an album. Each behaviour of the new browsing is one named check; all of them run, and the test fails
-// once, at its end, with the names of the checks that failed. It writes `desktop/target/e2e/ui-design-result.json`
-// and screenshots to `desktop/target/e2e/ui-audit/design/`. To run it alone: `--test-name-pattern='one library'`.
-import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
@@ -37,11 +12,19 @@ import {
   writeFileSync
 } from 'node:fs'
 import { createServer } from 'node:http'
-import { createServer as createNetServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import test from 'node:test'
 import { isDeepStrictEqual } from 'node:util'
+import {
+  connectCdpClient,
+  stopBrowserProc,
+  waitForDevToolsPort,
+  waitForPageTarget
+} from './helpers/cdp.mjs'
+import { closeHttpServer, freePort, sendJson, sleep } from './helpers/common.mjs'
+import { PNG_1X1 as PNG, bytesFor, flacAlbum, pressKey, setViewport } from './helpers/ui-e2e.mjs'
 
 const root = new URL('..', import.meta.url).pathname
 const outDir = join(root, 'desktop/target/e2e')
@@ -59,34 +42,7 @@ const PLUGIN_IDS = [
   'youtube'
 ]
 const TOKEN = randomBytes(16).toString('hex')
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-function bytesFor(name, size = 200_000) {
-  const out = Buffer.alloc(size)
-  let block = createHash('sha256').update(name).digest()
-  for (let i = 0; i < size; i += 32) {
-    block.copy(out, i)
-    block = createHash('sha256').update(block).digest()
-  }
-  return out
-}
-
-function freePort() {
-  return new Promise((resolve) => {
-    const srv = createNetServer().listen(0, '127.0.0.1', () => {
-      const { port } = srv.address()
-      srv.close(() => resolve(port))
-    })
-  })
-}
-
-// Stub web: media files, a video page, Cinemeta's catalog/meta API, a JSON feed and images.
-const PNG = Buffer.from(
-  '89504e470d0a1a0a0000000d4948445200000001000000010806000000' +
-    '1f15c4890000000d49444154789c6360f8ffff3f0005fe02fea7d6a4a40000000049454e44ae426082',
-  'hex'
-)
-// A real 5 s clip for the player: H.264, English and Spanish audio, and a SubRip cue every second ("cue 0".."cue 4").
 function playableClip(secs = 5) {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-ui-clip-'))
   const srt = Array.from(
@@ -144,8 +100,6 @@ function playableClip(secs = 5) {
   rmSync(dir, { recursive: true, force: true })
   return bytes
 }
-// One 16:9 encode whose first four seconds bake in scope bars, then opens back up to full frame.
-// It proves the WebCodecs canvas follows the picture as its aspect changes, not just the file header.
 function variableAspectClip() {
   const dir = mkdtempSync(join(tmpdir(), 'peartube-ui-aspect-'))
   const file = join(dir, 'variable.mkv')
@@ -180,34 +134,8 @@ function variableAspectClip() {
   rmSync(dir, { recursive: true, force: true })
   return bytes
 }
-// An album folder for the import folder: one tagged FLAC tone per track, `[name, hertz, name in the file name]`.
-// `secs` is how long each track plays; the checks that play a whole queue need tracks that outlast them.
-function flacAlbum(dir, artist, album, tracks, secs = 8) {
-  mkdirSync(dir, { recursive: true })
-  tracks.forEach(([name, hz, file = name], i) => {
-    execFileSync('ffmpeg', [
-      '-loglevel',
-      'error',
-      '-y',
-      '-f',
-      'lavfi',
-      '-i',
-      `sine=frequency=${hz}:sample_rate=44100:duration=${secs}`,
-      '-metadata',
-      'title=' + name,
-      '-metadata',
-      'artist=' + artist,
-      '-metadata',
-      'album=' + album,
-      '-metadata',
-      'track=' + (i + 1),
-      join(dir, `0${i + 1} - ${file}.flac`)
-    ])
-  })
-}
 
 function startStub() {
-  // The large file and the ffmpeg clips are made when first asked for: a test that plays none does not wait for them.
   const files = {
     '/media/Big.Buck.Bunny.2008.1080p.BluRay.x264-GRP.mp4': bytesFor('bbb'),
     '/media/Random.Clip.Name.mp4': bytesFor('random'),
@@ -223,10 +151,7 @@ function startStub() {
   const srv = createServer((req, res) => {
     const url = new URL(req.url, 'http://x')
     const base = 'http://127.0.0.1:' + srv.address().port
-    const json = (body) => {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(body))
-    }
+    const json = (body) => sendJson(res, body)
     const bytes = file(url.pathname)
     if (bytes) {
       res.writeHead(200, { 'content-type': 'video/mp4', 'content-length': bytes.length })
@@ -388,20 +313,16 @@ async function startRelay(env) {
   return proc
 }
 
-// The relay, the stub server and a test's folders, ended together: by the test's `finally`, and by a test whose
-// browser did not start, which never reaches its `finally` and would leave the relay running after the run.
 async function stopRelay(relay, stub, dirs) {
   relay.kill('SIGTERM')
   await new Promise((resolve) => {
     relay.once('exit', resolve)
     setTimeout(resolve, 5000)
   })
-  stub.srv.closeAllConnections()
-  stub.srv.close()
+  await closeHttpServer(stub.srv)
   for (const dir of dirs) rmSync(dir, { recursive: true, force: true })
 }
 
-// Minimal CDP client for one Brave tab.
 async function launchBrowser() {
   const exe = process.env.PUPPETEER_EXECUTABLE_PATH
   assert.ok(
@@ -409,13 +330,6 @@ async function launchBrowser() {
     'PUPPETEER_EXECUTABLE_PATH must point at a Chromium-family browser'
   )
   const dir = mkdtempSync(join(tmpdir(), 'peartube-ui-browser-'))
-  // `--use-mock-keychain` + `--password-store=basic` + `--disable-sync` keep macOS from ever prompting
-  // SecurityAgent for Brave's storage/sync/wallet keys on throwaway profiles during unattended runs.
-  // `--disable-gpu` alone leaves WebGL to the platform: Chromium on a Linux machine with no GPU falls back to
-  // software GL and writes a deprecation warning into the page's console, and on macOS the page gets no WebGL.
-  // `--enable-unsafe-swiftshader` asks for software GL by name, so the player takes one path on every machine.
-  // `--no-sandbox` and `--disable-dev-shm-usage`: the CI's Chromium starts under the runner's user without a
-  // usable sandbox and with a small `/dev/shm`; with either missing it exits before it writes `DevToolsActivePort`.
   const proc = spawn(
     exe,
     [
@@ -437,149 +351,78 @@ async function launchBrowser() {
     ],
     { stdio: 'ignore' }
   )
-  const portFile = join(dir, 'DevToolsActivePort')
-  const connect = async () => {
-    for (let i = 0; i < 200 && !existsSync(portFile); i++) await sleep(100)
-    const port = readFileSync(portFile, 'utf8').split('\n')[0]
-    // The port file can be there before the first tab is: on a busy machine the list came back with no page in it.
-    let target = null
-    for (let i = 0; i < 100 && !target; i++) {
-      target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find(
-        (t) => t.type === 'page'
-      )
-      if (!target) await sleep(100)
-    }
-    assert.ok(target, 'the browser opened no tab within 10 s')
-    const socket = new WebSocket(target.webSocketDebuggerUrl)
-    await new Promise((resolve, reject) => {
-      socket.onopen = resolve
-      socket.onerror = reject
-    })
-    return { port, target, ws: socket }
-  }
-  // A browser that cannot be driven is ended here: nothing else holds it, and it would outlive the run.
-  const { port, target, ws } = await connect().catch(async (err) => {
-    proc.kill('SIGKILL')
-    await sleep(300)
-    rmSync(dir, { recursive: true, force: true })
-    throw err
-  })
-  let seq = 0
-  const pending = new Map()
-  const issues = []
-  // Every URL the page asks for, so the run can prove it never contacts YouTube or its image host.
   const requests = []
-  // Each request's life, by CDP request id, so a slow page load can name the request it waited on.
   const net = new Map()
   let replies = null
-  ws.onmessage = (ev) => {
-    const m = JSON.parse(ev.data)
-    if (m.id && pending.has(m.id)) {
-      const { resolve, reject } = pending.get(m.id)
-      pending.delete(m.id)
-      m.error ? reject(new Error(m.error.message)) : resolve(m.result)
-      return
-    }
-    if (m.method === 'Fetch.requestPaused') {
-      const id = m.params.requestId
-      const body = replies?.get(m.params.request.url)
-      const done =
-        body == null
-          ? send('Fetch.continueRequest', { requestId: id })
-          : send('Fetch.fulfillRequest', {
-              requestId: id,
-              responseCode: 200,
-              responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
-              body
+  const connect = async () => {
+    const port = await waitForDevToolsPort(dir)
+    const target = await waitForPageTarget(port)
+    assert.ok(target, 'the browser opened no tab within 10 s')
+    const cdp = await connectCdpClient(target.webSocketDebuggerUrl, {
+      onEvent(m, { send, issues }) {
+        if (m.method === 'Fetch.requestPaused') {
+          const id = m.params.requestId
+          const body = replies?.get(m.params.request.url)
+          const done =
+            body == null
+              ? send('Fetch.continueRequest', { requestId: id })
+              : send('Fetch.fulfillRequest', {
+                  requestId: id,
+                  responseCode: 200,
+                  responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+                  body
+                })
+          done.catch((err) => issues.push('test HTTP reply: ' + err.message))
+          return true
+        }
+        if (m.method === 'Network.requestWillBeSent') {
+          requests.push(m.params.request.url)
+          net.set(m.params.requestId, {
+            url: m.params.request.url,
+            method: m.params.request.method,
+            start: Date.now(),
+            ts: m.params.timestamp,
+            end: null,
+            status: null
+          })
+        } else if (m.method === 'Network.responseReceived' && net.has(m.params.requestId)) {
+          const r = net.get(m.params.requestId)
+          const t = m.params.response.timing
+          r.status = m.params.response.status
+          r.headersAt = Date.now()
+          if (t)
+            Object.assign(r, {
+              queuedMs: Math.round((t.requestTime - r.ts) * 1000 + Math.max(0, t.sendStart)),
+              serverMs: Math.round(t.receiveHeadersEnd - t.sendEnd)
             })
-      done.catch((err) => issues.push('test HTTP reply: ' + err.message))
-      return
-    }
-    if (
-      m.method === 'Runtime.consoleAPICalled' &&
-      (m.params.type === 'error' || m.params.type === 'warning')
-    )
-      issues.push(
-        m.params.type + ': ' + m.params.args.map((a) => a.value ?? a.description).join(' ')
-      )
-    if (m.method === 'Runtime.exceptionThrown')
-      issues.push(
-        'exception: ' +
-          (m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text)
-      )
-    // A GPU driver's own hint is not the page: SwiftShader in the CI writes "GPU stall due to ReadPixels" there.
-    if (
-      m.method === 'Log.entryAdded' &&
-      (m.params.entry.level === 'error' || m.params.entry.level === 'warning') &&
-      !/^\[\.WebGL-[^\]]*\]GL Driver Message/.test(m.params.entry.text)
-    )
-      issues.push(
-        m.params.entry.level + ': ' + m.params.entry.text + ' ' + (m.params.entry.url || '')
-      )
-    if (m.method === 'Network.requestWillBeSent') {
-      requests.push(m.params.request.url)
-      // A redirect reuses the id: the hop that follows starts its own life.
-      net.set(m.params.requestId, {
-        url: m.params.request.url,
-        method: m.params.request.method,
-        start: Date.now(),
-        ts: m.params.timestamp,
-        end: null,
-        status: null
-      })
-    }
-    if (m.method === 'Network.responseReceived' && net.has(m.params.requestId)) {
-      const r = net.get(m.params.requestId)
-      const t = m.params.response.timing
-      r.status = m.params.response.status
-      r.headersAt = Date.now()
-      // How long it waited for a connection before it was sent, and how long the relay took to answer once sent.
-      if (t)
-        Object.assign(r, {
-          queuedMs: Math.round((t.requestTime - r.ts) * 1000 + Math.max(0, t.sendStart)),
-          serverMs: Math.round(t.receiveHeadersEnd - t.sendEnd)
-        })
-    }
-    if (
-      (m.method === 'Network.loadingFinished' || m.method === 'Network.loadingFailed') &&
-      net.has(m.params.requestId)
-    ) {
-      const r = net.get(m.params.requestId)
-      r.end = Date.now()
-      if (m.method === 'Network.loadingFailed')
-        r.failed = m.params.canceled ? 'cancelled' : m.params.errorText
-    }
-  }
-  const send = (method, params = {}) =>
-    new Promise((resolve, reject) => {
-      const id = ++seq
-      pending.set(id, { resolve, reject })
-      ws.send(JSON.stringify({ id, method, params }))
+        } else if (
+          (m.method === 'Network.loadingFinished' || m.method === 'Network.loadingFailed') &&
+          net.has(m.params.requestId)
+        ) {
+          const r = net.get(m.params.requestId)
+          r.end = Date.now()
+          if (m.method === 'Network.loadingFailed')
+            r.failed = m.params.canceled ? 'cancelled' : m.params.errorText
+        }
+        return false
+      }
     })
+    return { port, target, ...cdp }
+  }
+  const { port, target, ws, send, evaluate, issues } = await connect().catch(async (err) => {
+    await stopBrowserProc(proc, dir)
+    throw err
+  })
   await send('Runtime.enable')
   await send('Log.enable')
   await send('Page.enable')
   await send('Network.enable', { maxTotalBufferSize: 1_000_000, maxResourceBufferSize: 100_000 })
-  const evaluate = async (expression) => {
-    const r = await send('Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true
-    })
-    if (r.exceptionDetails)
-      throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text)
-    return r.result.value
-  }
-  // Hides the page by bringing a blank tab to the front, as switching tabs or covering the window does.
   let blank = null
   const devtools = (path, method = 'GET') =>
     fetch(`http://127.0.0.1:${port}${path}`, { method }).then((r) => r.text())
   return {
     issues,
     requests,
-    // Every request alive during [from, to]: path, method, ms, status or "pending at load end", when its headers came
-    // (a body that ends long after them is the relay slow to send it), slowest first. A page left behind ends its
-    // event stream without CDP saying so, so an unfinished request older than 30 s is left out.
     during(from, to) {
       return [...net.values()]
         .filter((r) => r.start <= to && (r.end == null ? r.start >= from - 30_000 : r.end >= from))
@@ -605,7 +448,6 @@ async function launchBrowser() {
     async show() {
       await devtools('/json/activate/' + target.id)
     },
-    // Answer only these exact test URLs. All other requests still go to the relay, and the page runs unchanged.
     async withJson(routes, fn) {
       replies = new Map(
         Object.entries(routes).map(([url, data]) => [
@@ -626,12 +468,8 @@ async function launchBrowser() {
     send,
     evaluate,
     async close() {
-      try {
-        ws.close()
-      } catch {}
-      proc.kill('SIGKILL')
-      await sleep(300)
-      rmSync(dir, { recursive: true, force: true })
+      if (ws.readyState < 2) ws.close()
+      await stopBrowserProc(proc, dir)
     }
   }
 }
@@ -721,47 +559,39 @@ function drive(browser, base, result, shots) {
     await send('Input.insertText', { text })
   }
   async function press(key) {
-    const k = {
-      Enter: { code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
-      Escape: { code: 'Escape', windowsVirtualKeyCode: 27 }
-    }[key]
-    await send('Input.dispatchKeyEvent', { type: 'keyDown', key, ...k })
-    await send('Input.dispatchKeyEvent', {
-      type: 'keyUp',
-      key,
-      code: k.code,
-      windowsVirtualKeyCode: k.windowsVirtualKeyCode
-    })
+    await pressKey(send, key)
     await sleep(150)
   }
   async function waitFor(expression, what, timeout = 30_000) {
     const end = Date.now() + timeout
+    let lastErr = null
     while (Date.now() < end) {
-      if (await evaluate(expression).catch(() => false)) return
+      try {
+        if (await evaluate(expression)) return
+        lastErr = null
+      } catch (err) {
+        lastErr = err
+      }
       await sleep(200)
     }
-    throw new Error('timed out waiting for ' + what)
+    throw new Error('timed out waiting for ' + what + (lastErr ? ' (' + lastErr.message + ')' : ''))
   }
   async function waitApi(fn, what, timeout = 30_000) {
     const end = Date.now() + timeout
+    let lastErr = null
     while (Date.now() < end) {
-      const v = await fn().catch(() => null)
-      if (v) return v
+      try {
+        const v = await fn()
+        if (v) return v
+        lastErr = null
+      } catch (err) {
+        lastErr = err
+      }
       await sleep(300)
     }
-    throw new Error('timed out waiting for ' + what)
+    throw new Error('timed out waiting for ' + what + (lastErr ? ' (' + lastErr.message + ')' : ''))
   }
-  async function viewport(width, height, scheme) {
-    await send('Emulation.setDeviceMetricsOverride', {
-      width,
-      height,
-      deviceScaleFactor: 1,
-      mobile: width < 600
-    })
-    await send('Emulation.setEmulatedMedia', {
-      features: [{ name: 'prefers-color-scheme', value: scheme }]
-    })
-  }
+  const viewport = (width, height, scheme) => setViewport(send, width, height, scheme)
   async function open(hash = '') {
     // A new query string makes every open a full load, not a same-document hash change.
     // Park the pointer first: resting on a Play button would start the 16 MB player download on the old page.
@@ -1723,7 +1553,10 @@ test('relay web UI: settings, plugins as intents, identification, music sources,
     const probe = (async () => {
       while (probing) {
         const at = Date.now()
-        try { await (await fetch(base + '/v1/status')).arrayBuffer() } catch { break }
+        try { await (await fetch(base + '/v1/status')).arrayBuffer() } catch (err) {
+          result.probeError = err?.message || String(err)
+          break
+        }
         const ms = Date.now() - at
         slowestStatusMs = Math.max(slowestStatusMs, ms)
         if (ms > 1000) result.relayStalls.push({ at, ms })

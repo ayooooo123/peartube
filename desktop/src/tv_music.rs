@@ -5,7 +5,7 @@ use std::sync::Arc;
 use futures_channel::mpsc::{UnboundedReceiver, unbounded};
 use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State};
 
-use crate::catalog::{AlbumTile, TrackRow, track_name, track_no};
+use crate::catalog::{AlbumTile, TrackRow, track_artist, track_name, track_no};
 use crate::soundfont;
 use crate::worker::Entry;
 
@@ -23,22 +23,12 @@ impl TvTrackItem {
         album
             .items
             .iter()
-            .map(|item| {
-                let artist = item
-                    .entry
-                    .music
-                    .as_ref()
-                    .and_then(|m| m.artist.as_deref())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| album.artist.clone());
-                TvTrackItem {
-                    entry: item.entry.clone(),
-                    title: track_name(&item.entry),
-                    artist,
-                    album: album.album.clone(),
-                    track_no: track_no(&item.entry),
-                }
+            .map(|item| TvTrackItem {
+                entry: item.entry.clone(),
+                title: track_name(&item.entry),
+                artist: track_artist(&item.entry, &album.artist),
+                album: album.album.clone(),
+                track_no: track_no(&item.entry),
             })
             .collect()
     }

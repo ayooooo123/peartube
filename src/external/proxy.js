@@ -1,10 +1,8 @@
-// Ephemeral Range-capable HTTP, embedded BitTorrent, and NNTP/yEnc stream proxy.
-// Keeps upstream debrid tokens and raw URLs private from players while supporting full HTTP
-// Range, HEAD, CORS, and clean upstream teardown on client disconnect.
 import { createHlsTsSession } from '../hls-ts.js'
+import { logger } from '#logger'
 import { buildInternalStreamUrl, openLoopbackTorrentRequest } from './embedded-torrent.js'
 import { sanitizeProxyHeaders } from './http-client.js'
-import { serveHttpProxiedStream } from './http-proxy.js'
+import { forwardUpstreamResponse, sendProxyError, serveHttpProxiedStream } from './http-proxy.js'
 import { readNntpStreamRange } from './usenet.js'
 
 const TORRENT_CHUNK_BYTES = 512 * 1024
@@ -14,10 +12,9 @@ export function isHlsPlaylistUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl) return false
   try {
     const u = new URL(rawUrl)
-    if (/\.m3u8$/i.test(u.pathname)) return true
     if (/\.m3u8(?:$|[/?#&])/i.test(u.pathname + u.search)) return true
   } catch (err) {
-    void err
+    logger.debug('isHlsPlaylistUrl URL parse fallback:', err?.message || err)
   }
   return /\.m3u8(?:$|[?#&])/i.test(rawUrl)
 }
@@ -57,11 +54,10 @@ export function directPlayUrlFor(resolved) {
 }
 
 export function resolveSaveUpstreamUrl({ resolved, target, requestOrigin = '', token = '' }) {
-  if (resolved.kind === 'hls-ts' || isHlsPlaylistUrl(resolved.url)) {
+  if (resolved.kind === 'hls-ts' || isHlsPlaylistUrl(resolved.url))
     throw Object.assign(new Error('HLS playlist streams cannot be saved directly to PearTube'), {
       status: 400
     })
-  }
   if (resolved.kind === 'torrent' && resolved.sessionId) {
     if (target === 'relay') {
       if (!requestOrigin) {
@@ -90,16 +86,13 @@ export function releaseProxiedStreamSession(resolved) {
   hlsSessions.delete(resolved)
   Promise.resolve(pending)
     .then((session) => session?.close?.())
-    .catch(() => {})
+    .catch((err) => logger.debug('hls session close failed:', err?.message || err))
 }
 
 async function serveHlsTsStream({ resolved, req, res, cors, allowPrivateUrls }) {
   const playlistUrl = resolved.playlistUrl || resolved.url || ''
   if (!playlistUrl) {
-    if (!res.headersSent && !res.destroyed) {
-      res.writeHead(400, { ...cors, 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: 'Missing HLS playlist URL' }))
-    }
+    sendProxyError(res, cors, 400, 'Missing HLS playlist URL')
     return
   }
   let sessionPromise = hlsSessions.get(resolved)
@@ -115,19 +108,13 @@ async function serveHlsTsStream({ resolved, req, res, cors, allowPrivateUrls }) 
     const session = await sessionPromise
     if (hlsSessions.get(resolved) !== sessionPromise) {
       session?.close?.()
-      if (!res.headersSent && !res.destroyed) {
-        res.writeHead(404, { ...cors, 'content-type': 'application/json' })
-        res.end(JSON.stringify({ error: 'Stream session expired' }))
-      }
+      sendProxyError(res, cors, 404, 'Stream session expired')
       return
     }
     return await session.serve(req, res, cors)
   } catch (err) {
     if (hlsSessions.get(resolved) === sessionPromise) hlsSessions.delete(resolved)
-    if (!res.headersSent && !res.destroyed) {
-      res.writeHead(Number(err?.status) || 502, { ...cors, 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: String(err?.message || err) }))
-    }
+    sendProxyError(res, cors, Number(err?.status) || 502, String(err?.message || err))
   }
 }
 
@@ -143,8 +130,7 @@ function guessContentType(filename) {
 
 function parseByteRange(header, totalSize) {
   const m = /^bytes=(\d*)-(\d*)$/i.exec(String(header || '').trim())
-  if (!m) return null
-  if (!m[1] && !m[2]) return null
+  if (!m || (!m[1] && !m[2])) return null
   let start = m[1] ? Number(m[1]) : 0
   let end = m[2] ? Number(m[2]) : totalSize - 1
   if (!m[1] && m[2]) {
@@ -156,106 +142,11 @@ function parseByteRange(header, totalSize) {
   if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= totalSize)
     return null
   end = Math.min(end, totalSize - 1)
-  if (end < start) return null
-  return { start, end }
+  return end < start ? null : { start, end }
 }
 
-async function serveNntpRange(resolved, contentType, req, res, cors) {
-  const total = resolved.sizeBytes || 0
-  const range = req.headers.range
-    ? parseByteRange(req.headers.range, total)
-    : { start: 0, end: Math.max(0, total - 1) }
-  if (!range || total <= 0) {
-    res.writeHead(416, { ...cors, 'content-range': `bytes */${total}` })
-    res.end()
-    return
-  }
-  const len = range.end - range.start + 1
-  const status = req.headers.range ? 206 : 200
-  const hdrs = {
-    ...cors,
-    'content-type': contentType,
-    'accept-ranges': 'bytes',
-    'content-length': String(len)
-  }
-  if (status === 206) hdrs['content-range'] = `bytes ${range.start}-${range.end}/${total}`
-  res.writeHead(status, hdrs)
-  if (req.method === 'HEAD') {
-    res.end()
-    return
-  }
-  try {
-    const chunk = await readNntpStreamRange(resolved, range.start, range.end)
-    if (!res.destroyed) res.end(chunk)
-  } catch (err) {
-    void err
-    if (!res.destroyed) res.destroy()
-  }
-}
-
-function forwardLoopbackUpstream(upstream, contentType, req, res, cors) {
-  const code = upstream.status || 200
-  if (code >= 400) {
-    upstream.res.resume?.()
-    upstream.req.destroy()
-    res.writeHead(code, {
-      ...cors,
-      ...(code === 416 && upstream.headers['content-range']
-        ? { 'content-range': upstream.headers['content-range'] }
-        : {}),
-      'content-type': 'application/json'
-    })
-    res.end(JSON.stringify({ error: `Torrent upstream answered HTTP ${code}` }))
-    return
-  }
-  const outHeaders = { ...cors, 'accept-ranges': 'bytes' }
-  for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
-    if (upstream.headers[h] !== undefined) outHeaders[h] = upstream.headers[h]
-  }
-  if (!outHeaders['content-type'] || outHeaders['content-type'] === 'application/octet-stream') {
-    outHeaders['content-type'] = contentType
-  }
-  res.writeHead(code, outHeaders)
-  if (req.method === 'HEAD') {
-    upstream.res.resume?.()
-    upstream.req.destroy()
-    res.end()
-    return
-  }
-  res.flushHeaders?.()
-  upstream.res.once('error', () => {
-    if (!res.destroyed) res.destroy()
-  })
-  upstream.res.once('close', () => {
-    if (!upstream.res.complete && !res.writableEnded && !res.destroyed) res.destroy()
-  })
-  res.once('close', () => upstream.req.destroy())
-  upstream.res.pipe(res)
-}
-
-function waitDrainOrAbort(res, controller) {
-  return new Promise((resolve, reject) => {
-    if (controller.aborted || res.destroyed) return reject(new Error('Client disconnected'))
-    const onDrain = () => {
-      cleanup()
-      resolve()
-    }
-    const onClose = () => {
-      cleanup()
-      reject(new Error('Client disconnected'))
-    }
-    const cleanup = () => {
-      res.removeListener('drain', onDrain)
-      res.removeListener('close', onClose)
-    }
-    res.once('drain', onDrain)
-    res.once('close', onClose)
-  })
-}
-
-async function serveTorrentReadRange({ resolved, torrent, contentType, req, res, cors }) {
-  const total = Number(resolved.sizeBytes) || 0
-  if (total === 0 && req.method === 'HEAD' && !req.headers.range) {
+function resolveRangeOrReject({ total, contentType, req, res, cors, allowEmptyHead = false }) {
+  if (allowEmptyHead && total === 0 && req.method === 'HEAD' && !req.headers.range) {
     res.writeHead(200, {
       ...cors,
       'content-type': contentType,
@@ -263,7 +154,7 @@ async function serveTorrentReadRange({ resolved, torrent, contentType, req, res,
       'content-length': '0'
     })
     res.end()
-    return
+    return null
   }
   const range = req.headers.range
     ? parseByteRange(req.headers.range, total)
@@ -271,7 +162,7 @@ async function serveTorrentReadRange({ resolved, torrent, contentType, req, res,
   if (!range || total <= 0) {
     res.writeHead(416, { ...cors, 'content-range': `bytes */${total}` })
     res.end()
-    return
+    return null
   }
   const status = req.headers.range ? 206 : 200
   const hdrs = {
@@ -281,6 +172,48 @@ async function serveTorrentReadRange({ resolved, torrent, contentType, req, res,
     'content-length': String(range.end - range.start + 1),
     ...(status === 206 ? { 'content-range': `bytes ${range.start}-${range.end}/${total}` } : {})
   }
+  return { range, status, hdrs }
+}
+
+async function serveNntpRange(resolved, contentType, req, res, cors) {
+  const prep = resolveRangeOrReject({ total: resolved.sizeBytes || 0, contentType, req, res, cors })
+  if (!prep) return
+  res.writeHead(prep.status, prep.hdrs)
+  if (req.method === 'HEAD') {
+    res.end()
+    return
+  }
+  try {
+    const chunk = await readNntpStreamRange(resolved, prep.range.start, prep.range.end)
+    if (!res.destroyed) res.end(chunk)
+  } catch (err) {
+    logger.debug('nntp range read failed:', err?.message || err)
+    if (!res.destroyed) res.destroy()
+  }
+}
+
+function waitDrainOrAbort(res, controller) {
+  return new Promise((resolve, reject) => {
+    if (controller.aborted || res.destroyed) return reject(new Error('Client disconnected'))
+    const cleanup = () => {
+      res.removeListener('drain', onDrain)
+      res.removeListener('close', onClose)
+    }
+    const onDrain = () => {
+      cleanup()
+      resolve()
+    }
+    const onClose = () => {
+      cleanup()
+      reject(new Error('Client disconnected'))
+    }
+    res.once('drain', onDrain)
+    res.once('close', onClose)
+  })
+}
+
+async function serveTorrentReadRange({ resolved, torrent, req, res, cors, prep }) {
+  const { range, status, hdrs } = prep
   if (req.method === 'HEAD') {
     res.writeHead(status, hdrs)
     res.end()
@@ -313,40 +246,21 @@ async function serveTorrentReadRange({ resolved, torrent, contentType, req, res,
     if (!sentHead && !res.destroyed) res.writeHead(status, hdrs)
     if (!res.destroyed && !res.writableEnded) res.end()
   } catch (err) {
-    if (!sentHead && !res.destroyed) {
-      res.writeHead(err.status || 502, { ...cors, 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: err.message }))
-    } else if (!res.destroyed) {
-      res.destroy()
-    }
+    if (!sentHead) sendProxyError(res, cors, err.status || 502, err.message)
+    else if (!res.destroyed) res.destroy()
   }
 }
 
 async function serveTorrentRange({ resolved, torrent, contentType, req, res, cors }) {
-  const total = Number(resolved.sizeBytes) || 0
-  if (total === 0 && req.method === 'HEAD' && !req.headers.range) {
-    res.writeHead(200, {
-      ...cors,
-      'content-type': contentType,
-      'accept-ranges': 'bytes',
-      'content-length': '0'
-    })
-    res.end()
-    return
-  }
-  if (total <= 0) {
-    res.writeHead(416, { ...cors, 'content-range': `bytes */${total}` })
-    res.end()
-    return
-  }
-  if (req.headers.range) {
-    const parsed = parseByteRange(req.headers.range, total)
-    if (!parsed || total <= 0) {
-      res.writeHead(416, { ...cors, 'content-range': `bytes */${total}` })
-      res.end()
-      return
-    }
-  }
+  const prep = resolveRangeOrReject({
+    total: Number(resolved.sizeBytes) || 0,
+    contentType,
+    req,
+    res,
+    cors,
+    allowEmptyHead: true
+  })
+  if (!prep) return
   const port = Number(resolved.httpPort || torrent?.httpPort?.() || 0)
   if (port > 0 && resolved.sessionId) {
     try {
@@ -356,18 +270,20 @@ async function serveTorrentRange({ resolved, torrent, contentType, req, res, cor
         method: req.method,
         range: req.headers.range || ''
       })
-      forwardLoopbackUpstream(upstream, contentType, req, res, cors)
+      forwardUpstreamResponse(upstream, {
+        contentType,
+        req,
+        res,
+        cors,
+        errorPrefix: 'Torrent upstream'
+      })
     } catch (err) {
-      if (!res.headersSent && !res.destroyed) {
-        res.writeHead(err.status || 502, { ...cors, 'content-type': 'application/json' })
-        res.end(JSON.stringify({ error: err.message }))
-      } else if (!res.destroyed) {
-        res.destroy()
-      }
+      if (!res.headersSent) sendProxyError(res, cors, err.status || 502, err.message)
+      else if (!res.destroyed) res.destroy()
     }
     return
   }
-  return serveTorrentReadRange({ resolved, torrent, contentType, req, res, cors })
+  return serveTorrentReadRange({ resolved, torrent, req, res, cors, prep })
 }
 
 export async function serveProxiedStream({
@@ -379,15 +295,11 @@ export async function serveProxiedStream({
   allowPrivateUrls = false
 }) {
   const contentType = guessContentType(resolved.filename)
-  if (resolved.kind === 'nntp') {
-    return serveNntpRange(resolved, contentType, req, res, cors)
-  }
-  if (resolved.kind === 'torrent') {
+  if (resolved.kind === 'nntp') return serveNntpRange(resolved, contentType, req, res, cors)
+  if (resolved.kind === 'torrent')
     return serveTorrentRange({ resolved, torrent, contentType, req, res, cors })
-  }
-  if (resolved.kind === 'hls-ts') {
+  if (resolved.kind === 'hls-ts')
     return serveHlsTsStream({ resolved, req, res, cors, allowPrivateUrls })
-  }
   return serveHttpProxiedStream({
     resolved,
     req,

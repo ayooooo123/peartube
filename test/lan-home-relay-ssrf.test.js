@@ -11,6 +11,21 @@ import { searchIndexers, testIndexer } from '../src/external/indexers.js'
 import { createExternalStreaming } from '../src/external/manager.js'
 import { executeUnifiedSearch } from '../src/external/unified.js'
 import { checkUrlHost, guardedLookup } from '../src/ssrf.js'
+import { closeHttpServer, sendJson } from './helpers/common.mjs'
+
+const LAN_URLS = [
+  'http://10.0.40.100:8174/v1/status',
+  'http://192.168.1.50:8174/v1/status',
+  'http://172.16.0.10:9696/api',
+  'http://100.64.1.2:8174/v1/status',
+  'http://[fd00::1]:8174/v1/status'
+]
+const BLOCKED_IN_LAN = [
+  ['http://169.254.169.254/latest/meta-data', /link-local/],
+  ['http://[fe80::1]:8174/v1/status', /link-local/],
+  ['http://127.0.0.1:8174/v1/status', /loopback/],
+  ['http://[::1]:8174/v1/status', /loopback/]
+]
 
 function findLocalLanIpv4() {
   const ifaces = networkInterfaces()
@@ -29,15 +44,7 @@ function findLocalLanIpv4() {
 }
 
 test('checkUrlHost allows RFC 1918, CGNAT/Tailscale, and IPv6 ULA only with allowLan while still refusing loopback and link-local', () => {
-  const lanUrls = [
-    'http://10.0.40.100:8174/v1/status',
-    'http://192.168.1.50:8174/v1/status',
-    'http://172.16.0.10:9696/api',
-    'http://100.64.1.2:8174/v1/status',
-    'http://[fd00::1]:8174/v1/status'
-  ]
-
-  for (const raw of lanUrls) {
+  for (const raw of LAN_URLS) {
     const u = new URL(raw)
     assert.throws(
       () => checkUrlHost(u, false),
@@ -56,10 +63,7 @@ test('checkUrlHost allows RFC 1918, CGNAT/Tailscale, and IPv6 ULA only with allo
   }
 
   const stillBlockedInLan = [
-    { url: 'http://169.254.169.254/latest/meta-data', reason: /link-local/ },
-    { url: 'http://[fe80::1]:8174/v1/status', reason: /link-local/ },
-    { url: 'http://127.0.0.1:8174/v1/status', reason: /loopback/ },
-    { url: 'http://[::1]:8174/v1/status', reason: /loopback/ },
+    ...BLOCKED_IN_LAN.map(([url, reason]) => ({ url, reason })),
     { url: 'http://0.0.0.0:8174/v1/status', reason: /unspecified/ },
     { url: 'http://224.0.0.1:8174/v1/status', reason: /reserved/ }
   ]
@@ -102,27 +106,14 @@ test('guardedLookup("lan") refuses localhost resolution as loopback', async () =
 })
 
 test('httpJson, httpFetch, and openUpstreamStream enforce allowLan policy accurately', async () => {
-  // Without allowLan, RFC 1918 fails with ERR_SSRF immediately.
-  for (const url of [
-    'http://10.0.40.100:8174/v1/status',
-    'http://192.168.1.50:8174/v1/status',
-    'http://172.16.0.10:9696/api',
-    'http://100.64.1.2:8174/v1/status',
-    'http://[fd00::1]:8174/v1/status'
-  ]) {
+  for (const url of LAN_URLS) {
     await assert.rejects(
       httpJson(url, { allowPrivate: false, timeoutMs: 250 }),
       (err) => err?.code === 'ERR_SSRF' && err?.status === 403 && /private/.test(err.message)
     )
   }
 
-  // With allowLan: true, loopback and link-local still reject with ERR_SSRF.
-  for (const [url, reason] of [
-    ['http://169.254.169.254/latest/meta-data', /link-local/],
-    ['http://[fe80::1]:8174/v1/status', /link-local/],
-    ['http://127.0.0.1:8174/v1/status', /loopback/],
-    ['http://[::1]:8174/v1/status', /loopback/]
-  ]) {
+  for (const [url, reason] of BLOCKED_IN_LAN) {
     await assert.rejects(
       httpJson(url, { allowPrivate: false, allowLan: true, timeoutMs: 250 }),
       (err) => err?.code === 'ERR_SSRF' && err?.status === 403 && reason.test(err.message)
@@ -203,49 +194,35 @@ test('runExternalConnectionTest allows LAN homeRelay and indexers while still bl
   const acquiredPayloads = []
   const srv = createHttpServer((req, res) => {
     const u = new URL(req.url, `http://${lanIp}`)
-    if (u.pathname === '/v1/status') {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ tracker: 'a'.repeat(64) }))
-      return
-    }
+    if (u.pathname === '/v1/status') return sendJson(res, { tracker: 'a'.repeat(64) })
     if (u.pathname === '/v1/acquire' && req.method === 'POST') {
       const chunks = []
       req.on('data', (c) => chunks.push(c))
       req.once('end', () => {
         acquiredPayloads.push(JSON.parse(Buffer.concat(chunks).toString('utf8')))
-        res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ jobId: 'lan-job-1', status: 'queued' }))
+        sendJson(res, { jobId: 'lan-job-1', status: 'queued' })
       })
       return
     }
-    if (u.pathname === '/stremio/manifest.json') {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ id: 'lan.stremio', name: 'LanStremio', version: '1.0.0' }))
-      return
-    }
+    if (u.pathname === '/stremio/manifest.json')
+      return sendJson(res, { id: 'lan.stremio', name: 'LanStremio', version: '1.0.0' })
     if (u.pathname === '/stremio/stream/movie/tt0133093.json') {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(
-        JSON.stringify({
-          streams: [
-            {
-              name: 'LanDirect',
-              title: 'LAN Direct Stream 1080p',
-              url: 'https://cdn.example.com/movie.mkv'
-            }
-          ]
-        })
-      )
-      return
+      return sendJson(res, {
+        streams: [
+          {
+            name: 'LanDirect',
+            title: 'LAN Direct Stream 1080p',
+            url: 'https://cdn.example.com/movie.mkv'
+          }
+        ]
+      })
     }
     if (u.pathname === '/torznab') {
       res.writeHead(200, { 'content-type': 'application/xml' })
-      if (u.searchParams.get('t') === 'caps') {
-        res.end('<caps><searching><movie-search available="yes"/></searching></caps>')
-        return
-      }
       res.end(
-        `<rss><channel><item><title>LAN.Movie.2025.1080p.mkv</title><torznab:attr name="infohash" value="${infoHash}"/><torznab:attr name="seeders" value="15"/></item></channel></rss>`
+        u.searchParams.get('t') === 'caps'
+          ? '<caps><searching><movie-search available="yes"/></searching></caps>'
+          : `<rss><channel><item><title>LAN.Movie.2025.1080p.mkv</title><torznab:attr name="infohash" value="${infoHash}"/><torznab:attr name="seeders" value="15"/></item></channel></rss>`
       )
       return
     }
@@ -256,8 +233,11 @@ test('runExternalConnectionTest allows LAN homeRelay and indexers while still bl
     srv.once('error', reject)
     srv.listen(0, lanIp, resolve)
   })
-  t.after(() => new Promise((resolve) => srv.close(() => resolve())))
+  t.after(() => closeHttpServer(srv))
   const baseUrl = `http://${lanIp}:${srv.address().port}`
+  const lanTz = [
+    { id: 'lan-tz', type: 'torznab', name: 'LanProwlarr', url: `${baseUrl}/torznab`, enabled: true }
+  ]
 
   // Positive control: homeRelay test succeeds over LAN IP with allowPrivateUrls=false.
   let hrRes
@@ -303,17 +283,8 @@ test('runExternalConnectionTest allows LAN homeRelay and indexers while still bl
     (err) => err?.code === 'ERR_SSRF' && /private/.test(err.message)
   )
 
-  // searchIndexers with allowLan: true returns candidates; without allowLan records SSRF error.
   const allowedSearch = await searchIndexers(
-    [
-      {
-        id: 'lan-tz',
-        type: 'torznab',
-        name: 'LanProwlarr',
-        url: `${baseUrl}/torznab`,
-        enabled: true
-      }
-    ],
+    lanTz,
     { query: 'LAN Movie' },
     { allowPrivate: false, allowLan: true }
   )
@@ -322,15 +293,7 @@ test('runExternalConnectionTest allows LAN homeRelay and indexers while still bl
   assert.equal(allowedSearch.candidates[0].infoHash, infoHash)
 
   const blockedSearch = await searchIndexers(
-    [
-      {
-        id: 'lan-tz',
-        type: 'torznab',
-        name: 'LanProwlarr',
-        url: `${baseUrl}/torznab`,
-        enabled: true
-      }
-    ],
+    lanTz,
     { query: 'LAN Movie' },
     { allowPrivate: false, allowLan: false }
   )
@@ -338,7 +301,6 @@ test('runExternalConnectionTest allows LAN homeRelay and indexers while still bl
   assert.equal(blockedSearch.errors.length, 1)
   assert.match(blockedSearch.errors[0].error, /private/)
 
-  // executeUnifiedSearch passes allowLan: true for owner-configured indexers.
   const unified = await executeUnifiedSearch({
     rawReq: { query: 'LAN Movie' },
     includePearTube: false,
@@ -346,15 +308,7 @@ test('runExternalConnectionTest allows LAN homeRelay and indexers while still bl
     cfg: {
       allowExternalOverClearnet: true,
       shareMagnetIndex: false,
-      indexers: [
-        {
-          id: 'lan-tz',
-          type: 'torznab',
-          name: 'LanProwlarr',
-          url: `${baseUrl}/torznab`,
-          enabled: true
-        }
-      ],
+      indexers: lanTz,
       debrid: [],
       ranking: {},
       homeRelay: { enabled: true, url: baseUrl, apiToken: '' }

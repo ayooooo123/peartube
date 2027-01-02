@@ -30,7 +30,6 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -130,6 +129,52 @@ private enum class ChannelSortOption(val label: String) {
 }
 
 @Composable
+internal fun rememberLibraryAndActiveIds(
+    entries: List<com.peartube.app.Entry>,
+    acquireJobs: List<com.peartube.app.AcquireJob>,
+): Pair<Set<String>, Set<String>> {
+    val libraryIds = remember(entries) { entries.mapTo(HashSet()) { it.id.lowercase(Locale.ROOT) } }
+    val activeAcquireIds = remember(acquireJobs) {
+        acquireJobs.mapNotNullTo(HashSet()) { job ->
+            if (job.isActive && job.id.isNotBlank()) job.id.lowercase(Locale.ROOT) else null
+        }
+    }
+    return remember(libraryIds, activeAcquireIds) { libraryIds to activeAcquireIds }
+}
+
+@Composable
+private fun ExternalErrorCard(
+    title: String,
+    message: String,
+    messageColor: Color = Dim,
+    url: String = "",
+    centered: Boolean = false,
+    onRetry: () -> Unit,
+    onAddToLibrary: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    Box(modifier = modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) {
+        Column(
+            modifier = Modifier.fillMaxWidth().cardSurface(PanelShape).padding(20.dp),
+            horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(title, color = Ink, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Text(message, color = messageColor, fontSize = 13.sp)
+            if (url.isNotBlank()) {
+                Text(url, color = Dim, fontSize = 11.5.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                HeroPrimaryButton(text = "Retry", icon = ReplayIcon, shape = PillShape, onClick = onRetry)
+                if (onAddToLibrary != null) {
+                    QuietActionButton(text = "Add to library", icon = AddIcon, containerColor = CardBg, onClick = onAddToLibrary)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun ExternalVideoWatchScreen(
     model: AppModel,
     url: String,
@@ -168,13 +213,7 @@ fun ExternalVideoWatchScreen(
     }
 
     val matchingWatch = watch?.takeIf { matchesRequestedVideo(it, url) }
-
-    val libraryIds = remember(entries) {
-        entries.map { it.id.lowercase(Locale.ROOT) }.toSet()
-    }
-    val activeAcquireIds = remember(acquireJobs) {
-        acquireJobs.filter { it.isActive }.map { it.id.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
-    }
+    val (libraryIds, activeAcquireIds) = rememberLibraryAndActiveIds(entries, acquireJobs)
 
     var descriptionExpanded by remember(url) { mutableStateOf(false) }
     val copyText = rememberCopyText()
@@ -242,8 +281,10 @@ fun ExternalVideoWatchScreen(
             }
 
             error != null && matchingWatch == null -> {
-                ExternalVideoErrorBody(
+                ExternalErrorCard(
+                    title = "Could not load video",
                     message = error ?: "Could not resolve this video.",
+                    messageColor = Danger,
                     url = url,
                     onRetry = { model.loadExternalVideo(url = url, source = source) },
                     onAddToLibrary = { model.openAddSheet(prefillUrl = url) },
@@ -269,11 +310,7 @@ fun ExternalVideoWatchScreen(
 
                 val matchedFollowed = remember(followedCreators, data.creator) {
                     val c = data.creator
-                    followedCreators.firstOrNull { fc ->
-                        (c.id.isNotBlank() && fc.id == c.id) ||
-                            (c.url.isNotBlank() && fc.url.equals(c.url, ignoreCase = true)) ||
-                            (c.source.isNotBlank() && fc.source == c.source && fc.name.equals(c.name, ignoreCase = true))
-                    }
+                    findFollowedCreator(followedCreators, c.id, c.url, handle = "", source = c.source, name = c.name)
                 }
                 val isCreatorFollowed = matchedFollowed != null || data.creator.followed
                 val resumeMs = remember(recent, data.webpageUrl, url) {
@@ -700,12 +737,7 @@ fun CreatorChannelScreen(
         }
     }
 
-    val libraryIds = remember(entries) {
-        entries.map { it.id.lowercase(Locale.ROOT) }.toSet()
-    }
-    val activeAcquireIds = remember(acquireJobs) {
-        acquireJobs.filter { it.isActive }.map { it.id.lowercase(Locale.ROOT) }.filter { it.isNotBlank() }.toSet()
-    }
+    val (libraryIds, activeAcquireIds) = rememberLibraryAndActiveIds(entries, acquireJobs)
 
     var about by remember(url, creatorId) { mutableStateOf(false) }
     var filterQuery by remember(url, creatorId, activeTab) { mutableStateOf("") }
@@ -764,53 +796,20 @@ fun CreatorChannelScreen(
             }
 
             error != null && channel == null -> {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .cardSurface(PanelShape)
-                            .padding(20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Text(
-                            text = "Could not load channel",
-                            color = Ink,
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = error ?: "Channel request failed.",
-                            color = Dim,
-                            fontSize = 13.sp,
-                        )
-                        HeroPrimaryButton(
-                            text = "Retry",
-                            icon = ReplayIcon,
-                            shape = PillShape,
-                            onClick = {
-                                model.loadCreatorChannel(url = url, source = source, creatorId = creatorId)
-                            },
-                        )
-                    }
-                }
+                ExternalErrorCard(
+                    title = "Could not load channel",
+                    message = error ?: "Channel request failed.",
+                    centered = true,
+                    onRetry = { model.loadCreatorChannel(url = url, source = source, creatorId = creatorId) },
+                    modifier = Modifier.weight(1f),
+                )
             }
 
             channel != null -> {
                 val data = channel ?: return@Column
                 val profile = data.creator
                 val matchedFollowed = remember(followedCreators, profile) {
-                    followedCreators.firstOrNull { fc ->
-                        (profile.id.isNotBlank() && fc.id == profile.id) ||
-                            (profile.url.isNotBlank() && fc.url.equals(profile.url, ignoreCase = true)) ||
-                            (profile.source.isNotBlank() && fc.source == profile.source && fc.name.equals(profile.name, ignoreCase = true))
-                    }
+                    findFollowedCreator(followedCreators, profile.id, profile.url, handle = "", source = profile.source, name = profile.name)
                 }
                 val isFollowed = matchedFollowed != null || profile.followed
                 // The relay supplies video tab keys. About uses this same response, never a new network request.
@@ -1129,22 +1128,7 @@ fun CreatorChannelScreen(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 if (loadingMore) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                        modifier = Modifier.padding(vertical = 8.dp),
-                                    ) {
-                                        CircularProgressIndicator(
-                                            color = Brand,
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                        Text(
-                                            text = "Loading more videos…",
-                                            color = Dim,
-                                            fontSize = 13.sp,
-                                        )
-                                    }
+                                    InlineLoadingRow("Loading more videos…", Modifier.padding(vertical = 8.dp))
                                 } else {
                                     QuietActionButton(
                                         text = "Load more videos",
@@ -1201,65 +1185,6 @@ private fun ExternalVideoLoadingBody(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-        }
-    }
-}
-
-@Composable
-private fun ExternalVideoErrorBody(
-    message: String,
-    url: String,
-    onRetry: () -> Unit,
-    onAddToLibrary: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(24.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .cardSurface(PanelShape)
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                text = "Could not load video",
-                color = Ink,
-                fontSize = 17.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                text = message,
-                color = Danger,
-                fontSize = 13.sp,
-            )
-            if (url.isNotBlank()) {
-                Text(
-                    text = url,
-                    color = Dim,
-                    fontSize = 11.5.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                HeroPrimaryButton(
-                    text = "Retry",
-                    icon = ReplayIcon,
-                    shape = PillShape,
-                    onClick = onRetry,
-                )
-                QuietActionButton(
-                    text = "Add to library",
-                    icon = AddIcon,
-                    containerColor = CardBg,
-                    onClick = onAddToLibrary,
-                )
-            }
         }
     }
 }
@@ -1404,21 +1329,10 @@ private fun RelatedVideoRow(
                 modifier = Modifier.fillMaxSize(),
             )
             item.durationSec?.let { dur ->
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(5.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Bg.copy(alpha = 0.86f))
-                        .padding(horizontal = 5.dp, vertical = 2.dp),
-                ) {
-                    Text(
-                        text = clock(dur * 1000L),
-                        color = Ink,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
+                DurationOverlayTag(
+                    text = clock(dur * 1000L),
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(5.dp),
+                )
             }
         }
         Column(

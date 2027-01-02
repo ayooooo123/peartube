@@ -1,13 +1,58 @@
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { rankKit } from './search-rank.js'
+import {
+  CODEC_LABELS,
+  formatClock,
+  glCoreKit,
+  languageName
+} from '../web/assets/player-media.js'
+import {
+  audioOutTime,
+  classifyAudioContextForChunk,
+  createAudioContext,
+  createAudioResampler,
+  createDecodedAudioBuffer,
+  resampleStereoContinuous,
+  trySwitchAudioContext
+} from '../web/assets/player-audio.js'
+import { sbBufferedAhead } from '../web/assets/player-session.js'
+import { createNetworkViz } from '../web/assets/ui-network-viz.js'
+import { createExternalStreaming } from '../web/assets/ui-external-streaming.js'
+import { createCastRemote } from '../web/assets/ui-cast-remote.js'
+import { createTitleSuggestions } from '../web/assets/ui-title-suggestions.js'
+const assetUrl = rel => {
+  try {
+    return new URL(rel, import.meta.url)
+  } catch {
+    // Worklet bundles ship without ../web/assets; treat unresolvable assets as absent.
+    return null
+  }
+}
+const inlineAssetModule = rel => {
+  const url = assetUrl(rel)
+  if (!url || !existsSync(url)) return ''
+  return readFileSync(url, 'utf8').replace(/^export\s+/gm, '')
+}
+const DOVI_P5_SRC = inlineAssetModule('../web/assets/player-dovi-p5.js')
+const CHAPTERS_SRC = inlineAssetModule('../web/assets/player-chapters.js')
+
+const WORKER_URL = assetUrl('../web/assets/player-worker.js')
+const NORMALIZE_BITMAP_SUB_SRC = (() => {
+  if (!WORKER_URL || !existsSync(WORKER_URL)) return ''
+  const src = readFileSync(WORKER_URL, 'utf8')
+  const start = src.indexOf('function normalizeBitmapSubRgba (')
+  const end = src.indexOf('\nfunction emitSubBitmap (', start)
+  return start >= 0 && end > start ? src.slice(start, end) : ''
+})()
 
 const ASSET_VER = (() => {
-  try {
-    const lock = readFileSync(new URL('../web/assets/peartube_web.inputs.sha256', import.meta.url), 'utf8').trim()
-    const wrk = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url))
-    let h = 0x811c9dc5
-    for (let i = 0; i < wrk.length; i++) h = Math.imul(h ^ wrk[i], 0x01000193) >>> 0
-    for (const rel of [
+  const lockUrl = assetUrl('../web/assets/peartube_web.inputs.sha256')
+  if (!lockUrl || !WORKER_URL || !existsSync(lockUrl) || !existsSync(WORKER_URL)) return ''
+  const lock = readFileSync(lockUrl, 'utf8').trim()
+  const wrk = readFileSync(WORKER_URL)
+  let h = 0x811c9dc5
+  for (let i = 0; i < wrk.length; i++) h = Math.imul(h ^ wrk[i], 0x01000193) >>> 0
+  for (const rel of [
     '../web/assets/peartube_web.wasm',
     '../web/assets/peartube_web_lite.wasm',
     '../web/assets/peartube_web_h264.wasm',
@@ -15,23 +60,16 @@ const ASSET_VER = (() => {
     '../web/assets/peartube_web_vp9.wasm',
     '../web/assets/peartube_web_av1.wasm'
   ]) {
-      try {
-        const b = readFileSync(new URL(rel, import.meta.url))
-        h = Math.imul(h ^ (b.length >>> 0), 0x01000193) >>> 0
-        const step = Math.max(1, (b.length / 1024) | 0)
-        for (let i = 0; i < b.length; i += step) h = Math.imul(h ^ b[i], 0x01000193) >>> 0
-      } catch (err) {
-        void err
-      }
-    }
-    return lock ? '?v=' + lock.slice(0, 12) + h.toString(16).padStart(8, '0') : ''
-  } catch (err) {
-    void err
+    const u = assetUrl(rel)
+    if (!u || !existsSync(u)) continue
+    const b = readFileSync(u)
+    h = Math.imul(h ^ (b.length >>> 0), 0x01000193) >>> 0
+    const step = Math.max(1, (b.length / 1024) | 0)
+    for (let i = 0; i < b.length; i += step) h = Math.imul(h ^ b[i], 0x01000193) >>> 0
   }
-  return ''
+  return lock ? '?v=' + lock.slice(0, 12) + h.toString(16).padStart(8, '0') : ''
 })()
 
-// Single-page dashboard for relays & local client daemons; textContent guards every peer string.
 export const page = `<!doctype html>
 <html lang="en">
 <head>
@@ -70,14 +108,9 @@ export const page = `<!doctype html>
   body { margin: 0; font: 15px/1.5 Inter, -apple-system, system-ui, 'Segoe UI', sans-serif; letter-spacing: -0.005em; -webkit-font-smoothing: antialiased; background: var(--bg); color: var(--text); }
   .stat .v, .p2p-v, .facts, .clock { font-variant-numeric: tabular-nums; }
   a { color: var(--brand); }
-  /* ==== Places: the top bar with the rooms and the search field; on a narrow screen the rooms are the row at the
-     bottom. One nav element per group serves both layouts. No blur and no shadow on the page's own chrome.
-     Each width range gives up one more thing (design/unified-library.md, section 2): 1399 px folds the relay's
-     pages into More, 1099 px drops the words of PearTube and Add and tightens spacing so the search field stays
-     visible and usable down to 701 px, and 700 px moves the rooms to the bottom. ==== */
-  :root { --nav-h: 0px; }
+  :root { --nav-h: 0px; --np-h: 72px; --np-band: 22px; --card-fill: var(--raised); --card-step: color-mix(in srgb, var(--text) 4%, var(--raised)); --hero-end: var(--raised); --hero-lip: linear-gradient(180deg, transparent 80%, var(--raised) 100%); --frame-optical: inset 0 0 0 1px var(--art-edge); }
   .top { position: sticky; top: 0; z-index: 20; background: var(--bg); }
-  @media (min-width: 701px) { .top { background: color-mix(in srgb, var(--bg) 86%, transparent); backdrop-filter: blur(18px); } }
+  @media (min-width: 701px) { .top { background: color-mix(in srgb, var(--bg) 86%, transparent); backdrop-filter: blur(18px); } .fp-record { position: sticky; top: 82px; } }
   .bar { max-width: 1440px; margin: 0 auto; padding: 0 28px; min-height: 60px; display: flex; align-items: center; gap: 14px; }
   .brand { flex: none; display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 16.5px; letter-spacing: -0.025em; color: var(--text); text-decoration: none; }
   .brand svg { width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, var(--brand-hover), var(--brand)); border: 1px solid transparent; box-shadow: 0 2px 10px rgba(155,123,255,.28); transition: transform var(--t-fast) var(--ease), filter var(--t-fast) var(--ease); }
@@ -90,11 +123,11 @@ export const page = `<!doctype html>
   .tabs a:hover, .tabs a[aria-current='page'] { color: var(--text); }
   .rooms { gap: 2px; margin-left: 12px; }
   .rooms a { font-size: 14.5px; line-height: 20px; height: 38px; padding: 0 12px; display: inline-flex; align-items: center; border-radius: 8px; }
-  .rooms a:hover { color: var(--text); background: var(--wash); }
+  .rooms a:hover { color: var(--text); background: var(--raised); }
   .rooms a:active { opacity: .75; }
   .rooms a[aria-current='page'] { color: var(--text); background: transparent; }
   .rooms a[aria-current='page']::after { content: ''; position: absolute; left: 12px; right: 12px; bottom: 2px; height: 2px; border-radius: 2px; background: var(--text); }
-  .rooms .ti, .rooms .narrow-only { display: none; }
+  .rooms .ti { display: none; }
   .ti { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
   .find-box { position: relative; flex: 1 1 260px; min-width: 160px; max-width: 380px; margin-left: auto; }
   .find-box svg { position: absolute; left: 13px; top: 50%; width: 15px; height: 15px; margin-top: -7.5px; color: var(--dim); pointer-events: none; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; }
@@ -112,7 +145,6 @@ export const page = `<!doctype html>
   .net-pill-rate:empty { display: none; }
   @media (max-width: 1279px) { .net-pill-rate { display: none; } }
   @media (max-width: 1099px) { .net-pill-spark { display: none; } }
-  @media (max-width: 700px) { .net-pill { height: 40px; padding: 0 10px; gap: 6px; font-size: 12.5px; } }
   .pills { display: flex; gap: 6px; align-items: center; }
   .bar-right { flex: none; display: flex; align-items: center; gap: 6px; }
   .btn.icon-btn { position: relative; width: 36px; padding: 0; justify-content: center; }
@@ -172,7 +204,6 @@ export const page = `<!doctype html>
   .room-ctl { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-height: 34px; margin-bottom: 24px; }
   .room-ctl > .count { margin-left: auto; color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
   .kinds { display: flex; gap: 8px; flex-wrap: wrap; margin-right: auto; }
-  /* Albums, artists or tracks: one of the three, and always one. */
   .seg { display: inline-flex; gap: 2px; padding: 3px; border: 0; border-radius: var(--r-pill); background: var(--wash); }
   .seg-btn { min-height: 30px; padding: 0 13px; border: 0; border-radius: var(--r-pill); background: transparent; color: var(--dim); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; transition: background var(--t-fast) var(--ease), color var(--t-fast) var(--ease); }
   .seg-btn:hover { color: var(--text); }
@@ -198,26 +229,15 @@ export const page = `<!doctype html>
   .ft-name { min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ft-of { flex: 0 1 50%; min-width: 0; margin-left: auto; color: var(--dim); font-size: 13px; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .src-in > .btn { margin-left: auto; }
-  /* ==== end Places ==== */
   main { max-width: 1440px; margin: 0 auto; padding: 24px 28px 96px; }
-  /* Until the library answers, the page shows only its note: the rooms reveal themselves in their final place,
-     so nothing the reader can see moves when the data lands. */
   .boot { max-width: 1440px; margin: 0 auto; color: var(--dim); font-size: 15px; }
   body:not(.loaded) [data-panel] { visibility: hidden; }
   h2 { font-size: 20px; font-weight: 700; letter-spacing: -0.015em; margin: 40px 0 16px; display: flex; align-items: baseline; gap: 10px; }
   h2 .count { color: var(--dim); font-weight: 500; font-size: 13px; font-variant-numeric: tabular-nums; }
   h3 { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
-  /* Lifted surfaces (cards, panels, sheets, menus) have no resting border (design/ui-contract.json "borders").
-     In dark they sit one tone up, on --raised; in light they stay white --surface and add --elevation-card.
-     --card-step is the next tone up, for hover. Inside a lifted surface, --surface and --raised move up one tone
-     too, so rows, tags, tiles and hovers keep the contrast they had on the old --surface fill.
-     A lifted surface nested inside another one gets the same fill; no shipped DOM nests them.
-     --hero-end is the last stop of the hero scrim: --raised in dark, so the hero bottom reads on --bg; light keeps the dark scrim.
-     --hero-lip is the top hero scrim layer: in dark it fades to --raised over the bottom fifth, so the left scrim does not hide the bottom edge; light has none. */
-  :root { --card-fill: var(--raised); --card-step: color-mix(in srgb, var(--text) 4%, var(--raised)); --hero-end: var(--raised); --hero-lip: linear-gradient(180deg, transparent 80%, var(--raised) 100%); }
   html[data-theme='light'] { --card-fill: var(--surface); --card-step: var(--raised); --hero-end: rgba(6,7,10,.96); --hero-lip: none; }
   @media (prefers-color-scheme: light) { html[data-theme='system'], html:not([data-theme]) { --card-fill: var(--surface); --card-step: var(--raised); --hero-end: rgba(6,7,10,.96); --hero-lip: none; } }
-  .card, .find-link, .disc-follow-wrap, .person, .disc-bcreator, .tracks-tbl, .guide, .p2p-panel, .net-scene, .liked-pin, .prov-panel, .porch-slot, .yt-pick, #ytSave, dialog.sheet, dialog.menu, #castBar { --surface: var(--card-fill); --raised: var(--card-step); }
+  .card, .find-link, .disc-follow-wrap, .person, .disc-bcreator, .tracks-tbl, .p2p-panel, .net-scene, .liked-pin, .prov-panel, .porch-slot, .yt-pick, #ytSave, dialog.sheet, dialog.menu, #castBar { --surface: var(--card-fill); --raised: var(--card-step); }
   .card { background: var(--card-fill); border: 0; box-shadow: var(--elevation-card, none); border-radius: var(--r-panel); padding: 18px; margin-bottom: 14px; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .grow { flex: 1; min-width: 0; }
@@ -231,12 +251,9 @@ export const page = `<!doctype html>
   .btn:hover:not(:disabled) { background: var(--wash-hover); }
   .btn.primary { background: var(--pearl); border-color: transparent; color: var(--pearl-ink); }
   .btn.primary:hover:not(:disabled) { background: #fff; border-color: transparent; }
-  :is(#tab-home, #tab-listen, #tab-watch, #tab-search, #tab-discover, #tab-add, #detail) .btn.primary { background: var(--pearl); border-color: transparent; color: var(--pearl-ink); }
-  :is(#tab-home, #tab-listen, #tab-watch, #tab-search, #tab-discover, #tab-add, #detail) .btn.primary:hover:not(:disabled) { background: #fff; border-color: transparent; }
   .btn.quiet { background: transparent; border-color: transparent; color: var(--dim); }
   .btn.quiet:hover:not(:disabled) { color: var(--text); background: var(--wash); border-color: transparent; }
   .btn:disabled { opacity: .45; cursor: default; }
-  /* A press shows at once, before the click lands. */
   .btn:active:not(:disabled), .np-btn:active:not(:disabled), .seg-btn:active, .chip:active:not([aria-disabled='true']), .track-play:active, .person:active, .brand:active svg, .np-art:active, .album-open:active .sleeve { transform: scale(.96); }
   .tabs a:active, .row-all:active, .page-by:active, .track-of:active, .np-title:active, .np-sub a:active, .music-link:active, .np-action:active { opacity: .7; }
   .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 14px; }
@@ -245,7 +262,6 @@ export const page = `<!doctype html>
   .chip[aria-expanded='true'] { background: var(--wash-hover); color: var(--text); }
   .panel { margin-top: 14px; padding-top: 14px; }
   .list { display: flex; flex-direction: column; gap: 6px; }
-  /* Jobs are ephemeral: keep them from pushing the library below the fold. */
   #jobs { max-height: 268px; overflow-y: auto; scrollbar-width: thin; padding-right: 4px; }
   .item.job { padding: 10px 14px; }
   .item.job .name { font-size: 14px; }
@@ -273,7 +289,6 @@ export const page = `<!doctype html>
   .tile-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; border-radius: 0; background: rgba(255,255,255,.22); overflow: hidden; }
   .tile-progress > span { display: block; height: 100%; background: var(--brand); }
   .more { grid-column: 1 / -1; display: flex; justify-content: center; padding: 12px; }
-  /* ==== Keep playing: the newest unfinished thing large, the others beside it ==== */
   #keepWrap { margin-bottom: 40px; }
   .keep { display: grid; grid-template-columns: minmax(0, 620px) minmax(0, 1fr); gap: 24px; align-items: start; }
   .keep.alone { grid-template-columns: minmax(0, 620px); }
@@ -295,7 +310,6 @@ export const page = `<!doctype html>
   .keep-row .keep-art.square { width: 72px; }
   .keep-row .sleeve-mono { font-size: 24px; }
   .keep-row .grow { display: flex; flex-direction: column; gap: 2px; }
-  /* ==== A page of its own: one album, one artist, one title. The art stays in view beside what it is about. ==== */
   .page-bar { display: flex; margin: 0 0 10px -8px; }
   .page { display: grid; grid-template-columns: 300px minmax(0, 860px); column-gap: 32px; align-items: start; }
   .page-art { grid-column: 1; grid-row: 1 / span 4; position: sticky; top: 88px; }
@@ -331,7 +345,6 @@ export const page = `<!doctype html>
   a.tile { color: inherit; text-decoration: none; }
   #ytSave { width: min(760px, calc(100% - 24px)); max-height: calc(100% - 48px); padding: 0; border: 0; border-radius: var(--r-panel); background: var(--card-fill); color: var(--text); box-shadow: 0 40px 90px rgba(0,0,0,.5); }
   #ytSave::backdrop { background: color-mix(in srgb, #05060a 72%, transparent); backdrop-filter: blur(6px); }
-  /* The TVs dialog and the other sheets: a lifted surface over a dimmed, blurred page, with no edge. */
   dialog.sheet { width: min(440px, calc(100% - 24px)); max-height: calc(100% - 48px); padding: 0; border: 0; border-radius: 20px; background: var(--card-fill); color: var(--text); box-shadow: 0 32px 80px rgba(0,0,0,.68); }
   dialog.sheet::backdrop { background: color-mix(in srgb, #05060a 76%, transparent); backdrop-filter: blur(8px); }
   .sheet-body { position: relative; padding: 22px; }
@@ -350,7 +363,6 @@ export const page = `<!doctype html>
   .cast-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
   .cast-head-meta { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .cast-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
-  .cast-dot.handoff { background: var(--brand); }
   .cast-dot.paused { background: var(--dim); }
   .cast-where { font-size: 12px; font-weight: 600; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .cast-stop-ic { width: 30px; height: 30px; padding: 0; border-radius: 50%; border: 0; background: transparent; color: var(--dim); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
@@ -388,7 +400,6 @@ export const page = `<!doctype html>
   .disc-top-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .disc-top .btn svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; margin-right: 7px; }
   .disc-follow-wrap { margin-top: 14px; padding: 12px 14px; border-radius: var(--r-card); background: var(--card-fill); box-shadow: var(--elevation-card, none); }
-  .disc-follow-wrap[hidden] { display: none; }
   .disc-follow-wrap .msg:empty { display: none; }
   .disc-topics { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 16px; padding-bottom: 16px; }
   .disc-topics-label { color: var(--dim); font-size: 12.5px; font-weight: 650; margin-right: 2px; }
@@ -454,8 +465,6 @@ export const page = `<!doctype html>
   .info-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 12px; }
   .info-row > :first-child { color: var(--dim); }
   .info-row > :last-child { overflow-wrap: anywhere; }
-  .info-peer { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .info-peer code { font-family: ui-monospace, Menlo, monospace; font-size: 12px; color: var(--dim); }
   .bar-track { height: 3px; background: var(--raised); border-radius: 2px; margin-top: 10px; overflow: hidden; }
   .bar-track > div { height: 100%; background: var(--brand); border-radius: 2px; transition: width var(--t-base) var(--ease); }
   .tag { font-size: 11.5px; padding: 3px 9px; border-radius: var(--r-pill); background: var(--raised); color: var(--dim); white-space: nowrap; font-weight: 600; letter-spacing: .01em; }
@@ -493,8 +502,6 @@ export const page = `<!doctype html>
   .cand { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid transparent; border-radius: 10px; background: var(--raised); cursor: pointer; font-weight: 500; }
   .cand:has(input:checked) { border-color: var(--brand); background: var(--raised); }
   .cand .poster { width: 32px; height: 48px; font-size: 14px; }
-  .qr { width: 160px; height: 160px; background: #fff; border-radius: 8px; padding: 8px; }
-  /* A menu is a modal dialog beside its control (placeMenu); on a narrow screen it is a sheet at the bottom. */
   html.has-overlay { overflow: hidden; }
   dialog.menu { position: fixed; inset: auto; margin: 0; width: 260px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 16px); overflow-y: auto; overscroll-behavior: contain; padding: 6px; background: var(--card-fill); color: var(--text); border: 1px solid var(--float-edge); border-radius: var(--r-card); box-shadow: 0 18px 50px rgb(0 0 0 / .45); }
   dialog.menu::backdrop { background: transparent; }
@@ -506,73 +513,14 @@ export const page = `<!doctype html>
   .menu hr { border: 0; border-top: 1px solid var(--divider); margin: 6px 0; }
   .ask { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 20px; position: sticky; bottom: 0; background: var(--raised); font-weight: 650; }
   .ask span { flex: 1 1 160px; }
-  @media (max-width: 700px) {
-    dialog.menu { left: 0; right: 0; top: auto; bottom: 0; width: 100%; max-width: none; max-height: calc(100dvh - 28px); border-radius: 20px 20px 0 0; border: 0; padding: 8px 8px calc(10px + env(safe-area-inset-bottom, 0px)); }
-    dialog.menu::backdrop { background: rgb(0 0 0 / .5); }
-  }
   #castBar { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(16px + var(--nav-h)); z-index: 40; background: color-mix(in srgb, var(--card-fill) 92%, transparent); backdrop-filter: blur(18px); border: 1px solid var(--float-edge); border-radius: 14px; padding: 8px 10px 8px 14px; box-shadow: 0 12px 36px rgba(0,0,0,.48); display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); }
   #castBar .name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(84px + var(--nav-h)); z-index: 50; display: inline-flex; align-items: center; gap: 10px; background: var(--text); color: var(--bg); padding: 10px 14px 10px 16px; border-radius: 10px; font-size: 14px; max-width: calc(100% - 24px); cursor: pointer; }
-  #toast[hidden] { display: none; }
   .toast-close { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: inherit; opacity: .72; cursor: pointer; }
   .toast-close:hover { opacity: 1; background: color-mix(in srgb, currentColor 14%, transparent); }
   .toast-close svg { width: 13px; height: 13px; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; fill: none; }
   .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-  @media (max-width: 700px) {
-    /* A thumb needs 44 px: the bar's buttons, chips, fields and rows all reach it. */
-    .bar .btn, .bar .add-link, .bar .icon-btn, .bar .brand, .bar .more-btn, .bar .net-pill, .btn, .chip, select, input:not([type='checkbox'], [type='radio'], [type='range'], [type='hidden']), .seg-btn, .track-play, .album-play, .np-art, .np-btn, .track-del, .ic-btn, .person, .album-open, .row-all, .page-by, .track-of { min-height: 44px; }
-    .bar .add-link, .bar .icon-btn, .bar .brand, .album-play, .np-art, .np-btn, .track-play, .track-del, .ic-btn { min-width: 44px; }
-    .btn.dots { min-width: 44px; }
-    .np-title, #detail .page-head a, #detail .track-by a, .track-of { display: inline-flex; align-items: center; min-height: 44px; }
-    :root { --nav-h: calc(56px + env(safe-area-inset-bottom, 0px)); }
-    .bar { padding: 0 8px 0 10px; min-height: 56px; gap: 4px; }
-    .bar .brand { justify-content: center; }
-    .bar .net-pill { padding: 0 8px; gap: 5px; font-size: 12px; }
-    .bar .more-btn { padding: 0 8px; font-size: 13px; }
-    .brand-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-    .place-name { position: static; width: auto; height: auto; clip: auto; flex: 1 1 0; min-width: 0; font-size: 17px; overflow: hidden; text-overflow: ellipsis; }
-    .find-box { display: none; max-width: none; margin: 0; }
-    /* On Search the field takes the first row, so what the bar has to say (a stopped relay, an album being added)
-       goes under it. */
-    body.at-search .find-box { display: block; order: 0; flex: 1 1 0; margin: 0; }
-    body.at-search .bar { flex-wrap: wrap; padding-top: 6px; padding-bottom: 6px; }
-    body.at-search .bar-right { display: contents; }
-    body.at-search .pills { order: 10; flex: 0 0 100%; justify-content: center; overflow-x: visible; }
-    body.at-search .pills:empty, body.at-search .place-name, body.at-search .add-link, body.at-search #tvBtn, body.at-search #settingsBtn, body.at-search #netPill { display: none; }
-    .rooms { position: fixed; left: 0; right: 0; bottom: 0; z-index: 29; margin: 0; gap: 0; align-items: stretch; padding-bottom: env(safe-area-inset-bottom, 0px); background: var(--bg); border-top: 1px solid var(--float-edge); }
-    .rooms a { flex: 1; min-height: 56px; padding: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font-size: 11px; line-height: 14px; }
-    .rooms a[aria-current='page']::after { display: none; }
-    .rooms .ti { display: block; width: 22px; height: 22px; }
-    .rooms .narrow-only { display: flex; }
-    .keep { grid-template-columns: minmax(0, 1fr); gap: 14px; }
-    .keep-row .keep-art { width: 112px; }
-    .keep-row .keep-art.square { width: 64px; }
-    .page { grid-template-columns: 112px minmax(0, 1fr); column-gap: 14px; }
-    .page-art { grid-row: 1; position: static; }
-    .page-acts, .prov-wrap, .page-body { grid-column: 1 / -1; }
-    .page-acts .btn.primary { flex: 1; }
-    .page-title.big { font-size: 22px; }
-    .wide-grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
-    .bar-right { flex: 0 0 auto; gap: 2px; justify-content: flex-end; }
-    .pills { flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-    .pills::-webkit-scrollbar { display: none; }
-    .pill { flex: none; }
-    main { padding: 16px 16px calc(96px + var(--nav-h)); }
-    h2 { font-size: 18px; margin: 28px 0 12px; }
-    .item { flex-wrap: wrap; }
-    .item.job { flex-wrap: nowrap; }
-    .item:not(.job) .acts { width: 100%; justify-content: flex-start; }
-    .thumb { width: 96px; height: 54px; }
-    .setting .control { max-width: none; }
-    .grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 20px 10px; }
-    .tile .poster { font-size: 28px; }
-    .title-page .page-art .poster { font-size: 34px; }
-    .p-top { flex-wrap: wrap; }
-    #playerModal .p-head { flex-basis: 100%; }
-    #playerModal .p-title { white-space: normal; }
-  }
-  /* The browser cinema HUD borrows the Mac player's over-picture chrome and quiet violet controls. */
-  #playerModal { --p-bg:#08090c; --p-surface:#101218; --p-raised:#171a22; --p-line:#232733; --p-text:#f2f4f8; --p-dim:#98a0b3;
+  #playerModal { --p-bg:#08090c; --p-surface:#101218; --p-text:#f2f4f8; --p-dim:#98a0b3;
     position: fixed; inset: 0; background: var(--p-bg); color: var(--p-text); z-index: 100; display: none; flex-direction: column; overflow: hidden; }
   #playerModal.open { display: flex; }
   body.player-fs-active > header.top, body.player-fs-active > main, body.player-fs-active > #np, body.player-fs-active > #castBar, body.player-fs-active > #offlineBar { display: none !important; }
@@ -581,13 +529,11 @@ export const page = `<!doctype html>
   #playerModal .btn.primary { background: var(--pearl); border-color: transparent; color: var(--pearl-ink); }
   #playerModal .btn.primary:hover:not(:disabled) { background: #fff; border-color: transparent; }
   #playerModal select { appearance: none; -webkit-appearance: none; background: rgba(23,26,34,.88) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%23e5e7eb' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat right 10px center; color: var(--p-text); border-color: var(--over-video-edge); min-height: 34px; width: auto; max-width: 220px; padding: 0 28px 0 12px; font-size: 13.5px; font-weight: 600; text-overflow: ellipsis; cursor: pointer; }
-  #playerModal select[hidden] { display: none; }
   #playerModal select:hover:not(:disabled) { background-color: rgba(34,39,52,.94); }
   .p-top { position: absolute; z-index: 2; top: 0; left: 0; right: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 16px 22px 32px; background: linear-gradient(180deg,rgba(0,0,0,.82),transparent); transition: opacity .2s; }
   .p-head { min-width: 0; flex: 1; }
   .p-title { font-size: 18px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .p-subline { display: flex; align-items: center; gap: 7px; margin-top: 2px; font-size: 12.5px; color: var(--p-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .p-subline[hidden] { display: none; }
   .p-subline .p-src-badge { padding: 1px 7px; border-radius: var(--r-pill); background: rgba(255,255,255,.11); color: var(--p-text); font-size: 11px; font-weight: 600; flex: none; }
   .p-file-info { width: fit-content; font-size: 12px; color: var(--p-dim); font-variant-numeric: tabular-nums; }
   .p-file-info summary { cursor: pointer; }
@@ -605,9 +551,7 @@ export const page = `<!doctype html>
   #pSkipPrompt, #pUpNext { position: absolute; right: 22px; bottom: 108px; display: inline-flex; align-items: center; pointer-events: auto; backdrop-filter: blur(14px); border: 1px solid var(--over-video-edge); box-shadow: 0 12px 32px rgba(0,0,0,.58); color: var(--p-text); transition: bottom .2s ease; }
   #pSkipPrompt { z-index: 4; gap: 6px; padding: 5px 6px 5px 7px; border-radius: 999px; background: rgba(16,18,24,.88); }
   #pUpNext { z-index: 5; gap: 10px; max-width: min(520px, calc(100% - 44px)); padding: 10px 14px; border-radius: 14px; background: rgba(16,18,24,.92); font-size: 13.5px; font-weight: 500; }
-  #pSkipPrompt[hidden], #pUpNext[hidden] { display: none; }
   #pAudioUnlockBtn { position: absolute; z-index: 4; top: 72px; left: 50%; transform: translateX(-50%); border-radius: 999px; box-shadow: 0 12px 32px rgba(0,0,0,.58); pointer-events: auto; }
-  #pAudioUnlockBtn[hidden] { display: none; }
   #playerModal.chrome-hidden #pSkipPrompt { bottom: 28px; }
   .p-up-next-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #pSkipPrompt .btn, #pUpNext .btn { min-height: 32px; padding: 0 12px; font-size: 13px; white-space: nowrap; }
@@ -617,7 +561,6 @@ export const page = `<!doctype html>
   .p-bar .row { justify-content: space-between; }
   .p-bar .row .row { justify-content: flex-start; }
   #pSeek { width: 100%; accent-color: var(--brand); padding: 0; cursor: pointer; }
-  /* Chapters: gaps cut the seek bar at chapter starts; Now card, filmstrip, and See all sheet sit above it. */
   .p-seek-wrap { position: relative; }
   .p-seek-segs { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
   .p-seek-segs span { position: absolute; top: 50%; width: 2px; height: 5px; margin: -2.5px 0 0 -1px; background: rgba(0,0,0,.62); border-radius: 1px; }
@@ -654,19 +597,18 @@ export const page = `<!doctype html>
   .p-cs-fold { display: flex; justify-content: space-between; align-items: center; padding: var(--s2); border-radius: var(--r-card); border: 1px dashed var(--over-video-edge); font-size: 13px; color: var(--on-media-dim); }
   .clock { font-variant-numeric: tabular-nums; font-size: 12.5px; color: var(--p-dim); min-width: 96px; }
   #playerModal.chrome-hidden .p-top, #playerModal.chrome-hidden .p-bar { opacity: 0; pointer-events: none; }
-  /* Music: a dock above the room links and a full view of the same track and list. */
-  :root { --np-h: 72px; --np-band: 22px; }
   .np { position: fixed; inset: auto 0 var(--nav-h); height: calc(var(--np-h) + var(--np-band)); z-index: 30; display: grid; grid-template-columns: minmax(0,1fr) auto minmax(0,1fr); align-items: center; gap: 16px; padding: calc(6px + var(--np-band)) clamp(16px,3vw,48px) 4px; background: color-mix(in srgb, var(--surface) 88%, transparent); backdrop-filter: blur(20px); border-top: 1px solid var(--float-edge); box-shadow: 0 -10px 36px rgba(0,0,0,.42); }
   body.np-on main { padding-bottom: calc(var(--np-h) + var(--np-band) + var(--nav-h) + 36px); }
-  body.np-on #toast, body.np-on #castBar { bottom: calc(var(--np-h) + var(--np-band) + var(--nav-h) + 12px); }
-  body.np-on #playerModal.mini { bottom: calc(var(--np-h) + var(--np-band) + var(--nav-h) + 12px); }
-  .np-progress { position: absolute; inset: calc(-1 * var(--np-band)) 0 auto; height: 44px; display: flex; align-items: center; }
-  .np-progress::before, .np-progress::after { content: ''; position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: var(--line); }
-  .np-progress::after { background: var(--brand); transform: scaleX(var(--played,0)); transform-origin: left; }
-  #npSeek { z-index: 1; appearance: none; width: 100%; height: 44px; margin: 0; padding: 0; background: transparent; cursor: pointer; accent-color: var(--brand); }
-  #npSeek::-webkit-slider-runnable-track { height: 3px; background: transparent; }
+  body.np-on #toast, body.np-on #castBar, body.np-on #playerModal.mini { bottom: calc(var(--np-h) + var(--np-band) + var(--nav-h) + 12px); }
+  .np-progress { position: absolute; inset: calc(-1 * var(--np-band)) 0 auto; height: 44px; display: flex; align-items: center; --played: 0; --buffered: 0; }
+  .fp-progress { position: relative; height: 44px; display: flex; align-items: center; margin: 4px 0 -8px; --played: 0; --buffered: 0; }
+  .np-progress::before, .np-progress::after, .fp-progress::before, .fp-progress::after { content: ''; position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: var(--line); border-radius: 2px; }
+  .np-progress::after, .fp-progress::after { background: var(--brand); transform: scaleX(var(--played,0)); transform-origin: left; }
+  #npSeek, #fpSeek { position: relative; z-index: 1; appearance: none; width: 100%; height: 44px; margin: 0; padding: 0; background: transparent; cursor: pointer; accent-color: var(--brand); touch-action: none; }
+  #npSeek::-webkit-slider-runnable-track, #fpSeek::-webkit-slider-runnable-track { height: 3px; background: transparent; }
   #npSeek::-webkit-slider-thumb { appearance: none; width: 10px; height: 10px; border-radius: 50%; margin-top: -4px; background: var(--ring); opacity: 0; }
-  #npSeek:hover::-webkit-slider-thumb, #npSeek:focus-visible::-webkit-slider-thumb { opacity: 1; }
+  #fpSeek::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; border-radius: 50%; margin-top: -4.5px; background: var(--pearl); box-shadow: 0 0 0 2px var(--bg); opacity: 0; transition: opacity var(--t-fast) var(--ease); }
+  #npSeek:hover::-webkit-slider-thumb, #npSeek:focus-visible::-webkit-slider-thumb, .np-progress.scrubbing #npSeek::-webkit-slider-thumb, #fpSeek:hover::-webkit-slider-thumb, #fpSeek:focus-visible::-webkit-slider-thumb, .fp-progress.scrubbing #fpSeek::-webkit-slider-thumb { opacity: 1; }
   .np-info, .np-ctl, .np-centre, .np-side, .np-vol, .nq-head, .fp-times { display: flex; align-items: center; }
   .np-info { min-width: 0; gap: 12px; }
   .np-art { position: relative; display: block; flex: none; width: 46px; height: 46px; border-radius: 6px; overflow: hidden; box-shadow: var(--frame-optical); }
@@ -709,7 +651,6 @@ export const page = `<!doctype html>
   .fp-caption h2, .fp-head h2 { margin: 4px 0; line-height: 1.15; overflow-wrap: anywhere; }
   .fp-head h2 { font-size: clamp(26px,4vw,48px); }
   .fp-caption .meta:empty { display: none; }
-  #fpSeek { width: 100%; margin: 8px 0 0; accent-color: var(--text); }
   .fp-times { justify-content: space-between; }
   #fpControls { margin: 12px 0; justify-content: center; gap: clamp(4px,1vw,16px); }
   #fpPlay { width: 54px; height: 54px; }
@@ -725,50 +666,24 @@ export const page = `<!doctype html>
   .nq-then { padding: 20px 12px 6px; color: var(--dim); font-size: 13px; }
   .nq-remove { margin-right: 4px; font-size: 18px; }
   @media (max-width: 980px) { .np-side .np-vol { display: none; } }
-  @media (min-width: 701px) { .fp-record { position: sticky; top: 82px; } }
-  @media (max-width: 700px) {
-    :root { --np-h: 64px; }
-    .np { grid-template-columns: minmax(0,1fr) auto; padding: calc(6px + var(--np-band)) 12px 4px; gap: 6px; }
-    .np .np-side, .np-times, #npPrev { display: none; }
-    .np-art { width: 44px; height: 44px; }
-    .np-ctl .np-btn { width: 44px; height: 44px; }
-    body.at-playing .top { display: none; }
-    body.at-playing main { padding: 16px 16px calc(24px + env(safe-area-inset-bottom,0px)); }
-    .fp-layout { grid-template-columns: minmax(0,1fr); gap: 16px; }
-    .fp-record { display: grid; grid-template-columns: minmax(90px,36%) minmax(0,1fr); gap: 12px; align-items: center; }
-    .fp-caption { margin: 0; }
-    .fp-caption h2 { font-size: 22px; }
-    .fp-transport { grid-column: 1 / -1; }
-    .fp-times { font-size: 12px; }
-    .fp-head { margin-top: 8px; }
-    .fp-head h2 { font-size: 22px; }
-  }
   .rows .row-item.now { background: var(--brand-soft); border-radius: var(--r-control); padding-left: 10px; padding-right: 10px; }
   .rows .row-item.now + .row-item { border-top-color: transparent; }
-  /* A row plays or opens from anywhere in it: one real button spans the row, and the row's own controls sit above it. */
   .row-item { position: relative; }
   .row-hit { position: absolute; inset: 0; z-index: 0; width: 100%; padding: 0; border: 0; border-radius: inherit; background: transparent; cursor: pointer; }
   .row-hit:hover { background: var(--raised); }
   .row-hit:active { background: var(--brand-soft); }
   .row-hit:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
   .row-item > :not(.row-hit) { position: relative; z-index: 1; pointer-events: none; }
-  .row-item a, .row-item button:not(.row-hit), .row-item .acts { pointer-events: auto; }
-  .row-item .acts > * { pointer-events: auto; }
+  .row-item a, .row-item button:not(.row-hit), .row-item .acts, .row-item .acts > * { pointer-events: auto; }
   .tile:active { box-shadow: inset 0 0 0 2px var(--ring); }
-  .rooms a:hover { color: var(--text); background: var(--raised); }
   .row-item.now .label { color: var(--ring); }
   .tag.now { color: var(--ring); background: transparent; border: 1px solid currentColor; margin-left: 8px; vertical-align: 1px; }
-  /* Light --ring (the brand violet) on the brand-soft row over the page renders at 4.49:1, below 4.5, so the light theme uses the darker violet
-     for the playing row's label, its tag, and its play button with the song title inside it. */
-  html[data-theme='light'] .row-item.now .label, html[data-theme='light'] .tag.now, html[data-theme='light'] .rows.tracks .row-item.now .track-play { color: var(--brand-hover); }
-  @media (prefers-color-scheme: light) { html[data-theme='system'] .row-item.now .label, html[data-theme='system'] .tag.now, html[data-theme='system'] .rows.tracks .row-item.now .track-play, html:not([data-theme]) .row-item.now .label, html:not([data-theme]) .tag.now, html:not([data-theme]) .rows.tracks .row-item.now .track-play { color: var(--brand-hover); } }
   .track-play { flex: none; width: 36px; height: 36px; padding: 0; border-radius: 50%; border: 1px solid transparent; background: var(--wash); color: var(--text); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
   .track-play svg { width: 14px; height: 14px; }
   .track-play:hover { border-color: var(--brand); }
   .row-item.now .track-play { background: var(--brand); border-color: var(--brand); color: var(--on-brand); }
   .pill.busy::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--brand); margin-right: 6px; vertical-align: 1px; animation: npPulse 1.2s ease-in-out infinite; }
   @keyframes npPulse { 50% { opacity: .25; } }
-  @media (prefers-reduced-motion: reduce) { .pill.busy::before { animation: none; } }
 .p-mini-controls, #pMiniRestore { display: none; }
   #playerModal.mini { inset: auto 18px 18px auto; width: min(380px, calc(100vw - 24px)); height: 248px; border-radius: 16px; background: #000; overflow: hidden;
     border: 1px solid var(--float-edge); box-shadow: 0 20px 64px rgba(0,0,0,.78); }
@@ -798,7 +713,6 @@ export const page = `<!doctype html>
     .p-ch-card { flex-basis: 120px; }
     #playerModal.mini { right: 12px; bottom: calc(12px + var(--nav-h)); }
   }
-  /* ==== Music: sleeves, the album grid, artists and track rows ==== */
   .sleeve { position: relative; flex: none; width: 64px; height: 64px; border-radius: 8px; display: flex; align-items: center; justify-content: center; overflow: hidden; color: rgba(255,255,255,.95); box-shadow: var(--frame-optical); }
   .sleeve-mono { font-weight: 800; font-size: 24px; letter-spacing: -0.03em; line-height: 1; text-shadow: 0 2px 12px rgba(0,0,0,.28); }
   .sleeve-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
@@ -814,7 +728,6 @@ export const page = `<!doctype html>
   .album-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .album-name { font-weight: 600; font-size: 14px; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .album-artist { color: var(--dim); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  /* Law 1: bare optical framing with no resting corner play badges over artwork. */
   .artist-card { display: flex; flex-direction: column; gap: 2px; min-width: 0; color: inherit; text-decoration: none; }
   .stack { position: relative; display: block; width: 100%; aspect-ratio: 1; margin-bottom: 8px; }
   .stack .sleeve { position: absolute; width: 84%; height: 84%; border-radius: var(--r-card); transition: transform var(--t-base) var(--ease); }
@@ -841,7 +754,6 @@ export const page = `<!doctype html>
   .rows.tracks .track-play.on .i-pause { display: block; }
   .rows.tracks .row-item:hover .track-play, .rows.tracks .row-item.now .track-play { color: var(--text); background: transparent; }
   .rows.tracks .row-item.now .track-play { color: var(--ring); }
-  /* A track away from its album: the name is the button, and the play sign stands quietly in front of it. */
   .rows.tracks.flat .row-item { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr) minmax(0, 1.2fr) 36px auto; gap: 12px; align-items: center; padding: 0 8px; }
   .rows.tracks .track-play.flat { width: auto; height: auto; min-height: 42px; justify-content: flex-start; gap: 10px; padding: 0; color: var(--text); font-size: 14.5px; }
   .rows.tracks .track-play.flat svg { flex: none; }
@@ -854,22 +766,12 @@ export const page = `<!doctype html>
   .track-of { color: var(--dim); font-size: 13px; text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .track-of:hover { color: var(--text); text-decoration: underline; }
   .track-dur { flex: none; min-width: 42px; text-align: right; color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
-  .track-dl { flex: none; width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; border-radius: 8px; color: var(--dim); opacity: 0; transition: opacity var(--t-fast) var(--ease); }
-  .track-dl svg { width: 18px; height: 18px; }
-  .row-item:hover .track-dl, .track-dl:focus-visible { opacity: 1; }
-  .track-dl:hover { color: var(--text); background: var(--surface); }
-  @media (hover: none) { .track-dl { opacity: 1; } }
-  @media (max-width: 640px) {
-    .album-grid { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 18px 10px; }
-    .album-open .sleeve-mono { font-size: 34px; }
-    .sleeve.xl { border-radius: var(--r-card); }
-    .sleeve.xl .sleeve-mono { font-size: 40px; }
-    .rows.tracks .row-item { gap: 8px; padding: 6px 4px; }
-    .rows.tracks.flat .row-item { grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) 36px auto; padding: 0 4px; }
-    .rows.tracks.flat .track-by { display: none; }
-  }
-  /* Home shows one line of each room: the tiles that do not fit are left out, not wrapped or cut. These rules
-     come after every grid they narrow, and name both classes, so neither order nor weight can undo them. */
+  .track-dl, .track-del { flex: none; min-width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 8px; background: transparent; color: var(--dim); opacity: 0; transition: opacity var(--t-fast) var(--ease); }
+  .track-dl { width: 32px; }
+  .track-del { padding: 0 6px; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .track-dl svg, .track-del svg { width: 18px; height: 18px; }
+  .row-item:hover .track-dl, .track-dl:focus-visible, .row-item:hover .track-del, .track-del:focus-visible, .track-del.armed { opacity: 1; }
+  .track-dl:hover, .track-del:hover { color: var(--text); background: var(--surface); }
   .grid.row-grid, .album-grid.row-grid { grid-template-columns: repeat(7, minmax(0, 1fr)); }
   .row-grid > :nth-child(n+8) { display: none; }
   .wide-grid.row-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
@@ -890,15 +792,6 @@ export const page = `<!doctype html>
     .wide-grid.row-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .wide-grid.row-grid > :nth-child(n+3) { display: none; }
   }
-  /* Narrow: the row scrolls sideways instead, and every tile of it stays. */
-  @media (max-width: 640px) {
-    .home-row { margin-bottom: 28px; }
-    .grid.row-grid, .album-grid.row-grid, .wide-grid.row-grid { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 132px; margin: 0 -16px; padding: 0 16px; scroll-padding-left: 16px; overflow-x: auto; scrollbar-width: none; scroll-snap-type: x proximity; }
-    .wide-grid.row-grid { grid-auto-columns: 220px; }
-    .row-grid::-webkit-scrollbar { display: none; }
-    .row-grid > :nth-child(n) { display: flex; scroll-snap-align: start; }
-  }
-  /* ==== Sources: Soulseek and YouTube search, save and progress ==== */
   .slsk-port { margin-top: 12px; font-size: 13px; color: var(--dim); line-height: 1.45; overflow-wrap: anywhere; }
   .slsk-port.alert { background: var(--raised); border-left: 4px solid var(--warn); border-radius: 8px; padding: 10px 12px; color: var(--text); }
   .slsk-port code { font-size: 12.5px; background: var(--surface); padding: 1px 5px; border-radius: 4px; }
@@ -924,7 +817,6 @@ export const page = `<!doctype html>
   .slsk-wait { display: flex; gap: 10px; align-items: center; color: var(--dim); font-size: 14px; padding: 18px 0; }
   .slsk-spin { width: 16px; height: 16px; flex: none; border: 2px solid var(--wash-hover); border-top-color: var(--brand); border-radius: 50%; animation: slskSpin .8s linear infinite; }
   @keyframes slskSpin { to { transform: rotate(360deg); } }
-  @media (prefers-reduced-motion: reduce) { .slsk-spin { animation-duration: 3s; } }
   .item.slsk-folder { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; }
   .item.slsk-folder.focus { border-color: var(--brand); }
   .slsk-row { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
@@ -935,13 +827,6 @@ export const page = `<!doctype html>
   .slsk-file input { width: 18px; height: 18px; flex: none; margin: 0; accent-color: var(--brand); }
   .slsk-file .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   .slsk-file .meta { margin: 0; flex: none; max-width: 48%; }
-  @media (max-width: 640px) {
-    .slsk-file { flex-wrap: wrap; }
-    .slsk-file .meta { max-width: none; flex-basis: 100%; padding-left: 28px; }
-    .slsk-tools select { width: 100%; }
-    .src-jobs .item.job { flex-wrap: wrap; }
-    .src-jobs .item.job .acts { width: 100%; justify-content: flex-start; }
-  }
   .src-in { display: flex; gap: 6px 10px; align-items: center; flex-wrap: wrap; }
   .src-in .chips { margin-top: 0; }
   .chip .st { font-weight: 500; opacity: .85; }
@@ -986,11 +871,10 @@ export const page = `<!doctype html>
   .yt-save { padding: 22px; }
   .yt-save h3 { font-size: 20px; margin: 0 96px 4px 0; }
   .yt-save h3:focus { outline: none; }
-  #ytSaveNote { margin: 12px 0 0; }
+  #ytSaveNote { margin: 12px 0 16px; }
   #ytSaveNote div + div { margin-top: 4px; }
   #ytSaveHint { display: block; margin: -6px 0 14px; }
   #ytSaveSub { margin-bottom: 16px; }
-  #ytSaveNote { margin-bottom: 16px; }
   .yt-tracks { border: 0; padding: 0; margin: 0 0 6px; min-width: 0; }
   .yt-tracks legend { font-weight: 600; font-size: 14px; padding: 0; margin-bottom: 8px; }
   .yt-tracks ol { list-style: none; margin: 0 0 8px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
@@ -1002,7 +886,6 @@ export const page = `<!doctype html>
   .ic-btn { width: 32px; height: 32px; padding: 0; border-radius: 8px; border: 1px solid transparent; background: var(--wash); color: var(--text); font: inherit; font-size: 14px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
   .ic-btn[aria-disabled='true'] { opacity: .4; cursor: default; }
   .yt-tracks .yt-dup { flex-basis: 100%; margin-left: 30px; display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; font-size: 13px; color: var(--dim); }
-  .yt-tracks .yt-dup[hidden] { display: none; }
   .yt-dup label { display: inline-flex; gap: 6px; align-items: center; color: var(--text); cursor: pointer; }
   .why summary { cursor: pointer; width: max-content; max-width: 100%; }
   .why > div { margin-top: 4px; overflow-wrap: anywhere; }
@@ -1019,47 +902,15 @@ export const page = `<!doctype html>
   .bar-track.indef > div { width: 30%; animation: srcSlide 1.4s ease-in-out infinite; }
   @keyframes srcSheen { from { background-position: 100% 0; } to { background-position: -100% 0; } }
   @keyframes srcSlide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
-  @media (prefers-reduced-motion: reduce) {
-    .bar-steps > i.now { animation: none; background: var(--dim); }
-    .bar-track.indef > div { animation: none; width: 100%; background: var(--dim); }
-  }
-  @media (pointer: coarse) {
-    .chip { min-height: 44px; }
-    .ic-btn { width: 44px; height: 44px; }
-    .src-summary a { min-height: 44px; }
-  }
-  @media (max-width: 640px) {
-    .yt-pick .btn { flex: 1; }
-    .yt-pick .grow { flex-basis: 100%; }
-    .yt-save { padding: 18px 16px; }
-    .yt-save-acts { margin: 12px -16px -18px; padding: 12px 16px 18px; }
-    .yt-tracks li > input { flex-basis: calc(100% - 30px); }
-    .yt-tracks .dur { margin-left: 30px; }
-    .yt-tracks .mv { margin-left: auto; }
-  }
-  /* ==== end Sources ==== */
-  /* ==== Delete (DeleteAndSingleMirror) ==== */
-  .track-del { flex: none; min-width: 32px; height: 32px; padding: 0 6px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 8px; background: transparent; color: var(--dim); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; opacity: 0; transition: opacity var(--t-fast) var(--ease); }
-  .track-del svg { width: 18px; height: 18px; }
-  .row-item:hover .track-del, .track-del:focus-visible, .track-del.armed { opacity: 1; }
-  .track-del:hover { color: var(--text); background: var(--surface); }
-  @media (hover: none) { .track-del { opacity: 1; } }
+  @media (pointer: coarse) { .chip, .src-summary a { min-height: 44px; } .ic-btn { width: 44px; height: 44px; } }
   .btn.armed, .track-del.armed { color: var(--bad); border-color: var(--bad); }
   .del-ask { align-self: center; color: var(--bad); overflow-wrap: anywhere; }
   .slsk-file > label { display: flex; gap: 10px; align-items: center; flex: 1 1 auto; min-width: 0; cursor: pointer; }
   .slsk-file .slsk-one { flex: none; min-height: 32px; padding: 0 10px; font-size: 13px; }
-  @media (max-width: 640px) { .slsk-file .meta { order: 2; } }
-  /* ==== end Delete ==== */
-  /* ==== Sketch sync: Home quick-start cards, geometric posters, Watch views, Tracks table, Network ==== */
   .view-head { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 18px; margin-bottom: 20px; }
   .view-head h2.view-title { margin: 0; font-size: 32px; line-height: 1.08; letter-spacing: -.025em; font-weight: 800; }
   .view-head .view-end { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-  .poster.gen { position: relative; display: flex; flex-direction: column; align-items: flex-start; justify-content: space-between; aspect-ratio: 2 / 3; width: 100%; height: auto; padding: 14px 15px; border-radius: 10px; overflow: hidden; isolation: isolate; color: #f4f5f7; container-type: inline-size; text-align: left; font-size: inherit; background: linear-gradient(165deg, hsl(var(--h, 258) 20% 18%), hsl(var(--h, 258) 18% 9%)); }
-  .poster.gen::before { display: none; }
-  .poster.gen.v0::before { inset: -18% -42% 44% 22%; border-radius: 50%; background: hsl(calc(var(--h, 258) + 170) 78% 62% / .62); }
-  .poster.gen.v1::before { inset: 0; background: repeating-linear-gradient(118deg, transparent 0 16px, hsl(0 0% 100% / .09) 16px 18px); }
-  .poster.gen.v2::before { left: -30%; right: -30%; top: 26%; height: 34%; transform: rotate(-16deg); background: hsl(calc(var(--h, 258) + 140) 78% 56% / .62); }
-  .poster.gen.v3::before { right: -22%; top: -12%; width: 92%; aspect-ratio: 1; border: 16px solid hsl(calc(var(--h, 258) + 200) 82% 72% / .5); border-radius: 50%; }
+  .poster.gen { position: relative; display: flex; flex-direction: column; align-items: flex-start; justify-content: space-between; aspect-ratio: 2 / 3; width: 100%; height: auto; padding: 14px 15px; border-radius: 10px; overflow: hidden; isolation: isolate; color: #f4f5f7; container-type: inline-size; text-align: left; font-size: inherit; background: linear-gradient(165deg, hsl(var(--h, 258) 20% 18%), hsl(var(--h, 258) 18% 9%)); box-shadow: var(--frame-optical); }
   .poster.gen.wide { aspect-ratio: 16 / 9; padding: 12px 14px; }
   .poster.gen.thumb { width: 48px; height: 72px; padding: 4px; border-radius: 8px; }
   .poster.gen.thumb .poster-kind { display: none; }
@@ -1075,8 +926,6 @@ export const page = `<!doctype html>
   .home-hero, .watch-hero, .tonight-card { position: relative; overflow: hidden; isolation: isolate; display: flex; flex-direction: column; justify-content: flex-end; gap: 10px; min-height: 256px; padding: 26px 28px; border-radius: 18px; color: #fff; background: linear-gradient(135deg, #15171e 0%, #090a0e 100%); }
   .watch-hero { min-height: 316px; margin-bottom: 22px; }
   .tonight-card { min-height: 240px; padding: 22px 24px; border-radius: 16px; }
-  .home-hero::before, .watch-hero::before, .tonight-card::before { display: none; }
-  /* ==== Velvet Cinema Stage & Horizontal Curated Discovery Rails ==== */
   .cinema-stage { position: relative; overflow: hidden; isolation: isolate; min-height: 390px; padding: 36px 38px 32px; margin: 0 0 32px; border-radius: 20px; background: #090a0e; color: #f4f5f7; display: flex; flex-direction: column; justify-content: flex-end; gap: 10px; }
   .cinema-stage-bg { position: absolute; inset: 0; z-index: -2; width: 100%; height: 100%; object-fit: cover; object-position: center 22%; transition: opacity .35s var(--ease); }
   .cinema-stage::after { content: ''; position: absolute; inset: 0; z-index: -1; pointer-events: none; background: linear-gradient(90deg, rgba(6,7,10,.94) 0%, rgba(6,7,10,.72) 32%, rgba(6,7,10,.18) 62%, transparent 82%), linear-gradient(180deg, rgba(6,7,10,.35) 0%, transparent 22%, rgba(6,7,10,.25) 55%, rgba(6,7,10,.92) 86%, #06070a 100%); }
@@ -1133,12 +982,6 @@ export const page = `<!doctype html>
   .similar-footer { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 24px 0 12px; }
   .similar-status { color: var(--dim); font-size: 13.5px; font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 10px; }
   .similar-sentinel { width: 100%; height: 2px; pointer-events: none; }
-  @media (max-width: 700px) {
-    .cinema-stage { min-height: 290px; padding: 22px 20px 20px; border-radius: 16px; }
-    .cinema-card, .cinema-skel, .page-similar .cat-similar .cinema-card, .page-similar .cat-similar .cinema-skel { flex: 0 0 124px; width: 124px; min-width: 124px; max-width: 124px; }
-    .similar-grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 16px 12px; }
-  }
-  .home-hero.music::before { display: none; }
   .home-hero::after, .watch-hero::after, .tonight-card::after { content: ''; position: absolute; z-index: -1; inset: 0; pointer-events: none; background: var(--hero-lip), linear-gradient(90deg, rgba(6,7,10,.92) 0%, rgba(6,7,10,.84) 36%, rgba(6,7,10,.46) 62%, transparent 86%), linear-gradient(180deg, rgba(6,7,10,0) 0%, rgba(6,7,10,.02) 12%, rgba(6,7,10,.12) 28%, rgba(6,7,10,.58) 58%, rgba(6,7,10,.86) 82%, var(--hero-end) 100%); }
   .hero-backdrop { position: absolute; z-index: -2; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
   .hero-logo { max-width: min(320px, 72%); max-height: 76px; width: auto; height: auto; object-fit: contain; object-position: left bottom; filter: drop-shadow(0 2px 10px rgba(0,0,0,.85)); display: block; }
@@ -1160,8 +1003,6 @@ export const page = `<!doctype html>
   .home-hero .btn.primary, .watch-hero .btn.primary, .tonight-card .btn.primary { background: var(--pearl); color: var(--pearl-ink); border-color: transparent; }
   .home-hero .btn.primary:hover:not(:disabled), .watch-hero .btn.primary:hover:not(:disabled), .tonight-card .btn.primary:hover:not(:disabled) { background: #fff; }
   .btn .h-ic { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
-  .home-collage { position: absolute; z-index: -1; right: 18px; top: 18px; display: grid; grid-template-columns: repeat(2, 84px); gap: 8px; transform: rotate(6deg); opacity: .95; pointer-events: none; }
-  .home-collage .sleeve, .home-collage img { width: 84px; height: 84px; border-radius: 10px; object-fit: cover; box-shadow: 0 8px 22px rgb(0 0 0 / .42); }
   .top-acts { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .top-acts .btn { min-height: 42px; padding: 0 18px; border-radius: 12px; }
   .listen-row { display: flex; align-items: center; gap: 14px; margin-bottom: 20px; }
@@ -1192,40 +1033,6 @@ export const page = `<!doctype html>
   .t-cell a:hover { color: var(--text); text-decoration: underline; }
   .t-sort-pick { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
   .t-sort-pick select { max-width: 240px; }
-  .tonight-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 24px; }
-  .az-bar { display: flex; flex-wrap: wrap; gap: 4px; margin: 18px 0 12px; }
-  .az-bar button { min-width: 36px; min-height: 36px; padding: 0 8px; border: 1px solid transparent; border-radius: 10px; background: transparent; color: var(--dim); font: inherit; font-size: 13.5px; font-weight: 700; cursor: pointer; }
-  .az-bar button:hover { background: var(--raised); color: var(--text); }
-  .az-letter { margin: 16px 0 4px; padding: 0 8px; font-size: 13px; font-weight: 800; color: var(--dim); letter-spacing: .05em; }
-  .az-list { columns: 3 260px; column-gap: 24px; }
-  .az-row { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 4px 8px; border-radius: 10px; break-inside: avoid; color: var(--text); text-decoration: none; }
-  .az-row:hover { background: var(--raised); }
-  .az-swatch { width: 10px; height: 26px; border-radius: 4px; flex: none; background: hsl(var(--h, 258) 60% 48%); }
-  .shelf-row { margin-bottom: 26px; }
-  .shelf-row h2 { margin: 0 0 10px; font-size: 18px; }
-  .shelf-wrap { overflow-x: auto; padding: 14px 14px 12px; border-bottom: 10px solid color-mix(in srgb, var(--text) 13%, var(--bg)); border-radius: 0 0 6px 6px; box-shadow: 0 16px 22px -14px rgb(0 0 0 / .55); }
-  .spine-shelf { display: flex; align-items: flex-end; gap: 5px; min-height: 224px; }
-  .spine { position: relative; flex: none; width: var(--w, 40px); height: calc(196px + var(--tall, 0) * 1px); padding: 10px 4px 8px; border: 0; border-radius: 5px 5px 2px 2px; background: linear-gradient(90deg, hsl(var(--h, 258) 52% 24%), hsl(var(--h, 258) 60% 42%) 22%, hsl(var(--h, 258) 58% 34%) 78%, hsl(var(--h, 258) 50% 20%)); box-shadow: var(--frame-optical); color: #fff; display: flex; flex-direction: column; align-items: center; justify-content: space-between; cursor: pointer; transition: transform var(--t-fast) var(--ease); transform-origin: 50% 100%; }
-  .spine:hover, .spine:focus-visible { transform: translateY(-12px); }
-  .spine.mark::after { content: ''; position: absolute; top: 0; right: 5px; width: 8px; height: 20px; background: var(--brand-hover); clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%); }
-  .spine-top { font-size: 10px; font-weight: 800; opacity: .85; }
-  .spine-name { writing-mode: vertical-rl; font-size: 13px; font-weight: 800; letter-spacing: .02em; text-transform: uppercase; max-height: 148px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .spine-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 2px rgb(0 0 0 / .35); }
-  .spine-dot.away { background: transparent; box-shadow: inset 0 0 0 2px rgb(255 255 255 / .65); }
-  .cover-card { display: grid; grid-template-columns: 140px minmax(0, 1fr); gap: 18px; align-items: start; margin-top: 10px; }
-  .onnow-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 20px; }
-  .guide { overflow-x: auto; border-radius: var(--r-panel); background: var(--card-fill); box-shadow: var(--elevation-card, none); }
-  .guide-in { position: relative; width: max-content; min-width: 100%; padding-bottom: 6px; }
-  .guide-times, .guide-row { display: flex; align-items: stretch; }
-  .guide-times { border-bottom: 1px solid var(--divider); color: var(--dim); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; padding: 8px 0; }
-  .guide-row { border-bottom: 1px solid var(--divider); height: 64px; }
-  .guide-row:last-child { border-bottom: 0; }
-  .guide-ch { position: sticky; left: 0; z-index: 2; flex: none; width: 112px; padding: 6px 12px; background: var(--raised); display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; }
-  .guide-block { flex: none; margin: 6px 2px; padding: 0 10px; border: 0; border-radius: 10px; background: linear-gradient(120deg, hsl(var(--h, 258) 52% 32%), hsl(calc(var(--h, 258) + 40) 56% 20%)); color: #fff; text-align: left; cursor: pointer; display: flex; flex-direction: column; justify-content: center; gap: 2px; overflow: hidden; }
-  .guide-block.now { box-shadow: inset 0 0 0 2px #fff; }
-  .guide-block strong, .guide-block small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .guide-block small { opacity: .82; font-size: 11px; }
-  .guide-now { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--bad); pointer-events: none; z-index: 3; }
   .net-wrap { margin-bottom: 24px; }
   .net-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
   .net-head h2 { margin: 0; font-size: 32px; line-height: 1.08; letter-spacing: -.025em; font-weight: 800; }
@@ -1295,36 +1102,17 @@ export const page = `<!doctype html>
   .net-route { display: grid; grid-template-columns: 14px minmax(0, 1fr) auto auto; align-items: center; gap: 4px 12px; min-height: 30px; font-size: 14px; font-variant-numeric: tabular-nums; }
   .net-route.off { color: var(--dim); opacity: .75; }
   .net-route .rate { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
-  @media (prefers-reduced-motion: reduce) { .net-flow path.dash { animation: none; } }
   @media (max-width: 1100px) { .net-grid { grid-template-columns: 1fr; } }
+  @media (max-width: 900px) { .home-pair { grid-template-columns: 1fr; } }
   @media (max-width: 820px) {
     .p2p-kpis, .p2p-mid { grid-template-columns: 1fr; }
     .p2p-band { grid-template-columns: 10px minmax(0, 1fr) auto; }
     .p2p-band-bar, .p2p-band-bytes { display: none; }
     .p2p-band-rate { grid-column: 2 / -1; text-align: left; }
   }
-  @media (max-width: 900px) { .home-pair, .tonight-grid, .onnow-grid { grid-template-columns: 1fr; } .az-list { columns: 1; } }
-  @media (max-width: 700px) {
-    .home-hero, .watch-hero { padding: 20px; min-height: 200px; border-radius: 18px; }
-    .home-hero::after, .watch-hero::after, .tonight-card::after { background: var(--hero-lip), linear-gradient(90deg, rgba(6,7,10,.82) 0%, rgba(6,7,10,.64) 60%, rgba(6,7,10,.44) 100%), linear-gradient(180deg, rgba(6,7,10,.56) 0%, rgba(6,7,10,.64) 38%, rgba(6,7,10,.78) 68%, rgba(6,7,10,.90) 86%, var(--hero-end) 100%); }
-    .home-collage { grid-template-columns: repeat(2, 58px); gap: 6px; right: 12px; top: 12px; }
-    .home-collage .sleeve, .home-collage img { width: 58px; height: 58px; }
-    .tracks-thead { display: none; }
-    .tracks-trow { grid-template-columns: minmax(0, 1fr) 36px 44px; padding: 6px 10px; }
-    .tracks-trow .c-hide-sm { display: none; }
-    .cover-card { grid-template-columns: 1fr; }
-  }
-  /* ==== end Sketch sync ==== */
-  /* ==== Socratic Craft: Optical Frame (Law 1), Liked Songs & Hearts, Calm Provenance, The Porch, Signal-Weave Scrubber ==== */
-  :root { --frame-optical: inset 0 0 0 1px var(--art-edge); }
-  /* Artwork edge: a 1px var(--art-edge) ring drawn above full-bleed artwork images, in dark and light. */
-  .sleeve::after, .wide-art::after, .np-art::after, .fp-art::after, .porch-art::after, .liked-pin-art::after {
-    content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: 2; box-shadow: var(--frame-optical);
-  }
+  .sleeve::after, .wide-art::after, .np-art::after, .fp-art::after, .porch-art::after, .liked-pin-art::after { content: ''; position: absolute; inset: 0; border-radius: inherit; pointer-events: none; z-index: 2; box-shadow: var(--frame-optical); }
   img.poster { outline: 1px solid var(--art-edge); outline-offset: -1px; }
-  .poster.gen { box-shadow: var(--frame-optical); }
   .title-page .page-art .poster { box-shadow: var(--frame-optical); }
-  /* 1-tap tactile Heart button everywhere */
   .heart-btn { flex: none; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--dim); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease), background var(--t-fast) var(--ease), opacity var(--t-fast) var(--ease); }
   .heart-btn svg { width: 18px; height: 18px; display: block; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; transition: transform var(--t-fast) var(--ease), fill var(--t-fast) var(--ease), stroke var(--t-fast) var(--ease); }
   .heart-btn:hover { color: var(--text); background: color-mix(in srgb, var(--text) 8%, transparent); }
@@ -1333,22 +1121,15 @@ export const page = `<!doctype html>
   .heart-btn[aria-pressed='true'] svg { fill: var(--brand); stroke: var(--brand); }
   .heart-btn.pop svg { animation: heartPop 220ms var(--ease); }
   @keyframes heartPop { 0% { transform: scale(1); } 45% { transform: scale(1.28); } 100% { transform: scale(1); } }
-  @media (prefers-reduced-motion: reduce) { .heart-btn.pop svg { animation: none; } }
   .rows.tracks .heart-btn, .tracks-trow .heart-btn { opacity: .55; }
   .rows.tracks .row-item:hover .heart-btn, .tracks-trow:hover .heart-btn, .heart-btn:focus-visible, .heart-btn[aria-pressed='true'] { opacity: 1; }
-  @media (hover: none) { .rows.tracks .heart-btn, .tracks-trow .heart-btn { opacity: 1; } }
   .np-info .heart-btn { width: 36px; height: 36px; margin-left: 2px; }
   .fp-title-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
   .fp-title-row h2 { flex: 1; min-width: 0; }
   .fp-title-row .heart-btn { width: 40px; height: 40px; margin-top: 2px; }
-  /* Non-blocking Undo toast */
   #toast.has-act { display: inline-flex; align-items: center; gap: 12px; }
-  /* The toast inverts the theme (its background is var(--text)), so its action needs a violet that reads on that background. */
   .toast-act { border: 0; background: transparent; color: #6d28d9; font: inherit; font-weight: 700; padding: 2px 6px; border-radius: 6px; cursor: pointer; }
-  html[data-theme='light'] .toast-act { color: #c4b5fd; }
-  @media (prefers-color-scheme: light) { html[data-theme='system'] .toast-act, html:not([data-theme]) .toast-act { color: #c4b5fd; } }
   .toast-act:hover { text-decoration: underline; }
-  /* Pinned Liked Songs tile on Home */
   .home-pinned { margin-bottom: 32px; }
   .liked-pin { display: flex; align-items: center; gap: 14px; max-width: 440px; padding: 10px 14px 10px 10px; border-radius: var(--r-card); background: var(--card-fill); box-shadow: var(--elevation-card, none); transition: background var(--t-fast) var(--ease); }
   .liked-pin:hover { background: var(--card-step); }
@@ -1362,7 +1143,6 @@ export const page = `<!doctype html>
   .liked-pin-play:hover { background: #fff; }
   .liked-pin-play:active { transform: scale(.94); }
   .liked-pin-play svg { width: 16px; height: 16px; fill: currentColor; }
-  /* Calm Provenance Truth Line & 3-row disclosure panel (Wave 1 #1) */
   .prov-wrap { margin: 2px 0 6px; }
   .prov-trigger { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 4px 0; border: 0; background: transparent; color: var(--dim); font: inherit; font-size: 12.5px; font-weight: 500; font-variant-numeric: tabular-nums; cursor: pointer; text-align: left; transition: color var(--t-fast) var(--ease); }
   .prov-trigger:hover { color: var(--text); }
@@ -1372,7 +1152,6 @@ export const page = `<!doctype html>
   .prov-row { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; font-size: 12.5px; line-height: 1.4; }
   .prov-row .pk { color: var(--dim); flex: none; }
   .prov-row .pv { color: var(--text); font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-  /* The Porch: From people you follow (Wave 2 #4) */
   .home-porch { margin-bottom: 36px; }
   .porch-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 14px; }
   .porch-slot { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border-radius: var(--r-card); background: var(--card-fill); box-shadow: var(--elevation-card, none); color: inherit; text-decoration: none; min-width: 0; transition: background var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
@@ -1389,63 +1168,136 @@ export const page = `<!doctype html>
   .porch-art > img.poster, .porch-art > .poster.gen { width: 56px; height: 84px; border-radius: 6px; padding: 6px; }
   .porch-art > .wide-art { width: 96px; height: 54px; border-radius: 6px; }
   .porch-art > .sleeve::after, .porch-art > .wide-art::after { display: none; }
-  @media (max-width: 640px) {
-    .porch-grid { grid-template-columns: 1fr; gap: 10px; }
-  }
-  /* Signal-Weave Scrubber & Floating Time Loupe (Wave 1 #2) */
-  .np-progress { --played: 0; --buffered: 0; }
-  /* The buffered part must differ from the unbuffered --line rail by 3:1 (non-text): 3.37:1 dark, 3.38:1 light. */
   .np-progress .scrub-buf, .fp-progress .scrub-buf { position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: rgba(234, 230, 221, 0.42); transform: scaleX(var(--buffered, 0)); transform-origin: left; border-radius: 2px; }
-  html[data-theme='light'] .np-progress .scrub-buf, html[data-theme='light'] .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.5); }
-  @media (prefers-color-scheme: light) { html[data-theme='system'] .np-progress .scrub-buf, html[data-theme='system'] .fp-progress .scrub-buf, html:not([data-theme]) .np-progress .scrub-buf, html:not([data-theme]) .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.5); } }
-  .fp-progress { position: relative; height: 44px; display: flex; align-items: center; margin: 4px 0 -8px; --played: 0; --buffered: 0; }
-  .fp-progress::before, .fp-progress::after { content: ''; position: absolute; left: 0; right: 0; top: 21px; height: 3px; pointer-events: none; background: var(--line); border-radius: 2px; }
-  .fp-progress::after { background: var(--brand); transform: scaleX(var(--played, 0)); transform-origin: left; }
-  #fpSeek { position: relative; z-index: 1; appearance: none; width: 100%; height: 44px; margin: 0; padding: 0; background: transparent; cursor: pointer; accent-color: var(--brand); touch-action: none; }
-  #npSeek { touch-action: none; }
-  #fpSeek::-webkit-slider-runnable-track { height: 3px; background: transparent; }
-  #fpSeek::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; border-radius: 50%; margin-top: -4.5px; background: var(--pearl); box-shadow: 0 0 0 2px var(--bg); opacity: 0; transition: opacity var(--t-fast) var(--ease); }
-  #fpSeek:hover::-webkit-slider-thumb, #fpSeek:focus-visible::-webkit-slider-thumb, .fp-progress.scrubbing #fpSeek::-webkit-slider-thumb { opacity: 1; }
-  .np-progress.scrubbing #npSeek::-webkit-slider-thumb { opacity: 1; }
   .scrub-loupe { position: absolute; bottom: calc(100% + 4px); left: var(--loupe-x, 50%); transform: translateX(-50%); z-index: 40; padding: 5px 10px; border-radius: var(--r-pill); background: var(--pearl); color: var(--pearl-ink); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: .01em; white-space: nowrap; pointer-events: none; box-shadow: 0 6px 18px rgba(0,0,0,.38); }
   .scrub-loupe.fine { background: var(--brand); color: var(--on-brand); }
-  /* Overcast Seek-Undo pill & explicit dock close */
   .seek-undo { position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); z-index: 42; min-height: 32px; padding: 0 13px; border-radius: var(--r-pill); border: 1px solid var(--float-edge); background: var(--raised); color: var(--text); font: inherit; font-size: 12.5px; font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,.42); transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease), transform var(--t-fast) var(--ease); }
   .seek-undo:hover { background: var(--pearl); color: var(--pearl-ink); border-color: transparent; }
   .seek-undo:active { transform: translateX(-50%) scale(.96); }
   .np-btn.np-close { font-size: 20px; line-height: 1; color: var(--dim); }
   .np-btn.np-close:hover:not(:disabled) { color: var(--text); }
-  /* Cinema Title Detail backdrop (12-stop cubic scrim), ClearLogo & series spoiler blur */
   .page.title-page.has-backdrop { position: relative; isolation: isolate; padding-top: clamp(92px, 12vw, 156px); }
   .cinema-hero { position: absolute; inset: 0 0 auto; height: clamp(260px, 34vw, 420px); border-radius: var(--r-panel); overflow: hidden; z-index: -1; pointer-events: none; background: var(--surface); }
   .cinema-backdrop { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: center 22%; }
-  .cinema-scrim { position: absolute; inset: 0; background:
-    linear-gradient(90deg, color-mix(in srgb, var(--bg) 52%, transparent), transparent 22%, transparent 78%, color-mix(in srgb, var(--bg) 52%, transparent)),
-    linear-gradient(180deg,
-      color-mix(in srgb, var(--bg) 10%, transparent) 0%,
-      color-mix(in srgb, var(--bg) 12%, transparent) 9%,
-      color-mix(in srgb, var(--bg) 16%, transparent) 18%,
-      color-mix(in srgb, var(--bg) 23%, transparent) 27%,
-      color-mix(in srgb, var(--bg) 32%, transparent) 36%,
-      color-mix(in srgb, var(--bg) 43%, transparent) 45%,
-      color-mix(in srgb, var(--bg) 56%, transparent) 54%,
-      color-mix(in srgb, var(--bg) 69%, transparent) 63%,
-      color-mix(in srgb, var(--bg) 81%, transparent) 72%,
-      color-mix(in srgb, var(--bg) 91%, transparent) 81%,
-      color-mix(in srgb, var(--bg) 97%, transparent) 91%,
-      var(--bg) 100%); }
+  .cinema-scrim { position: absolute; inset: 0; background: linear-gradient(90deg, color-mix(in srgb, var(--bg) 52%, transparent), transparent 22%, transparent 78%, color-mix(in srgb, var(--bg) 52%, transparent)), linear-gradient(180deg, color-mix(in srgb, var(--bg) 10%, transparent) 0%, color-mix(in srgb, var(--bg) 12%, transparent) 9%, color-mix(in srgb, var(--bg) 16%, transparent) 18%, color-mix(in srgb, var(--bg) 23%, transparent) 27%, color-mix(in srgb, var(--bg) 32%, transparent) 36%, color-mix(in srgb, var(--bg) 43%, transparent) 45%, color-mix(in srgb, var(--bg) 56%, transparent) 54%, color-mix(in srgb, var(--bg) 69%, transparent) 63%, color-mix(in srgb, var(--bg) 81%, transparent) 72%, color-mix(in srgb, var(--bg) 91%, transparent) 81%, color-mix(in srgb, var(--bg) 97%, transparent) 91%, var(--bg) 100%); }
   .detail-title-wrap { margin-bottom: 6px; }
   .detail-logo { max-width: min(340px, 85%); max-height: 82px; width: auto; height: auto; object-fit: contain; object-position: left bottom; display: block; margin: 2px 0 6px; filter: drop-shadow(0 2px 10px rgba(0,0,0,.55)); }
   .sec-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 26px 0 8px; }
   .page-body > .sec-bar:first-child { margin-top: 0; }
   .sec-bar .sec-head { margin: 0; }
   .spoiler-row .ep-name, .spoiler-row .meta, .spoiler-row .ep-still { filter: blur(6px); transition: filter var(--t-base) var(--ease); }
-  .spoiler-row:hover .ep-name, .spoiler-row:hover .meta, .spoiler-row:hover .ep-still,
-  .spoiler-row:focus-within .ep-name, .spoiler-row:focus-within .meta, .spoiler-row:focus-within .ep-still,
-  .spoiler-row.revealed .ep-name, .spoiler-row.revealed .meta, .spoiler-row.revealed .ep-still { filter: none; }
+  .spoiler-row:hover .ep-name, .spoiler-row:hover .meta, .spoiler-row:hover .ep-still, .spoiler-row:focus-within .ep-name, .spoiler-row:focus-within .meta, .spoiler-row:focus-within .ep-still, .spoiler-row.revealed .ep-name, .spoiler-row.revealed .meta, .spoiler-row.revealed .ep-still { filter: none; }
+  html[data-theme='light'] .row-item.now .label, html[data-theme='light'] .tag.now, html[data-theme='light'] .rows.tracks .row-item.now .track-play { color: var(--brand-hover); }
+  html[data-theme='light'] .toast-act { color: #c4b5fd; }
+  html[data-theme='light'] .np-progress .scrub-buf, html[data-theme='light'] .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.5); }
+  @media (prefers-color-scheme: light) {
+    html[data-theme='system'] .row-item.now .label, html[data-theme='system'] .tag.now, html[data-theme='system'] .rows.tracks .row-item.now .track-play, html:not([data-theme]) .row-item.now .label, html:not([data-theme]) .tag.now, html:not([data-theme]) .rows.tracks .row-item.now .track-play { color: var(--brand-hover); }
+    html[data-theme='system'] .toast-act, html:not([data-theme]) .toast-act { color: #c4b5fd; }
+    html[data-theme='system'] .np-progress .scrub-buf, html[data-theme='system'] .fp-progress .scrub-buf, html:not([data-theme]) .np-progress .scrub-buf, html:not([data-theme]) .fp-progress .scrub-buf { background: rgba(13, 16, 22, 0.5); }
+  }
+  @media (hover: none) { .track-dl, .track-del, .rows.tracks .heart-btn, .tracks-trow .heart-btn { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) {
+    .pill.busy::before, .net-flow path.dash, .heart-btn.pop svg { animation: none; }
+    .slsk-spin { animation-duration: 3s; }
+    .bar-steps > i.now { animation: none; background: var(--dim); }
+    .bar-track.indef > div { animation: none; width: 100%; background: var(--dim); }
+  }
   @media (max-width: 700px) {
+    :root { --nav-h: calc(56px + env(safe-area-inset-bottom, 0px)); --np-h: 64px; }
+    .bar .btn, .bar .add-link, .bar .icon-btn, .bar .brand, .bar .more-btn, .bar .net-pill, .btn, .chip, select, input:not([type='checkbox'], [type='radio'], [type='range'], [type='hidden']), .seg-btn, .track-play, .np-art, .np-btn, .track-del, .ic-btn, .person, .album-open, .row-all, .page-by, .track-of { min-height: 44px; }
+    .bar .add-link, .bar .icon-btn, .bar .brand, .np-art, .np-btn, .track-play, .track-del, .ic-btn, .btn.dots { min-width: 44px; }
+    .np-title, #detail .page-head a, #detail .track-by a, .track-of { display: inline-flex; align-items: center; min-height: 44px; }
+    .bar { padding: 0 8px 0 10px; min-height: 56px; gap: 4px; }
+    .bar .brand { justify-content: center; }
+    .bar .net-pill { height: 40px; padding: 0 8px; gap: 5px; font-size: 12px; }
+    .bar .more-btn { padding: 0 8px; font-size: 13px; }
+    .brand-name { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    .place-name { position: static; width: auto; height: auto; clip: auto; flex: 1 1 0; min-width: 0; font-size: 17px; overflow: hidden; text-overflow: ellipsis; }
+    .find-box { display: none; max-width: none; margin: 0; }
+    body.at-search .find-box { display: block; order: 0; flex: 1 1 0; margin: 0; }
+    body.at-search .bar { flex-wrap: wrap; padding-top: 6px; padding-bottom: 6px; }
+    body.at-search .bar-right { display: contents; }
+    body.at-search .pills { order: 10; flex: 0 0 100%; justify-content: center; overflow-x: visible; }
+    body.at-search .pills:empty, body.at-search .place-name, body.at-search .add-link, body.at-search #tvBtn, body.at-search #settingsBtn, body.at-search #netPill { display: none; }
+    .rooms { position: fixed; left: 0; right: 0; bottom: 0; z-index: 29; margin: 0; gap: 0; align-items: stretch; padding-bottom: env(safe-area-inset-bottom, 0px); background: var(--bg); border-top: 1px solid var(--float-edge); }
+    .rooms a { flex: 1; min-height: 56px; padding: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; font-size: 11px; line-height: 14px; }
+    .rooms a[aria-current='page']::after { display: none; }
+    .rooms .ti { display: block; width: 22px; height: 22px; }
+    dialog.menu { left: 0; right: 0; top: auto; bottom: 0; width: 100%; max-width: none; max-height: calc(100dvh - 28px); border-radius: 20px 20px 0 0; border: 0; padding: 8px 8px calc(10px + env(safe-area-inset-bottom, 0px)); }
+    dialog.menu::backdrop { background: rgb(0 0 0 / .5); }
+    .keep { grid-template-columns: minmax(0, 1fr); gap: 14px; }
+    .keep-row .keep-art { width: 112px; }
+    .keep-row .keep-art.square { width: 64px; }
+    .page { grid-template-columns: 112px minmax(0, 1fr); column-gap: 14px; }
+    .page-art { grid-row: 1; position: static; }
+    .page-acts, .prov-wrap, .page-body { grid-column: 1 / -1; }
+    .page-acts .btn.primary { flex: 1; }
+    .page-title.big { font-size: 22px; }
+    .wide-grid { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
+    .bar-right { flex: 0 0 auto; gap: 2px; justify-content: flex-end; }
+    .pills { flex: 0 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+    .pills::-webkit-scrollbar { display: none; }
+    .pill { flex: none; }
+    main { padding: 16px 16px calc(96px + var(--nav-h)); }
+    h2 { font-size: 18px; margin: 28px 0 12px; }
+    .item { flex-wrap: wrap; }
+    .item.job { flex-wrap: nowrap; }
+    .item:not(.job) .acts { width: 100%; justify-content: flex-start; }
+    .thumb { width: 96px; height: 54px; }
+    .setting .control { max-width: none; }
+    .grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 20px 10px; }
+    .tile .poster { font-size: 28px; }
+    .title-page .page-art .poster { font-size: 34px; }
+    .p-top { flex-wrap: wrap; }
+    #playerModal .p-head { flex-basis: 100%; }
+    #playerModal .p-title { white-space: normal; }
+    .np { grid-template-columns: minmax(0,1fr) auto; padding: calc(6px + var(--np-band)) 12px 4px; gap: 6px; }
+    .np .np-side, .np-times, #npPrev { display: none; }
+    .np-art, .np-ctl .np-btn { width: 44px; height: 44px; }
+    body.at-playing .top { display: none; }
+    body.at-playing main { padding: 16px 16px calc(24px + env(safe-area-inset-bottom,0px)); }
+    .fp-layout { grid-template-columns: minmax(0,1fr); gap: 16px; }
+    .fp-record { display: grid; grid-template-columns: minmax(90px,36%) minmax(0,1fr); gap: 12px; align-items: center; }
+    .fp-caption { margin: 0; }
+    .fp-caption h2, .fp-head h2 { font-size: 22px; }
+    .fp-transport { grid-column: 1 / -1; }
+    .fp-times { font-size: 12px; }
+    .fp-head { margin-top: 8px; }
+    .cinema-stage { min-height: 290px; padding: 22px 20px 20px; border-radius: 16px; }
+    .cinema-card, .cinema-skel, .page-similar .cat-similar .cinema-card, .page-similar .cat-similar .cinema-skel { flex: 0 0 124px; width: 124px; min-width: 124px; max-width: 124px; }
+    .similar-grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 16px 12px; }
+    .home-hero, .watch-hero { padding: 20px; min-height: 200px; border-radius: 18px; }
+    .home-hero::after, .watch-hero::after, .tonight-card::after { background: var(--hero-lip), linear-gradient(90deg, rgba(6,7,10,.82) 0%, rgba(6,7,10,.64) 60%, rgba(6,7,10,.44) 100%), linear-gradient(180deg, rgba(6,7,10,.56) 0%, rgba(6,7,10,.64) 38%, rgba(6,7,10,.78) 68%, rgba(6,7,10,.90) 86%, var(--hero-end) 100%); }
+    .tracks-thead, .tracks-trow .c-hide-sm { display: none; }
+    .tracks-trow { grid-template-columns: minmax(0, 1fr) 36px 44px; padding: 6px 10px; }
     .page.title-page.has-backdrop { padding-top: 84px; }
     .cinema-hero { height: 210px; }
+  }
+  @media (max-width: 640px) {
+    .album-grid { grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 18px 10px; }
+    .album-open .sleeve-mono { font-size: 34px; }
+    .sleeve.xl { border-radius: var(--r-card); }
+    .sleeve.xl .sleeve-mono { font-size: 40px; }
+    .rows.tracks .row-item { gap: 8px; padding: 6px 4px; }
+    .rows.tracks.flat .row-item { grid-template-columns: minmax(0, 1fr) minmax(0, .8fr) 36px auto; padding: 0 4px; }
+    .rows.tracks.flat .track-by { display: none; }
+    .home-row { margin-bottom: 28px; }
+    .grid.row-grid, .album-grid.row-grid, .wide-grid.row-grid { grid-template-columns: none; grid-auto-flow: column; grid-auto-columns: 132px; margin: 0 -16px; padding: 0 16px; scroll-padding-left: 16px; overflow-x: auto; scrollbar-width: none; scroll-snap-type: x proximity; }
+    .wide-grid.row-grid { grid-auto-columns: 220px; }
+    .row-grid::-webkit-scrollbar { display: none; }
+    .row-grid > :nth-child(n) { display: flex; scroll-snap-align: start; }
+    .slsk-file, .src-jobs .item.job { flex-wrap: wrap; }
+    .slsk-file .meta { max-width: none; flex-basis: 100%; padding-left: 28px; order: 2; }
+    .slsk-tools select { width: 100%; }
+    .src-jobs .item.job .acts { width: 100%; justify-content: flex-start; }
+    .yt-pick .btn { flex: 1; }
+    .yt-pick .grow { flex-basis: 100%; }
+    .yt-save { padding: 18px 16px; }
+    .yt-save-acts { margin: 12px -16px -18px; padding: 12px 16px 18px; }
+    .yt-tracks li > input { flex-basis: calc(100% - 30px); }
+    .yt-tracks .dur { margin-left: 30px; }
+    .yt-tracks .mv { margin-left: auto; }
+    .porch-grid { grid-template-columns: 1fr; gap: 10px; }
   }
   /* Touch targets reach 44 px on phones and coarse pointers without altering fine-pointer desktop sizing. */
   @media (max-width: 700px), (pointer: coarse) {
@@ -1465,7 +1317,6 @@ export const page = `<!doctype html>
   @media (pointer: coarse) and (min-width: 701px) and (max-width: 860px) {
     .find-box { flex: 1 1 0; min-width: 96px; }
   }
-  /* ==== end Socratic Craft ==== */
 </style>
 </head>
 <body>
@@ -1515,7 +1366,6 @@ export const page = `<!doctype html>
     <div class="msg err" id="authMsg" role="alert"></div>
   </form>
 
-  <!-- ==== Home: paired Listen/Watch quick start, what is not finished, pinned Liked Songs, The Porch, then a row of music and a row of video ==== -->
   <section id="tab-home" data-panel="home">
     <div id="homeHero" hidden></div>
     <section id="keepWrap" hidden>
@@ -1528,7 +1378,6 @@ export const page = `<!doctype html>
     <div id="homeCurated"></div>
   </section>
 
-  <!-- ==== Listen: the music room ==== -->
   <section id="tab-listen" data-panel="listen" hidden>
     <div class="view-head" id="listenCtl" hidden>
       <h2 class="view-title">Listen</h2>
@@ -1550,7 +1399,6 @@ export const page = `<!doctype html>
     <div class="shelf" id="albums"></div>
   </section>
 
-  <!-- ==== Watch: the video room ==== -->
   <section id="tab-watch" data-panel="watch" hidden>
     <div class="view-head" id="watchHead" hidden>
       <h2 class="view-title" id="watchTitle">Watch</h2>
@@ -1564,17 +1412,14 @@ export const page = `<!doctype html>
     <div id="watchCurated"></div>
   </section>
 
-  <!-- ==== One album, one artist, one title: a page of its own, under the room it belongs to ==== -->
   <section id="detail" data-panel="detail" aria-labelledby="detailTitle" hidden>
     <div class="page-bar"><button class="btn quiet" id="detailClose" type="button">Back</button></div>
     <div id="detailBody"></div>
   </section>
 
-  <!-- ==== Search: one field in the top bar; the library first, then what is outside it ==== -->
   <section id="tab-search" data-panel="search" hidden>
     <div id="findLib"></div>
     <h2>Not in your library</h2>
-    <!-- ==== Sources: one search over Soulseek, YouTube and other relays ==== -->
     <form id="srcForm" class="card">
       <div class="src-in" id="srcIn"><span class="label" id="srcInLabel">Search in</span><div class="chips" id="srcChips" role="group" aria-labelledby="srcInLabel"></div><button class="btn primary" type="submit" id="srcBtn">Search</button></div>
       <span class="hint" id="srcHint">Finds albums on peers and mirrors them here.</span>
@@ -1605,12 +1450,8 @@ export const page = `<!doctype html>
         <button class="btn quiet" type="button" id="ytPickClear">Clear</button>
       </div>
     </form>
-    <!-- ==== end Sources ==== -->
   </section>
 
-  <!-- ==== Discover: quiet craft unification — no competing search field at rest, borderless topic rail,
-       on-demand creator follow disclosure, Movies and shows, visited shelves, and library artists. Nothing asks a
-       third-party source until the user clicks a topic, catalog chip, or has followed creators. ==== -->
   <section id="tab-discover" data-panel="discover" hidden>
     <div class="disc-top">
       <h2 class="page-title">Discover</h2>
@@ -1659,7 +1500,6 @@ export const page = `<!doctype html>
     <div class="card slsk-browse" id="slskBrowse"></div>
   </section>
 
-  <!-- ==== Similar titles: full-width infinite-scroll grid ==== -->
   <section id="tab-similar" data-panel="similar" aria-labelledby="similarHeading" hidden>
     <div class="page-bar"><button class="btn quiet" id="similarBack" type="button">Back</button></div>
     <div class="similar-page-head">
@@ -1676,7 +1516,6 @@ export const page = `<!doctype html>
     </div>
   </section>
 
-  <!-- ==== Add to library: links, pages, folders, catalogs and channels ==== -->
   <section id="tab-add" data-panel="add" hidden>
     <h2 class="page-title">Add to library</h2>
     <div class="card">
@@ -1912,13 +1751,6 @@ export const page = `<!doctype html>
     </div>
   </div>
 </dialog>
-<dialog id="coverDlg" class="sheet" aria-labelledby="coverTitle">
-  <div class="sheet-body">
-    <h3 id="coverTitle" tabindex="-1"></h3>
-    <button class="btn quiet sheet-close" id="coverClose" type="button" data-close>Close</button>
-    <div id="coverBody"></div>
-  </div>
-</dialog>
 <dialog id="catTitleDlg" class="sheet wide-sheet" aria-labelledby="catTitleHead">
   <div class="sheet-body">
     <button class="btn quiet sheet-close" id="catTitleClose" type="button" data-close style="z-index:3">Close</button>
@@ -2039,7 +1871,6 @@ export const page = `<!doctype html>
 <script>
 const $ = id => document.getElementById(id)
 const el = (t, c, txt) => { const e = document.createElement(t); if (t === 'button') e.type = 'button'; if (c) e.className = c; if (txt != null) e.textContent = txt; return e }
-// Builds an element: h('button', { class: 'btn', onclick }, 'Label', child, ...). Strings always land as text.
 function h (tag, attrs, ...kids) {
   const e = document.createElement(tag)
   if (tag === 'button') e.type = 'button'
@@ -2064,7 +1895,6 @@ function duration (s) {
 
 let token = localStorage.getItem('peartube.token') || ''
 let needsToken = false
-// The token header every owner route needs; a 401 shows the sign-in form. api() and the streamed search share them.
 function authHeaders (json) {
   const headers = {}
   if (json) headers['content-type'] = 'application/json'
@@ -2077,8 +1907,6 @@ function signInFirst (sent) {
   if (needsToken) $('authForm').hidden = false
   return new Error('Sign in with the access token first.')
 }
-// Every call goes through here: the token rides along, a 401 asks for it, errors come back as messages.
-// silence: give up after this many milliseconds without a new byte, for a read that others wait for. A slow one goes on.
 async function api (path, { method, body, silence } = {}) {
   const cut = silence ? new AbortController() : null, sent = token
   let timer = 0
@@ -2106,73 +1934,42 @@ async function readJson (res, heard) {
 }
 
 let toastTimer = 0
-function dismissToast () {
-  clearTimeout(toastTimer)
-  toastTimer = 0
-  const t = $('toast')
-  if (t) t.hidden = true
-}
+function dismissToast () { clearTimeout(toastTimer); toastTimer = 0; const t = $('toast'); if (t) t.hidden = true }
 function toastCloseBtn () {
-  const b = h('button', {
-    class: 'toast-close',
-    'aria-label': 'Dismiss',
-    title: 'Dismiss',
-    onclick: ev => { ev.stopPropagation(); dismissToast() }
-  })
+  const b = h('button', { class: 'toast-close', 'aria-label': 'Dismiss', title: 'Dismiss', onclick: ev => { ev.stopPropagation(); dismissToast() } })
   b.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>'
   return b
 }
 function toast (text, action) {
-  const t = $('toast')
+  const t = $('toast'), hasAct = Boolean(action?.label && action?.onclick)
   clearTimeout(toastTimer)
   t.onclick = dismissToast
-  if (action && action.label && action.onclick) {
-    t.classList.add('has-act')
-    t.replaceChildren(
-      h('span', null, text),
-      h('button', { class: 'toast-act', onclick: ev => { ev.stopPropagation(); dismissToast(); action.onclick() } }, action.label),
-      toastCloseBtn())
-    t.hidden = false
-    toastTimer = setTimeout(dismissToast, 5500)
-    return
-  }
-  t.classList.remove('has-act')
-  t.replaceChildren(h('span', null, text), toastCloseBtn())
+  t.classList.toggle('has-act', hasAct)
+  t.replaceChildren(h('span', null, text),
+    hasAct ? h('button', { class: 'toast-act', onclick: ev => { ev.stopPropagation(); dismissToast(); action.onclick() } }, action.label) : null,
+    toastCloseBtn())
   t.hidden = false
-  toastTimer = setTimeout(dismissToast, 4500)
+  toastTimer = setTimeout(dismissToast, hasAct ? 5500 : 4500)
 }
 const sayTimers = new Map()
 function say (id, text, bad) {
   const m = $(id)
   if (!m) return
-  const prev = sayTimers.get(id)
-  if (prev) { clearTimeout(prev); sayTimers.delete(id) }
+  clearTimeout(sayTimers.get(id)); sayTimers.delete(id)
   const next = text || ''
-  m.textContent = next
-  m.classList.toggle('err', Boolean(bad))
-  if (next) {
-    const tokenText = next
-    const delay = bad ? 6500 : 4500
-    const timer = setTimeout(() => {
-      if (sayTimers.get(id) === timer) {
-        sayTimers.delete(id)
-        if (m.textContent === tokenText) {
-          m.textContent = ''
-          m.classList.remove('err')
-        }
-      }
-    }, delay)
-    sayTimers.set(id, timer)
-  }
+  m.textContent = next; m.classList.toggle('err', Boolean(bad))
+  if (!next) return
+  const timer = setTimeout(() => {
+    if (sayTimers.get(id) === timer) { sayTimers.delete(id); if (m.textContent === next) { m.textContent = ''; m.classList.remove('err') } }
+  }, bad ? 6500 : 4500)
+  sayTimers.set(id, timer)
 }
-// The button is off while its work runs, so it cannot send twice. An off button drops focus, so a keyboard user
-// gets it back when the work ends, unless they moved on.
+// The button is off while its work runs.
 async function act (btn, fn, msgId) {
   const had = Boolean(btn) && document.activeElement === btn
   if (btn) btn.disabled = true
   try { return await fn() } catch (err) {
-    if (msgId) say(msgId, err.message, true)
-    else toast(err.message)
+    if (msgId) say(msgId, err.message, true); else toast(err.message)
   } finally {
     if (btn) {
       btn.disabled = false
@@ -2183,45 +1980,27 @@ async function act (btn, fn, msgId) {
 
 function copyText (text) {
   if (!text) return
-  let copied = false
-  const onCopy = ev => {
-    if (!ev.clipboardData) return
-    ev.clipboardData.setData('text/plain', text)
-    ev.preventDefault()
-    copied = true
-  }
+  let copied = false, ok = false
+  const onCopy = ev => { if (ev.clipboardData) { ev.clipboardData.setData('text/plain', text); ev.preventDefault(); copied = true } }
   document.addEventListener('copy', onCopy, true)
-  const prev = document.activeElement
-  const dialogs = document.querySelectorAll('dialog[open]')
-  const host = dialogs.length ? dialogs[dialogs.length - 1] : document.body
-  const ta = el('textarea')
-  ta.value = text
-  ta.setAttribute('inputmode', 'none')
-  ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0'
-  host.append(ta)
-  ta.focus({ preventScroll: true })
-  ta.select()
-  ta.setSelectionRange(0, text.length)
-  let ok = false
+  const prev = document.activeElement, dialogs = document.querySelectorAll('dialog[open]'), ta = el('textarea')
+  ta.value = text; ta.setAttribute('inputmode', 'none'); ta.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0'
+  ;(dialogs.length ? dialogs[dialogs.length - 1] : document.body).append(ta)
+  ta.focus({ preventScroll: true }); ta.select(); ta.setSelectionRange(0, text.length)
   try { ok = document.execCommand('copy') } catch {}
-  document.removeEventListener('copy', onCopy, true)
-  ta.remove()
-  if (prev && prev.focus) { try { prev.focus({ preventScroll: true }) } catch {} }
-  if (ok || copied) { toast('Link copied'); return }
-  if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+  document.removeEventListener('copy', onCopy, true); ta.remove()
+  if (prev?.focus) { try { prev.focus({ preventScroll: true }) } catch {} }
+  if (ok || copied) return toast('Link copied')
+  if (window.isSecureContext && navigator.clipboard?.writeText) {
     navigator.clipboard.writeText(text).then(() => toast('Link copied'), () => toast('Could not copy link'))
-    return
-  }
-  toast('Could not copy link')
+  } else toast('Could not copy link')
 }
 const copyBtn = (label, text, fk) => h('button', { class: 'btn', 'data-fk': fk || null, disabled: !text, title: text || 'Nothing to copy yet.', onclick: () => copyText(text) }, label)
 
-// Holds the lists still while a finger is down, so an update never moves a button mid-press. Source groups that
-// answered during the press wait in srcHeld and are drawn when it ends.
+// Do not replace the element between pointerdown and click.
 let pressing = false, refreshQueued = false, player = null, playerEntry = null, lastResumeSave = 0
 let playerOpener = null, playerSeq = 0, playerState = 0
 let srcHeld = null // null, or { names: Set of source groups whose answer is waiting for the press to end, said: the status line for it }
-// Where the mouse rests (never a finger, which leaves): what a redraw above it must not move.
 let srcPointer = null
 addEventListener('pointerdown', () => { pressing = true })
 addEventListener('pointermove', ev => { srcPointer = ev.pointerType === 'mouse' ? [ev.clientX, ev.clientY] : null }, { passive: true })
@@ -2237,12 +2016,9 @@ for (const evName of ['pointerup', 'pointercancel', 'blur']) {
 
 const S = { status: {}, sources: { sources: [], discovered: [], published: [] }, entries: [], jobs: [], plugins: [], cast: null, chromecast: { devices: [], status: null, failClosed: null }, settings: null, identity: null, metaSources: null }
 const plugin = name => S.plugins.find(p => p.name === name) || {}
-// The sources this page can search, in the order their groups are drawn: the one that can hold the better
-// copy first. Display names only; the ids stay off screen.
 const SOURCES = [['soulseek', 'Soulseek'], ['youtube', 'YouTube'], ['soundcloud', 'SoundCloud'], ['rumble', 'Rumble']]
 const SOURCE_NAMES = new Set(SOURCES.map(s => s[0]))
 const sourceLabel = name => (SOURCES.find(s => s[0] === name) || [name, 'This source'])[1]
-// A copy saved from YouTube or SoundCloud is lossy at about 128 kbps, and its id says where it came from.
 const YT_CODEC = 'AAC 128 kbps'
 const YT_LABEL = 'YouTube · ' + YT_CODEC
 const SC_LABEL = 'SoundCloud · 128 kbps'
@@ -2251,14 +2027,9 @@ const isSc = e => String((e && e.id) || '').startsWith('sc:')
 const setting = key => S.settings && S.settings.settings[key]
 const sval = key => setting(key) ? setting(key).value : undefined
 
-// ---- Places. The address names the place: the rooms (Home, Listen, Watch, Discover), the page of one album, artist
-// or title, a person's shelf, Search, Add to library and the relay's own pages. An old link keeps working: #library is
-// Home, #music is Listen, #find is Search, and #tv opens the TVs dialog over the room this browser was in last. With
-// no place in the address the page opens the room this browser was in last, and Home on a first visit.
 const PLACES = { home: 'Home', listen: 'Listen', watch: 'Watch', discover: 'Discover', album: 'Album', artist: 'Artist', title: 'Title', similar: 'Similar', shelf: 'Shelf', search: 'Search', add: 'Add to library', playing: 'Music player', channels: 'Channels', sharing: 'Sharing', settings: 'Settings' }
 const OLD_PLACES = { library: 'home', music: 'listen', find: 'search', network: 'sharing' }
 const ROOMS = ['home', 'listen', 'watch', 'discover']
-// A page of its own belongs to a room: the room stays lit in the bar, and leaving the page returns to it.
 const DETAIL_ROOM = { album: 'listen', artist: 'listen', title: 'watch' }
 const PAGE_ROOM = { shelf: 'discover', playing: 'listen', similar: 'watch' }
 const ROOM_KEY = 'peartube-room'
@@ -2281,8 +2052,6 @@ function readPlace () {
   if (Object.hasOwn(PLACES, name)) return { name, arg }
   return { name: lastRoom(), arg: '', tvs: named === 'tv' }
 }
-// A place opens at its top, and Back or Forward returns to where the reader was. Each history entry gets a number
-// the first time it is shown; the last scroll position seen under that number is kept while the page lives.
 const scrollAt = new Map()
 const placeBase = Date.now()
 let placeSeq = 0
@@ -2304,7 +2073,6 @@ function enterPlace () {
   placeId = id
   return back ? scrollAt.get(id) : 0
 }
-// Go to a place and do something there once it is drawn (scroll to a card, focus a field).
 let afterPlace = null
 function goPlace (hash, then) {
   if (location.hash === hash) { if (then) then(); return }
@@ -2330,7 +2098,6 @@ function showTab () {
   if (tab === 'title' && history.state?.savedWatch == null) {
     history.replaceState({ ...history.state, savedWatch: cameFrom === 'watch' && watchSaved }, '')
   }
-  // #tv (the TV page before the TVs became a dialog) names the room it shows, so Back and a reload come back to it.
   if (place.tvs) history.replaceState(history.state, '', '#' + tab)
   const room = DETAIL_ROOM[tab] || PAGE_ROOM[tab] || tab
   if (ROOMS.includes(room)) { try { localStorage.setItem(ROOM_KEY, room) } catch {} }
@@ -2340,8 +2107,6 @@ function showTab () {
   $('placeName').textContent = PLACES[tab]
   document.body.classList.toggle('at-search', tab === 'search')
   showFindWords(place.arg)
-  // A page says how well the files it lists stream here, and asks again every 3 s while it is open. Leaving it
-  // stops the asking: nothing polls a page nobody is looking at.
   if (DETAIL_ROOM[tab]) { if (!infoTimer) infoTimer = setInterval(pollInfo, 3000) }
   else { clearInterval(infoTimer); infoTimer = 0; infoShown.clear(); infoWatched.clear(); detailRenderSig = ''; detailPlaceKey = '' }
   if (tab === 'settings') renderSettings()
@@ -2358,8 +2123,7 @@ function showTab () {
   if (then) then()
   if (place.tvs) openTvs()
 }
-// Back to a long page: its rows may still be drawing, so the position is asked for again until the page is tall
-// enough or a second has passed.
+// Back navigation may restore scroll before the rows arrive.
 function scrollBack (top) {
   scrollTo(0, top)
   if (!top || Math.abs(scrollY - top) < 2) return
@@ -2375,14 +2139,7 @@ function scrollBack (top) {
 }
 addEventListener('hashchange', showTab)
 
-// ---- Overlays. Menus and dialogs are <dialog> elements that open modal, so the browser keeps focus inside and makes
-// the page behind inert. This adds the rest: one overlay at a time; a click or tap outside, Escape, Back and the close
-// control all close it; typed text is asked about before it goes; focus returns to the control that opened it; the
-// page behind does not scroll. A menu is made when it opens and removed when it closes.
-let overlay = null // { el, opener }
-let overlayPress = null
-let overlayBacking = null // set while history.back() runs after a close
-let overlayDownOutside = false
+let overlay = null, overlayPress = null, overlayBacking = null, overlayDownOutside = false
 const shownEl = el => !!el && el.isConnected && el.getClientRects().length > 0 && !el.disabled
 const outsideBox = (el, e) => { const r = el.getBoundingClientRect(); return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom }
 const narrowScreen = () => matchMedia('(max-width: 700px)').matches
@@ -2392,27 +2149,19 @@ addEventListener('pointerdown', e => {
   overlayDownOutside = !!overlay && e.target === overlay.el && outsideBox(overlay.el, e)
 }, true)
 addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') overlayPress = document.activeElement }, true)
-// A menu opens beside its control; on a narrow screen the style sheet makes it a sheet at the bottom.
 function placeMenu (el, anchor) {
   el.style.left = el.style.top = ''
   if (narrowScreen() || !shownEl(anchor)) return
-  const a = anchor.getBoundingClientRect()
-  const w = el.offsetWidth
-  const tall = el.offsetHeight
-  const left = Math.max(8, Math.min(a.right - w, innerWidth - w - 8))
-  const below = a.bottom + 6
-  const top = below + tall <= innerHeight - 8 ? below : Math.max(8, a.top - tall - 6)
-  el.style.left = left + 'px'
-  el.style.top = top + 'px'
+  const a = anchor.getBoundingClientRect(), w = el.offsetWidth, tall = el.offsetHeight, below = a.bottom + 6
+  el.style.left = Math.max(8, Math.min(a.right - w, innerWidth - w - 8)) + 'px'
+  el.style.top = (below + tall <= innerHeight - 8 ? below : Math.max(8, a.top - tall - 6)) + 'px'
 }
 async function openOverlay (el, opts = {}) {
   if (!el) return
   if (overlayBacking) await overlayBacking
-  let opener = opts.opener || overlayPress || document.activeElement
-  let replace = false
+  let opener = opts.opener || overlayPress || document.activeElement, replace = false
   if (overlay) {
     if (overlay.el === el) return
-    // An overlay that opens from inside another takes its place, and its opener.
     if (overlay.el.contains(opener)) opener = overlay.opener
     const old = overlay.el
     overlay = null
@@ -2420,46 +2169,36 @@ async function openOverlay (el, opts = {}) {
     if (old.dataset.temp) old.remove()
     replace = true
   }
-  overlay = { el, opener }
-  el._dirty = false
-  el._then = null
+  overlay = { el, opener }; el._dirty = false; el._then = null
   const ask = el.querySelector('.ask')
   if (ask) ask.hidden = true
   if (!el.isConnected) document.body.append(el)
   document.documentElement.classList.add('has-overlay')
   el.showModal()
   if (el.classList.contains('menu')) placeMenu(el, opts.anchor || opener)
-  if (replace) history.replaceState({ ...history.state, overlay: overlayMark(el) }, '')
-  else history.pushState({ ...history.state, overlay: overlayMark(el) }, '')
+  history[replace ? 'replaceState' : 'pushState']({ ...history.state, overlay: overlayMark(el) }, '')
   el.dispatchEvent(new CustomEvent('overlay-open', { detail: opts }))
 }
-// how: 'ui' when a control, a key or a click outside closes it (its history entry is dropped), 'back' when the
-// browser's Back already dropped it, 'view' when the view changed under it.
 function closeOverlay (how = 'ui') {
   if (!overlay) return overlayBacking || Promise.resolve()
   const { el, opener } = overlay
-  overlay = null
-  el._dirty = false
+  overlay = null; el._dirty = false
   if (el.open) el.close()
   document.documentElement.classList.remove('has-overlay')
   el.dispatchEvent(new CustomEvent('overlay-close'))
   if (el.dataset.temp) el.remove()
   if (shownEl(opener)) opener.focus({ preventScroll: true })
-  if (how === 'ui' && history.state && history.state.overlay) {
+  if (how === 'ui' && history.state?.overlay) {
     overlayBacking = new Promise(resolve => {
       const done = () => { removeEventListener('popstate', done); clearTimeout(timer); overlayBacking = null; resolve() }
       const timer = setTimeout(done, 500)
-      addEventListener('popstate', done)
-      history.back()
+      addEventListener('popstate', done); history.back()
     })
     return overlayBacking
   }
   return Promise.resolve()
 }
-// Typed text is asked about before it goes, in forms that say so with data-confirm: on the close control, Escape, a
-// click outside, a link inside the overlay, Back and reload. Cancel throws it away on purpose.
 const overlayAsks = el => !!el && el._dirty && !!el.querySelector('form[data-confirm]')
-// then: what to do once the overlay is closed (a link inside it goes to its place).
 function askOrClose (el, then) {
   if (!overlayAsks(el)) return closeOverlay('ui').then(() => { if (then) then() })
   el._then = then || null
@@ -2469,69 +2208,54 @@ function askOrClose (el, then) {
       h('button', { class: 'btn', 'data-keep': true }, 'Keep editing'), h('button', { class: 'btn armed', 'data-discard': true }, 'Discard'))
     el.append(ask)
   }
-  ask.hidden = false
-  ask.querySelector('[data-keep]').focus()
+  ask.hidden = false; ask.querySelector('[data-keep]').focus()
 }
 addEventListener('click', e => {
   if (!overlay) return
-  const el = overlay.el
-  const t = e.target instanceof Element ? e.target : null
+  const el = overlay.el, t = e.target instanceof Element ? e.target : null
   if (!t) return
   if (t === el) { if (overlayDownOutside && outsideBox(el, e)) askOrClose(el); return }
   if (!el.contains(t)) return
-  if (t.closest('[data-keep]')) { el._then = null; el.querySelector('.ask').hidden = true; const f = el.querySelector('input,select,textarea'); if (f) f.focus(); return }
+  if (t.closest('[data-keep]')) { el._then = null; el.querySelector('.ask').hidden = true; el.querySelector('input,select,textarea')?.focus(); return }
   if (t.closest('[data-discard]')) { const then = el._then; el._then = null; closeOverlay('ui').then(() => { if (then) then() }); return }
   if (t.closest('[data-cancel]')) { e.preventDefault(); closeOverlay('ui'); return }
   if (t.closest('[data-close]')) { e.preventDefault(); askOrClose(el); return }
-  // A link inside an overlay closes it first, so that Back from the next place does not land on the overlay's entry.
   const link = t.closest('a[href^="#"]')
   if (link) { e.preventDefault(); const href = link.getAttribute('href'); askOrClose(el, () => { location.hash = href }); return }
-  // A menu item has done its work: the menu goes, unless the item changes something in place (data-stay).
   if (el.classList.contains('menu') && t.closest('button') && !t.closest('[data-stay]')) closeOverlay('ui')
 })
 document.addEventListener('cancel', e => { if (overlay && e.target === overlay.el) { e.preventDefault(); askOrClose(overlay.el) } }, true)
-// The browser closes a dialog by itself on a second Escape; the bookkeeping must follow.
 document.addEventListener('close', e => { if (overlay && e.target === overlay.el) closeOverlay('ui') }, true)
 document.addEventListener('input', e => { const d = e.target instanceof Element ? e.target.closest('dialog') : null; if (d) d._dirty = true }, true)
 addEventListener('popstate', e => {
-  if (!overlay || (e.state && e.state.overlay === overlayMark(overlay.el))) return
-  if (!overlayAsks(overlay.el)) { closeOverlay('back'); return }
-  // Back on typed text: the overlay's history entry comes back, and the person is asked.
+  if (!overlay || e.state?.overlay === overlayMark(overlay.el)) return
+  if (!overlayAsks(overlay.el)) return closeOverlay('back')
   history.pushState({ ...history.state, overlay: overlayMark(overlay.el) }, '')
   askOrClose(overlay.el)
 })
 addEventListener('hashchange', () => { if (overlay) closeOverlay('view') })
-// A reload or a closed tab with typed text in an overlay gets the browser's own question.
 addEventListener('beforeunload', e => { if (overlay && overlayAsks(overlay.el)) { e.preventDefault(); e.returnValue = '' } })
-addEventListener('resize', () => { if (overlay && overlay.el.classList.contains('menu')) placeMenu(overlay.el, overlay.opener) })
-// Up and Down move through a menu, as a remote control does.
+addEventListener('resize', () => { if (overlay?.el.classList.contains('menu')) placeMenu(overlay.el, overlay.opener) })
 addEventListener('keydown', e => {
-  if (!overlay || !overlay.el.classList.contains('menu') || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return
+  if (!overlay?.el.classList.contains('menu') || (e.key !== 'ArrowDown' && e.key !== 'ArrowUp')) return
   const items = [...overlay.el.querySelectorAll('button,a[href]')].filter(shownEl)
   if (!items.length) return
   e.preventDefault()
   const i = items.indexOf(document.activeElement)
   items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1) + items.length) % items.length].focus()
 })
-// A reload on an entry that an overlay made leaves no overlay open: forget the mark.
-if (history.state && history.state.overlay) { const s = { ...history.state }; delete s.overlay; history.replaceState(s, '') }
-// A menu: a list of actions or links beside its control (a sheet at the bottom of a narrow screen). The control that
-// opened it closes it on a second press.
+if (history.state?.overlay) { const s = { ...history.state }; delete s.overlay; history.replaceState(s, '') }
 function openMenu (opener, label, items) {
   if (overlay && overlay.opener === opener && overlay.el.classList.contains('menu')) return closeOverlay('ui').then(() => opener.focus({ preventScroll: true }))
-  const el = h('dialog', { class: 'menu', 'data-temp': '1', 'aria-label': label }, items, h('hr'), h('button', { class: 'mi', 'data-close': true }, 'Close'))
-  return openOverlay(el, { opener })
+  return openOverlay(h('dialog', { class: 'menu', 'data-temp': '1', 'aria-label': label }, items, h('hr'), h('button', { class: 'mi', 'data-close': true }, 'Close')), { opener })
 }
 
-// ---- More: the relay's own pages fold into a menu when the bar has no room for them in a row.
 $('moreBtn').onclick = ev => openMenu(ev.currentTarget, 'This relay', [
   ...[...$('ownerNav').querySelectorAll('a')].map(a => h('a', { class: 'mi', href: a.getAttribute('href'), 'aria-current': a.getAttribute('aria-current') }, a.textContent)),
   h('hr'),
   h('button', { class: 'mi', 'data-stay': true, onclick: e => { $('themeToggle').click(); e.currentTarget.textContent = themeLabel(document.documentElement.dataset.theme || 'system') } }, themeLabel(document.documentElement.dataset.theme || 'system'))
 ])
 
-// ---- Loading
-// The page names its loading or offline state where nothing else can move it.
 function paintBoot () {
   const b = $('bootNote')
   if (!b) return
@@ -2550,12 +2274,11 @@ async function refresh () {
     const [st, src, ent, jb, pl, set, ident, , pr, ext] = await Promise.all([
       api('/v1/status'), api('/v1/sources'), api('/v1/entries'), api('/v1/jobs'),
       api('/v1/plugins').catch(() => ({ plugins: [] })),
-      // Another tab, a reopen or the relay itself can change settings; reload them once this page may see them.
       S.settings ? api('/v1/settings').catch(() => S.settings) : null,
       S.settings ? api('/v1/identity').catch(() => S.identity) : null,
       S.settings ? readVault() : null,
       S.settings ? api('/v1/pair/status').catch(() => S.pair) : null,
-      S.settings && !needsToken ? api('/v1/external/config').catch(() => extCfg) : null
+      S.settings && !needsToken ? api('/v1/external/config').catch(() => getExtCfg()) : null
     ])
     Object.assign(S, { status: st, sources: src, entries: ent.results || [], jobs: jb.jobs || [], jobsAsked: asked, plugins: pl.plugins || [], offline: false })
     if (videoQueue.length) updateVideoQueueControls()
@@ -2563,12 +2286,7 @@ async function refresh () {
     if (set) S.settings = set
     if (ident) S.identity = ident
     if (pr) S.pair = pr
-    if (ext) {
-      extCfg = ext
-      extCfgLoaded = true
-      const card = $('externalSettingsCard')
-      if (tab === 'settings' && card && !card.contains(document.activeElement)) paintExternalSettings()
-    }
+    if (ext) setExtCfg(ext)
     noticeJobs(!S.loaded)
     S.loaded = true
     restoreMusic()
@@ -2588,10 +2306,8 @@ function refreshSettingsView () {
   if (shown === settingsShown || $('settingsBody').contains(document.activeElement)) return
   renderSettings()
 }
-// ---- The vault's state. Several requests can answer with it at once (the 4-second poll, a relay event, a button);
-// the one asked last wins, so a slow old answer cannot undo a lock. Discover is told of every lock and unlock.
+// Discard vault replies from before the latest lock, even after another unlock.
 let vaultAsked = 0, vaultTold = 0
-// Counts the reasons to look at the vault, and the first word on it: see askEmptyAgain.
 let vaultNews = 0
 // Counts the locks: what was asked for before one must not name anyone after it.
 let vaultLocks = 0
@@ -2607,7 +2323,6 @@ async function askVault (path, opts, key) {
   setVault(key ? r[key] : r, asked)
   return r
 }
-// All readers share the read on its way. After its answer comes a pause: vaultCheck() then waits for the end of it.
 const VAULT_PAUSE_MS = 1000
 let vaultRead = null, vaultPause = 0, vaultOwed = false
 function readVault () {
@@ -2648,8 +2363,6 @@ function askEmptyAgain (news) {
   if (emptyAsked || news === vaultNews || !S.vault || !S.vault.configured || S.vault.locked) return false
   return (emptyAsked = true)
 }
-// Looks for a lock on its own when a full refresh() waits or did not run: at a relay event, behind the player, and
-// when a hidden tab comes back.
 function vaultCheck () {
   if (!S.vault || !S.vault.configured) return
   vaultNews++
@@ -2702,12 +2415,9 @@ function render () {
   renderCastBar()
 }
 
-// ---- Header: only what needs the reader now. Peer counts and rates are on the Sharing page.
 function renderPills () {
   const pills = []
   if (S.offline) pills.push(h('span', { class: 'pill warn' }, 'The relay cannot be reached'))
-  // An album being added runs for minutes; the header says so on every tab, and a press goes to its progress. A
-  // percentage only when every running job knows its total (a YouTube save never does).
   const adding = S.jobs.filter(srcActive)
   if (!S.offline && adding.length) {
     const total = adding.every(j => j.total > 0) ? adding.reduce((n, j) => n + j.total, 0) : 0
@@ -2726,7 +2436,6 @@ function renderPills () {
   $('pills').replaceChildren(...pills)
 }
 const MIRROR_ACTIVE = new Set(['queued', 'running', 'transferring', 'announcing'])
-// When an album lands or fails, say so on whichever tab is open. The first load only learns what is already there.
 const jobWas = new Map()
 function noticeJobs (first) {
   for (const j of S.jobs) {
@@ -2740,7 +2449,6 @@ function noticeJobs (first) {
   }
 }
 
-// ---- Library: add flow
 for (const chip of document.querySelectorAll('[data-opens]')) {
   chip.onclick = () => {
     for (const other of document.querySelectorAll('[data-opens]')) {
@@ -2815,24 +2523,16 @@ function posterBox (src, title, cls, kind) {
 }
 
 function renderPreview (url, r) {
-  const p = $('preview')
-  const link = r.link
-  const isPage = link.kind === 'page'
+  const p = $('preview'), link = r.link, isPage = link.kind === 'page'
   const facts = [link.site || r.site, link.uploader, duration(link.duration), r.parsed.resolution, size(link.size)].filter(Boolean)
-  let audioOnly = isPage && Boolean(r.audioOnly || r.suggestedAudio || link.audioOnly)
+  let audioOnly = isPage && Boolean(r.audioOnly || r.suggestedAudio || link.audioOnly), privOnly = false
   const choices = [...r.candidates.map(c => ({ id: c.id, title: c.title, label: c.title, poster: c.poster, sub: c.type === 'series' ? 'Episode' : 'Movie' })),
     { id: r.plain.id, title: r.plain.title, label: r.candidates.length ? 'None of these' : r.plain.title, sub: audioOnly ? 'Audio track' : (isPage ? 'Video' : 'Video file') }]
   const chosen = r.match || r.plain.id
   const titleInput = h('input', { id: 'addTitle', type: 'text', value: (choices.find(c => c.id === chosen) || choices[0]).title, placeholder: 'Big Buck Bunny 2008', required: true })
-  const artistInput = isPage ? h('input', { id: 'addArtist', type: 'text', value: (r.music && r.music.artist) || link.uploader || '', placeholder: 'Artist' }) : null
+  const artistInput = isPage ? h('input', { id: 'addArtist', type: 'text', value: r.music?.artist || link.uploader || '', placeholder: 'Artist' }) : null
   const artistField = isPage ? h('div', { class: 'field', hidden: !audioOnly }, h('label', { for: 'addArtist' }, 'Artist'), artistInput) : null
-  const audioToggle = isPage ? h('label', { class: 'switch' },
-    h('input', { id: 'addAudioOnly', type: 'checkbox', role: 'switch', checked: audioOnly, onchange: ev => { audioOnly = ev.target.checked; artistField.hidden = !audioOnly } }),
-    h('span', null, 'Audio only')) : null
-  let privOnly = false
-  const privToggle = h('label', { class: 'switch' },
-    h('input', { type: 'checkbox', role: 'switch', onchange: ev => { privOnly = ev.target.checked } }),
-    h('span', null, 'Subscribers only'))
+  const mkSwitch = (lbl, props) => h('label', { class: 'switch' }, h('input', { type: 'checkbox', role: 'switch', ...props }), h('span', null, lbl))
   const radios = choices.map(c => h('label', { class: 'cand' },
     h('input', { type: 'radio', name: 'cand', value: c.id, checked: c.id === chosen, onchange: () => { titleInput.value = c.title } }),
     c.poster !== undefined ? posterBox(c.poster, c.label) : null,
@@ -2844,32 +2544,24 @@ function renderPreview (url, r) {
     r.candidates.length ? h('fieldset', { class: 'cands' }, h('legend', null, 'Is this one of these?'), radios) : null,
     h('div', { class: 'field' }, h('label', { for: 'addTitle' }, 'Title in your library'), titleInput),
     artistField,
-    audioToggle,
-    privToggle,
-    h('div', { class: 'row' },
-      h('button', { class: 'btn primary', type: 'submit', id: 'confirmAdd' }, 'Add to library'),
-      h('button', { class: 'btn quiet', onclick: () => { p.hidden = true } }, 'Cancel')))
+    isPage ? mkSwitch('Audio only', { id: 'addAudioOnly', checked: audioOnly, onchange: ev => { audioOnly = ev.target.checked; artistField.hidden = !audioOnly } }) : null,
+    mkSwitch('Subscribers only', { onchange: ev => { privOnly = ev.target.checked } }),
+    h('div', { class: 'row' }, h('button', { class: 'btn primary', type: 'submit', id: 'confirmAdd' }, 'Add to library'), h('button', { class: 'btn quiet', onclick: () => { p.hidden = true } }, 'Cancel')))
   p.onsubmit = async ev => {
     ev.preventDefault()
-    const picked = p.querySelector('input[name=cand]:checked')
-    let id = picked ? picked.value : r.plain.id
+    let id = p.querySelector('input[name=cand]:checked')?.value || r.plain.id
     const rawTitle = titleInput.value.trim() || r.plain.title
-    let finalTitle = rawTitle
-    let music = null
+    let finalTitle = rawTitle, music = null
     if (isPage && audioOnly) {
-      const artist = artistInput ? artistInput.value.trim() : ((r.music && r.music.artist) || '')
+      const artist = artistInput ? artistInput.value.trim() : (r.music?.artist || '')
       const trackTitle = artist && rawTitle.startsWith(artist + ' · ') ? rawTitle.slice(artist.length + 3).trim() : rawTitle
       music = { title: trackTitle || rawTitle, ...(artist ? { artist } : {}) }
       if (artist && !rawTitle.startsWith(artist + ' · ')) finalTitle = artist + ' · ' + rawTitle
-      if (!id.startsWith('imdb:') && !/:s[0-9]{2}e[0-9]{2,3}$/i.test(id)) id = id + ':s01e01'
+      if (!id.startsWith('imdb:') && !/:s[0-9]{2}e[0-9]{2,3}$/i.test(id)) id += ':s01e01'
     }
-    const source = { url, page: isPage, ...(isPage && audioOnly ? { audio: true } : {}) }
     await act($('confirmAdd'), async () => {
-      await api('/v1/acquire', { body: { id, title: finalTitle, private: privOnly, source, ...(music ? { music } : {}) } })
-      p.hidden = true
-      $('addInput').value = ''
-      say('addMsg', 'Adding “' + finalTitle + '”.')
-      refresh()
+      await api('/v1/acquire', { body: { id, title: finalTitle, private: privOnly, source: { url, page: isPage, ...(isPage && audioOnly ? { audio: true } : {}) }, ...(music ? { music } : {}) } })
+      p.hidden = true; $('addInput').value = ''; say('addMsg', 'Adding “' + finalTitle + '”.'); refresh()
     }, 'addMsg')
   }
   p.hidden = false
@@ -2911,9 +2603,6 @@ $('copyForm').onsubmit = async ev => {
   }, 'addMsg')
 }
 
-// ---- Library: jobs and entries
-// Copying: the file is already in a followed channel, so the relay takes that copy from peers instead of downloading.
-// Albums from music sources have their own card under Find music (srcJobItem); this list is everything else.
 const JOB_TEXT = { queued: 'Waiting', copying: 'Copying from peers', running: 'Downloading', announcing: 'Publishing', done: 'Added', failed: 'Failed', cancelled: 'Cancelled' }
 function jobItem (j) {
   const active = j.status === 'queued' || j.status === 'copying' || j.status === 'running' || j.status === 'announcing'
@@ -2940,22 +2629,11 @@ function renderJobs () {
   $('jobs').replaceChildren(...jobs.map(jobItem))
 }
 
-// ---- Library: one tile per title (the relay already returns one entry per file). Episodes group under their show,
-// numbered from the id, since their titles are usually just the show's name.
-// A replica that has every block holds the file as fully as its owner does.
 const saved = e => e.local || e.cachedBytes >= e.size
-// What this relay holds of one file: an owned file reports its whole size, a mirrored or pinned one what is on disk,
-// plus the other copies of that file the listing folded into the entry (copyBytes: a film that failed over to a
-// second publisher's copy holds bytes of both).
+// Failover can leave bytes on multiple cores for one title.
 const heldBytes = e => Math.min(Number(e.cachedBytes) || 0, Number(e.size) || 0) + (Number(e.copyBytes) || 0)
-// A row holds its own file and the other copies merged into it (an album track saved from two releases).
 const rowHeldBytes = i => heldBytes(i.e) + (i.alts || []).reduce((n, a) => n + heldBytes(a), 0)
-// "Saved here" keeps every title with any of its bytes on this relay, in any copy of any row: a series with one
-// saved episode and a film still downloading both stay. Kept adds up those same bytes, so the filter lists
-// everything the total counts, and whatever no title points to (a removed title's core, blocks outside any file) is
-// named apart instead of hiding inside it.
 const heldHere = t => t.items.some(i => rowHeldBytes(i) > 0)
-// Rows not wholly saved that still hold bytes here in some copy: the tile reads "Partly saved", not "On the network".
 const partlyHere = rows => rows.some(i => !saved(i.e) && rowHeldBytes(i) > 0)
 function keptBytes (st, entries) {
   const total = (Number(st.blobBytes) || 0) + (Number(st.pinnedBytes) || 0) + (Number(st.cachedBytes) || 0)
@@ -2979,8 +2657,7 @@ function sourceName (key) {
   if (!s || s.writable) return ''
   return s.alias || (s.kind === 'channel' ? 'Channel ' : 'Tracker ') + short(s.key)
 }
-// Grouping every entry is the most expensive thing this page does, and Home, both rooms, Find, the music bar and
-// every page ask for it many times in one frame. The answer stands until a refresh replaces the entries themselves.
+// Reuse grouping across views until the entries array is replaced.
 let tilesFrom = null
 let tilesCache = []
 function libraryTiles () {
@@ -2993,9 +2670,6 @@ function buildTiles () {
   const tiles = new Map()
   for (const e of S.entries) {
     const m = e.id.match(/^imdb:(tt[0-9]+)(?::s([0-9]+)e([0-9]+))?$/)
-    // An imdb: id is a film or an episode. Anything else with a season and an episode is a track of an album
-    // (mb:, discogs: and album: ids carry disc and track in that suffix), and is grouped by its series key so an
-    // album is one tile with one row per track instead of one loose video per file.
     const music = !m && e.season != null
     const kind = !m ? (music ? 'album' : 'video') : m[2] ? 'show' : 'movie'
     const key = kind === 'video' ? 'v:' + e.id + '/' + e.sha256 : music ? 'album:' + e.seriesKey : kind + ':' + m[1]
@@ -3012,13 +2686,7 @@ function buildTiles () {
   for (const t of mergeAlbums(tiles)) tiles.set(t.key, t)
   return [...tiles.values()].sort((a, b) => (a.album || a.title).localeCompare(b.album || b.title) || a.title.localeCompare(b.title))
 }
-// An album is its artist and its name, not its release id: a peer that tagged by release group and another that
-// tagged by release announce the same album under two ids, and both land here as one tile. A track held twice is one
-// row, playing the copy saved here (or the larger one). The album's name is what most of its tracks' titles say, so
-// one badly tagged track ("Untitled album") neither renames the album nor splits it off.
-// Case, width and punctuation fold away; so do the accents of Latin and Greek letters. A mark stays where its
-// script uses it as a letter: Cyrillic й and ё, and the marks of Indic, Arabic and other scripts. Turkish has two
-// i's; both fold to i, and a Greek final sigma folds to σ.
+// Merge by artist and album across release IDs. Fold accents only on Latin and Greek letters.
 const ACCENT_BASE = /[A-Za-z\\u00C0-\\u024F\\u1E00-\\u1EFF\\u2C60-\\u2C7F\\uA720-\\uA7FF\\u0370-\\u03FF\\u1F00-\\u1FFF]/
 const fold = s => String(s || '').toLowerCase().normalize('NFKD')
   .replace(/(.)[\\u0300-\\u036F]+/gu, (all, base) => ACCENT_BASE.test(base) ? base : all)
@@ -3079,8 +2747,7 @@ function mergeAlbums (tiles) {
       album,
       // A YouTube copy beside a release is one more copy, not one more release.
       releases: parts.filter(p => !p.items.every(i => isYt(i.e))).length,
-      // Every announce this tile folded, across all its releases: a delete must reach the sibling release ids, not just
-      // the one that happened to sort first, or the tile regroups from the survivors and the album reappears.
+      // Delete every merged release or the tile will reappear.
       keys: parts.flatMap(p => p.items.map(i => i.e.key)),
       items: rows,
       saved: rows.filter(i => saved(i.e)).length,
@@ -3088,9 +2755,7 @@ function mergeAlbums (tiles) {
       seed: sleeveHash(fold(artist) + '\\n' + fold(album))
     }
   })
-  // One artist's albums sit side by side, so each takes its own sixth of the colour wheel: its hash picks a sixth,
-  // and a sibling already there moves it to the next free one. Taken in hash order, an album keeps its colour unless
-  // a newcomer lands on its sixth first, which is rare; up to six albums per artist never share a hue.
+  // Resolve hue collisions deterministically within each artist.
   const byArtist = new Map()
   for (const t of albums) {
     const k = fold(t.artist)
@@ -3116,8 +2781,6 @@ function tileLine (t) {
   }
   if (t.kind === 'album') {
     const discs = new Set(t.items.map(i => i.season)).size
-    // Size, not length: a length is known only once every track's header is read, and a shelf where some cards
-    // say minutes and others megabytes reads as noise. The album's own page says both.
     return [(discs > 1 ? plural(discs, 'disc', 'discs') + ' · ' : '') + plural(n, 'track', 'tracks'), size(t.items.reduce((sum, i) => sum + (i.e.size || 0), 0))].join(' · ')
   }
   const e = t.items[0].e
@@ -3129,13 +2792,6 @@ function tileState (t) {
   return ['On the network', '']
 }
 
-// ---- Music library
-// An album's picture is the one its own files carry: a FLAC PICTURE block, read from the bytes this relay already
-// holds (never a third party: Cover Art Archive from this page would tell it what the relay holds, and /v1/poster
-// serves IMDb ids only). Until one is found, and for albums that carry none, the album wears a sleeve made from its
-// name: a hue (spread across the artist's albums by mergeAlbums), and from a hash of artist and album a second hue,
-// a lightness, an angle and one of three cuts (a sweep, a record, a split), with the album's initials on top. The
-// same album is the same sleeve on every reload, and albums by one artist are told apart at a glance.
 function sleeveHash (s) {
   let x = 2166136261
   for (let i = 0; i < s.length; i++) x = Math.imul(x ^ s.charCodeAt(i), 16777619)
@@ -3171,7 +2827,6 @@ function albumArt (t, cls) {
   albumCover(t).then(src => { if (src) box.append(h('img', { class: 'sleeve-img', alt: '', src })) })
   return box
 }
-// Try four public files that this relay holds. A missing cover is not a reason to open a private or remote file.
 const covers = new Map() // tile key -> Promise of an object URL or null
 function albumCover (t) {
   if (!covers.has(t.key)) {
@@ -3185,8 +2840,7 @@ function albumCover (t) {
   }
   return covers.get(t.key)
 }
-// Walks a FLAC file's metadata blocks (after an ID3 tag, if one leads) through 16 KB range reads, and returns the
-// PICTURE block's image as an object URL.
+// FLAC metadata lengths are 24-bit big-endian.
 async function flacPicture (e) {
   const url = resolveStreamUrl(e.streamUrl)
   const read = async (at, n) => {
@@ -3231,7 +2885,6 @@ async function flacPicture (e) {
   if (!/^image[/](jpeg|png|webp|gif)$/.test(mime) || p + 4 + length > pick.length) return null
   return URL.createObjectURL(new Blob([pick.subarray(p + 4, p + 4 + length)], { type: mime }))
 }
-// The album's running time, once every track's header has been read (its page reads them all); 0 until then.
 function albumSecs (t) {
   let secs = 0
   for (const i of t.items) {
@@ -3241,27 +2894,18 @@ function albumSecs (t) {
   }
   return secs
 }
-// What a copy of the album is: "FLAC 24-bit 44.1 kHz". The full verdict (bitrate, "lossless container") is the
-// album page's; this is the one fact a listener sorts a shelf by. The shelf reads one track's header per album,
-// and once a page has read them all it says what most tracks are.
 function shortQuality (d) {
   const a = d && d.media && (d.media.audio || [])[0]
   if (!a) return ''
   return [a.codec, a.depth ? a.depth + '-bit' : '', a.rate ? (a.rate / 1000) + ' kHz' : ''].filter(Boolean).join(' ')
 }
-// What a copy is, for a card, an album's page and a track's line: a YouTube or SoundCloud copy is named by where it came from.
 const copyQuality = (e, d) => isYt(e) ? YT_LABEL : isSc(e) ? SC_LABEL : shortQuality(d)
-// An album that holds a YouTube copy beside another one (rows playing it, or kept as a second copy of a row).
 const hasYt = t => t.items.some(i => isYt(i.e) || (i.alts || []).some(isYt))
 const allYt = t => t.items.every(i => isYt(i.e) && !(i.alts || []).some(a => !isYt(a)))
 function toggleAlbum (t) {
   if (tileOf(queue[queueIndex])?.key === t.key && canToggleMusic()) musicToggle('selection')
   else startQueue(albumTracks(t), null, t.title)
 }
-// One card: the album's own cover, its name and who made it. The same card stands in the Listen grid, in a Home
-// row and in Find. What a copy is made of belongs on the album's page, not on sixty cards: a shelf that read one
-// file header per album asked the relay for sixty headers to draw a wall of small print nobody reads.
-// ---- Liked Songs: canonicalSongId strips featured artist credits so the same song matches across copies & albums.
 const LIKED_KEY = 'peartube.likedSongs.v1'
 const ICON_HEART = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.4l-1.35-1.23C5.85 14.82 2.75 12 2.75 8.5 2.75 5.65 4.98 3.5 7.8 3.5c1.6 0 3.14.75 4.2 1.94C13.06 4.25 14.6 3.5 16.2 3.5c2.82 0 5.05 2.15 5.05 5 0 3.5-3.1 6.32-7.9 10.68L12 20.4z"/></svg>'
 const likedMap = new Map()
@@ -3402,8 +3046,6 @@ function albumCard (t) {
         h('span', { class: 'album-name' }, t.album),
         h('span', { class: 'album-artist' }, t.artist || 'Unknown artist'))))
 }
-// An artist wears the sleeves of up to three of their albums, stacked. Nothing in the system holds a picture of a
-// person, and this page never asks a stranger for one.
 function artistCard (a) {
   return h('a', { class: 'artist-card', href: '#artist/' + encodeURIComponent(a.name) },
     h('span', { class: 'stack' }, a.albums.slice(0, 3).map((t, n) => albumArt(t, 'l' + n))),
@@ -3423,8 +3065,6 @@ function artistList (albums) {
 }
 const albumTracksList = albums => albums.flatMap(t => t.items.map(i => ({ t, i })))
   .sort((a, b) => trackName(a.i.e).localeCompare(trackName(b.i.e)))
-// Continue watching: where this browser stopped, remembered locally. No protocol change,
-// no relay state; a different browser starts its own list.
 const WATCH_KEY = 'peartube-watch'
 let watchStore = {}
 try { watchStore = JSON.parse(localStorage.getItem(WATCH_KEY) || '{}') || {} } catch {}
@@ -3452,24 +3092,12 @@ function resumeTiles (tiles) {
   }
   return out.sort((a, b) => b.w.t - a.w.t).slice(0, 6)
 }
-function artImg (t, kind, cls) {
-  const img = h('img', { class: cls || '', alt: '', loading: 'lazy', decoding: 'async', fetchpriority: 'low' })
-  if (!t.imdb) { img.style.display = 'none'; return img }
-  img.src = '/v1/' + kind + '/' + t.imdb
-  img.onerror = () => {
-    if (kind !== 'poster') { img.onerror = () => { img.style.visibility = 'hidden' }; img.src = '/v1/poster/' + t.imdb }
-    else img.style.visibility = 'hidden'
-  }
-  return img
-}
-// Time left, in words: "1 h 36 min left", "31 min left". A clock reading 1:36:12 is a position, not a length.
 function timeLeft (secs) {
   const m = Math.max(1, Math.round(Math.max(0, secs) / 60))
   const hrs = Math.floor(m / 60)
   const mins = m % 60
   return (hrs ? hrs + ' h' + (mins ? ' ' + mins + ' min' : '') : mins + ' min') + ' left'
 }
-// A wide picture for a title: the backdrop IMDb has for it, or a generated geometric card when it has none.
 function wideArt (t) {
   const fallback = generatedPoster(t.title, 'wide', t.kind)
   if (!t.imdb) return h('span', { class: 'wide-art' }, fallback)
@@ -3483,8 +3111,6 @@ function wideArt (t) {
 function progressBar (pct) {
   return pct ? h('span', { class: 'tile-progress' }, h('span', { style: 'width:' + Math.round(pct * 100) + '%' })) : null
 }
-// A clip has no poster, and a half-watched title is found by its picture sooner than by its name: both are wide
-// tiles, with what is left of them drawn on the picture.
 function wideTile (t, line, pct, onclick) {
   return h('button', { class: 'tile wide', 'data-tile': t.key, onclick },
     h('span', { class: 'tile-art' }, wideArt(t), progressBar(pct)),
@@ -3496,7 +3122,6 @@ let libShown = 60
 let libSignature = ''
 let watchSaved = false
 const KINDS = [['all', 'All', ''], ['movie', 'Movies', 'movies'], ['show', 'Series', 'series'], ['video', 'Clips', 'clips']]
-// One poster of the video grid: what it is, where it comes from, and whether a copy is saved here.
 function videoTile (t) {
   const [state, tone] = tileState(t)
   return h('a', { class: 'tile', 'data-tile': t.key, href: '#title/' + encodeURIComponent(t.key) },
@@ -3505,17 +3130,12 @@ function videoTile (t) {
     h('span', { class: 'tile-meta' }, [tileLine(t), sourceName(t.items[0].e.source)].filter(Boolean).join(' · ')),
     h('span', { class: 'tile-meta' + (tone ? ' ' + tone : '') }, state))
 }
-// What an empty place says: why it is empty, then the way to fill it.
 function emptyNote (text) {
   if (S.offline) return h('div', { class: 'empty' }, 'Cannot reach the relay.')
   if (!S.loaded && !needsToken) return h('div', { class: 'empty' }, 'Loading the library…')
   return h('div', { class: 'empty' }, text, h('div', { class: 'empty-acts' }, h('a', { class: 'btn primary', href: '#add' }, 'Add to library')))
 }
 
-// ---- Home: what is not finished first, then the start of each room. One line of each; the room holds the rest.
-// Keep playing holds video and music in one list, newest first. A video counts while it is between a fiftieth and
-// nineteen twentieths watched; the music counts while a queue is loaded and not finished. Newest means when a
-// person last moved one of them on, never when this page restored it.
 const KEEP_MAX = 4
 const HOME_ALBUMS = 8
 const HOME_VIDEOS = 8
@@ -3578,21 +3198,6 @@ function homeRow (title, all, href, body) {
     h('div', { class: 'row-head' }, h('h2', null, title), all ? h('a', { class: 'row-all', href }, all) : null),
     body)
 }
-function pickSurpriseVideo (videos, excludeKey) {
-  const unwatchedLocal = videos.filter(t => t.key !== excludeKey && t.saved === t.items.length && !t.items.some(i => watchStore[watchId(i.e)]))
-  let pool = unwatchedLocal
-  if (!pool.length) pool = videos.filter(t => t.key !== excludeKey && t.saved > 0)
-  if (!pool.length) pool = videos.filter(t => t.key !== excludeKey)
-  if (!pool.length) pool = videos
-  if (!pool.length) return null
-  return pool[Math.floor(Math.random() * pool.length)]
-}
-function playSurpriseVideo (videos) {
-  const pick = pickSurpriseVideo(videos, '')
-  if (!pick) return
-  const up = nextUp(pick)
-  play(up.i.e)
-}
 function heroIcon (kind) {
   const paths = {
     play: '<path d="M8 5.5v13l11-6.5z" fill="currentColor" stroke="none"/>',
@@ -3637,30 +3242,20 @@ function heroTitleEl (imdb, title, isLong) {
   wrap.appendChild(logo)
   return wrap
 }
-// ==== Curated Zero-Duplicate Discovery Shelves (parity with Android/iOS/Desktop/TV catalog_shelves) ====
 const CURATED_SHELVES = [
-  { id: 'home_trending_movies', title: 'Trending Movies', type: 'movie', list: 'top', genre: '' },
-  { id: 'home_trending_series', title: 'Trending TV Shows', type: 'series', list: 'top', genre: '' },
-  { id: 'home_scifi_movies', title: 'Sci-Fi & Future Cinema', type: 'movie', list: 'top', genre: 'Sci-Fi' },
-  { id: 'home_drama_series', title: 'Acclaimed Drama Series', type: 'series', list: 'imdbRating', genre: 'Drama' },
-  { id: 'home_action_movies', title: 'Action & Adventure', type: 'movie', list: 'top', genre: 'Action' },
-  { id: 'home_crime_series', title: 'Crime & Mystery Series', type: 'series', list: 'top', genre: 'Crime' },
-  { id: 'home_thriller_movies', title: 'Edge-of-Your-Seat Thrillers', type: 'movie', list: 'top', genre: 'Thriller' },
-  { id: 'home_comedy_series', title: 'Comedy Series', type: 'series', list: 'top', genre: 'Comedy' },
-  { id: 'home_top_rated_movies', title: 'Critically Acclaimed Films', type: 'movie', list: 'imdbRating', genre: '' },
-  { id: 'home_scifi_series', title: 'Sci-Fi & Fantasy Series', type: 'series', list: 'top', genre: 'Sci-Fi' },
-  { id: 'home_mystery_movies', title: 'Mystery & Detective Films', type: 'movie', list: 'top', genre: 'Mystery' },
-  { id: 'home_thriller_series', title: 'Binge-Worthy Thriller Series', type: 'series', list: 'top', genre: 'Thriller' },
-  { id: 'home_horror_movies', title: 'Horror & Midnight Cinema', type: 'movie', list: 'top', genre: 'Horror' },
-  { id: 'home_top_rated_series', title: 'Highest Rated TV Series', type: 'series', list: 'imdbRating', genre: '' },
-  { id: 'home_docs_movies', title: 'Documentaries & True Stories', type: 'movie', list: 'top', genre: 'Documentary' },
-  { id: 'home_fantasy_movies', title: 'Epic Fantasy & Adventure', type: 'movie', list: 'top', genre: 'Fantasy' },
-  { id: 'home_action_series', title: 'Action & Spy Series', type: 'series', list: 'top', genre: 'Action' },
-  { id: 'home_comedy_movies', title: 'Comedy Films', type: 'movie', list: 'top', genre: 'Comedy' },
-  { id: 'home_docs_series', title: 'Docuseries & Real World', type: 'series', list: 'top', genre: 'Documentary' },
-  { id: 'home_animation_movies', title: 'Animation & Family', type: 'movie', list: 'top', genre: 'Animation' }
-]
+  ['home_trending_movies', 'Trending Movies', 'movie', 'top', ''], ['home_trending_series', 'Trending TV Shows', 'series', 'top', ''],
+  ['home_scifi_movies', 'Sci-Fi & Future Cinema', 'movie', 'top', 'Sci-Fi'], ['home_drama_series', 'Acclaimed Drama Series', 'series', 'imdbRating', 'Drama'],
+  ['home_action_movies', 'Action & Adventure', 'movie', 'top', 'Action'], ['home_crime_series', 'Crime & Mystery Series', 'series', 'top', 'Crime'],
+  ['home_thriller_movies', 'Edge-of-Your-Seat Thrillers', 'movie', 'top', 'Thriller'], ['home_comedy_series', 'Comedy Series', 'series', 'top', 'Comedy'],
+  ['home_top_rated_movies', 'Critically Acclaimed Films', 'movie', 'imdbRating', ''], ['home_scifi_series', 'Sci-Fi & Fantasy Series', 'series', 'top', 'Sci-Fi'],
+  ['home_mystery_movies', 'Mystery & Detective Films', 'movie', 'top', 'Mystery'], ['home_thriller_series', 'Binge-Worthy Thriller Series', 'series', 'top', 'Thriller'],
+  ['home_horror_movies', 'Horror & Midnight Cinema', 'movie', 'top', 'Horror'], ['home_top_rated_series', 'Highest Rated TV Series', 'series', 'imdbRating', ''],
+  ['home_docs_movies', 'Documentaries & True Stories', 'movie', 'top', 'Documentary'], ['home_fantasy_movies', 'Epic Fantasy & Adventure', 'movie', 'top', 'Fantasy'],
+  ['home_action_series', 'Action & Spy Series', 'series', 'top', 'Action'], ['home_comedy_movies', 'Comedy Films', 'movie', 'top', 'Comedy'],
+  ['home_docs_series', 'Docuseries & Real World', 'series', 'top', 'Documentary'], ['home_animation_movies', 'Animation & Family', 'movie', 'top', 'Animation']
+].map(([id, title, type, list, genre]) => ({ id, title, type, list, genre }))
 const curatedCache = new Map()
+const curatedWaveLoading = new Set()
 const similarTitlesCache = new Map()
 const shelfSessionSeed = ((Math.floor(Math.random() * 0x7fffffff) ^ (Date.now() & 0x7fffffff)) >>> 0) || 1
 let curatedStageItem = null
@@ -3670,141 +3265,65 @@ let catSheetSeq = 0
 function hashScope32 (text) {
   let hVal = 0x811c9dc5
   const s = String(text || '')
-  for (let i = 0; i < s.length; i++) {
-    hVal ^= s.charCodeAt(i)
-    hVal = Math.imul(hVal, 0x01000193) >>> 0
-  }
+  for (let i = 0; i < s.length; i++) { hVal ^= s.charCodeAt(i); hVal = Math.imul(hVal, 0x01000193) >>> 0 }
   return hVal >>> 0
 }
 function nextSeededUnit (state) {
   state.v = (state.v + 0x6d2b79f5) >>> 0
   let t = state.v
-  t = Math.imul(t ^ (t >>> 15), t | 1)
-  t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+  t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296
 }
 function shuffleForSession (items, scopeKey) {
   if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? items.slice() : []
-  const out = items.slice()
-  const rng = { v: ((shelfSessionSeed ^ hashScope32(scopeKey)) >>> 0) || 1 }
-  for (let i = out.length - 1; i > 0; i--) {
-    const j = Math.floor(nextSeededUnit(rng) * (i + 1))
-    const tmp = out[i]
-    out[i] = out[j]
-    out[j] = tmp
-  }
+  const out = items.slice(), rng = { v: ((shelfSessionSeed ^ hashScope32(scopeKey)) >>> 0) || 1 }
+  for (let i = out.length - 1; i > 0; i--) { const j = Math.floor(nextSeededUnit(rng) * (i + 1)), tmp = out[i]; out[i] = out[j]; out[j] = tmp }
   return out
 }
 const CANONICAL_SIMILAR_GENRES = {
-  action: 'Action',
-  'action & adventure': 'Action',
-  adventure: 'Adventure',
-  animation: 'Animation',
-  biography: 'Biography',
-  comedy: 'Comedy',
-  crime: 'Crime',
-  documentary: 'Documentary',
-  drama: 'Drama',
-  family: 'Family',
-  fantasy: 'Fantasy',
-  history: 'History',
-  horror: 'Horror',
-  music: 'Music',
-  mystery: 'Mystery',
-  romance: 'Romance',
-  'sci-fi': 'Sci-Fi',
-  'science fiction': 'Sci-Fi',
-  'sci-fi & fantasy': 'Sci-Fi',
-  thriller: 'Thriller',
-  war: 'War',
-  western: 'Western'
+  action: 'Action', 'action & adventure': 'Action', adventure: 'Adventure', animation: 'Animation', biography: 'Biography',
+  comedy: 'Comedy', crime: 'Crime', documentary: 'Documentary', drama: 'Drama', family: 'Family', fantasy: 'Fantasy',
+  history: 'History', horror: 'Horror', music: 'Music', mystery: 'Mystery', romance: 'Romance',
+  'sci-fi': 'Sci-Fi', 'science fiction': 'Sci-Fi', 'sci-fi & fantasy': 'Sci-Fi', thriller: 'Thriller', war: 'War', western: 'Western'
 }
-function canonicalSimilarGenre (raw) {
-  const key = String(raw || '').trim().toLowerCase()
-  return CANONICAL_SIMILAR_GENRES[key] || ''
-}
+const canonicalSimilarGenre = raw => CANONICAL_SIMILAR_GENRES[String(raw || '').trim().toLowerCase()] || ''
 function similarQuerySpecs (mediaType, genres) {
-  const mt = mediaType === 'series' ? 'series' : 'movie'
-  const picked = []
-  for (const g of Array.isArray(genres) ? genres : []) {
-    const canon = canonicalSimilarGenre(g)
-    if (canon && !picked.includes(canon)) picked.push(canon)
-    if (picked.length >= 2) break
-  }
-  if (picked.length >= 2) {
-    return [
-      { type: mt, list: 'top', genre: picked[0] },
-      { type: mt, list: 'imdbRating', genre: picked[0] },
-      { type: mt, list: 'top', genre: picked[1] }
-    ]
-  }
-  if (picked.length === 1) {
-    return [
-      { type: mt, list: 'top', genre: picked[0] },
-      { type: mt, list: 'imdbRating', genre: picked[0] }
-    ]
-  }
-  return [
-    { type: mt, list: 'top', genre: '' },
-    { type: mt, list: 'imdbRating', genre: '' }
-  ]
+  const mt = mediaType === 'series' ? 'series' : 'movie', picked = []
+  for (const g of Array.isArray(genres) ? genres : []) { const c = canonicalSimilarGenre(g); if (c && !picked.includes(c)) picked.push(c); if (picked.length >= 2) break }
+  if (picked.length >= 2) return [{ type: mt, list: 'top', genre: picked[0] }, { type: mt, list: 'imdbRating', genre: picked[0] }, { type: mt, list: 'top', genre: picked[1] }]
+  const g0 = picked[0] || ''
+  return [{ type: mt, list: 'top', genre: g0 }, { type: mt, list: 'imdbRating', genre: g0 }]
 }
 function rankSimilarTitles (target, candidates, limit) {
-  const maxItems = limit || 18
-  const targetImdb = normCatalogId(target)
-  const targetType = target && target.type === 'series' ? 'series' : 'movie'
-  const targetTitleNorm = String((target && target.title) || '').trim().toLowerCase()
-  const targetYear = Number(target && target.year) || 0
+  const maxItems = limit || 18, targetImdb = normCatalogId(target), targetType = target?.type === 'series' ? 'series' : 'movie'
+  const targetTitleNorm = String(target?.title || '').trim().toLowerCase(), targetYear = Number(target?.year) || 0
   const targetGenres = []
-  for (const g of Array.isArray(target && target.genres) ? target.genres : []) {
-    const canon = canonicalSimilarGenre(g)
-    if (canon && !targetGenres.includes(canon)) targetGenres.push(canon)
-  }
-  const targetGenreSet = new Set(targetGenres)
-  const primaryGenre = targetGenres[0] || ''
-  const dedup = new Map()
+  for (const g of Array.isArray(target?.genres) ? target.genres : []) { const c = canonicalSimilarGenre(g); if (c && !targetGenres.includes(c)) targetGenres.push(c) }
+  const targetGenreSet = new Set(targetGenres), primaryGenre = targetGenres[0] || '', dedup = new Map()
+  const richOf = x => (Array.isArray(x?.genres) ? x.genres.length : 0) + (x?.rating ? 1 : 0)
   for (const it of Array.isArray(candidates) ? candidates : []) {
     const id = normCatalogId(it)
-    if (!id) continue
-    if (targetImdb && id === targetImdb) continue
-    const candTitleNorm = String(it.title || '').trim().toLowerCase()
-    const candType = it.type === 'series' ? 'series' : 'movie'
-    if (targetTitleNorm && candTitleNorm === targetTitleNorm && candType === targetType) continue
+    if (!id || (targetImdb && id === targetImdb)) continue
+    if (targetTitleNorm && String(it.title || '').trim().toLowerCase() === targetTitleNorm && (it.type === 'series' ? 'series' : 'movie') === targetType) continue
     const prev = dedup.get(id)
-    const prevRich = prev ? ((Array.isArray(prev.genres) ? prev.genres.length : 0) + (prev.rating ? 1 : 0)) : -1
-    const nextRich = (Array.isArray(it.genres) ? it.genres.length : 0) + (it.rating ? 1 : 0)
-    if (!prev || nextRich > prevRich) dedup.set(id, it)
+    if (!prev || richOf(it) > richOf(prev)) dedup.set(id, it)
   }
-  const scored = []
-  for (const [id, it] of dedup.entries()) {
-    const candGenres = new Set()
-    for (const g of Array.isArray(it.genres) ? it.genres : []) {
-      const canon = canonicalSimilarGenre(g)
-      if (canon) candGenres.add(canon)
-    }
+  const scored = [...dedup.entries()].map(([id, it]) => {
+    const candGenres = new Set((Array.isArray(it.genres) ? it.genres : []).map(canonicalSimilarGenre).filter(Boolean))
     let shared = 0
-    for (const g of candGenres) {
-      if (targetGenreSet.has(g)) shared += 1
-    }
+    for (const g of candGenres) if (targetGenreSet.has(g)) shared++
     const unionSize = targetGenreSet.size + candGenres.size - shared
-    let score = unionSize > 0 ? (shared / unionSize) * 5.0 : 0
-    if (primaryGenre && candGenres.has(primaryGenre)) score += 1.5
-    if (shared >= 2) score += 1.2
+    let score = (unionSize > 0 ? (shared / unionSize) * 5.0 : 0) + (primaryGenre && candGenres.has(primaryGenre) ? 1.5 : 0) + (shared >= 2 ? 1.2 : 0)
     const candYear = Number(it.year) || 0
     if (targetYear > 0 && candYear > 0) {
       const diff = Math.abs(targetYear - candYear)
-      if (diff <= 3) score += 1.0
-      else if (diff <= 8) score += 0.6
-      else if (diff <= 15) score += 0.25
+      score += diff <= 3 ? 1.0 : diff <= 8 ? 0.6 : diff <= 15 ? 0.25 : 0
     }
     const ratingVal = parseFloat(String(it.rating || ''))
-    if (Number.isFinite(ratingVal) && ratingVal > 0) {
-      score += Math.max(0, Math.min(4.5, ratingVal - 5.5)) * 0.35
-    }
-    const jitterRng = { v: ((shelfSessionSeed ^ hashScope32('sim:' + (targetImdb || targetTitleNorm) + ':' + id)) >>> 0) || 1 }
-    score += nextSeededUnit(jitterRng) * 0.45
-    scored.push({ id, item: it, score })
-  }
+    if (Number.isFinite(ratingVal) && ratingVal > 0) score += Math.max(0, Math.min(4.5, ratingVal - 5.5)) * 0.35
+    score += nextSeededUnit({ v: ((shelfSessionSeed ^ hashScope32('sim:' + (targetImdb || targetTitleNorm) + ':' + id)) >>> 0) || 1 }) * 0.45
+    return { id, item: it, score }
+  })
   scored.sort((a, b) => (b.score - a.score) || a.id.localeCompare(b.id))
   return scored.slice(0, maxItems).map(x => x.item)
 }
@@ -3819,7 +3338,12 @@ async function loadSimilarTitles (target) {
   // but not kept, so the next open asks the engine again.
   let final = !imdb
   if (imdb) {
-    const simRes = await api('/v1/catalog/similar/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(mt) + '&limit=18').catch(() => null)
+    let simUrl = '/v1/catalog/similar/' + encodeURIComponent(imdb) + '?type=' + encodeURIComponent(mt) + '&limit=18'
+    if (Array.isArray(target?.genres) && target.genres.length) simUrl += '&genres=' + encodeURIComponent(target.genres.join(','))
+    if (target?.year) simUrl += '&year=' + encodeURIComponent(String(target.year))
+    if (target?.title) simUrl += '&title=' + encodeURIComponent(String(target.title))
+    if (typeof shelfSessionSeed !== 'undefined') simUrl += '&seed=' + encodeURIComponent(String(shelfSessionSeed))
+    const simRes = await api(simUrl).catch(() => null)
     const simItems = simRes && Array.isArray(simRes.items) ? simRes.items : []
     final = Boolean(simRes) && !simRes.provisional
     if (simItems.length) {
@@ -3962,18 +3486,18 @@ function collectUniqueSimilar (st, rawItems) {
   }
   return added
 }
-async function loadMoreSimilarPage (st) {
+function catalogBrowseUrl (spec, skip) {
+  return '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) +
+    (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '') + (skip != null ? '&skip=' + skip : '')
+}
+function loadMoreSimilarPage (st) {
+  return _loadMoreSimilarPage(st)
+}
+async function _loadMoreSimilarPage (st) {
   if (!st || st.loading || st.done || tab !== 'similar' || st.seq !== similarSeq) return
-  if (S.status && S.status.privateRouting) {
-    st.done = true
-    updateSimilarHeader(st)
-    paintSimilarStatus(st)
-    return
-  }
-  st.loading = true
-  st.error = ''
-  updateSimilarHeader(st)
-  paintSimilarStatus(st)
+  if (S.status && S.status.privateRouting) { st.done = true; updateSimilarHeader(st); paintSimilarStatus(st); return }
+  st.loading = true; st.error = ''
+  updateSimilarHeader(st); paintSimilarStatus(st)
   if (!st.items.length) addSimilarSkeletons(12)
   let added = []
   try {
@@ -3989,117 +3513,68 @@ async function loadMoreSimilarPage (st) {
     while (!added.length && st.primaryDone && st.seedQueue.length > 0 && hops < 3) {
       const nextSeed = st.seedQueue.shift()
       if (!nextSeed || st.expandedSeeds.has(nextSeed)) continue
-      st.expandedSeeds.add(nextSeed)
-      hops++
+      st.expandedSeeds.add(nextSeed); hops++
       const r = await api('/v1/catalog/similar/' + encodeURIComponent(nextSeed) + '?type=' + encodeURIComponent(st.mediaType) + '&limit=40&skip=0').catch(() => null)
       if (st.seq !== similarSeq || tab !== 'similar') return
-      const got = (r && Array.isArray(r.items)) ? r.items : []
-      added = collectUniqueSimilar(st, got)
+      added = collectUniqueSimilar(st, (r && Array.isArray(r.items)) ? r.items : [])
     }
     while (!added.length && st.primaryDone && !st.seedQueue.length && st.browseIdx < st.browseSpecs.length) {
-      const spec = st.browseSpecs[st.browseIdx]
-      const url = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '') + '&skip=' + st.browseSkip
-      const r = await api(url).catch(() => null)
+      const r = await api(catalogBrowseUrl(st.browseSpecs[st.browseIdx], st.browseSkip)).catch(() => null)
       if (st.seq !== similarSeq || tab !== 'similar') return
       const got = (r && Array.isArray(r.items)) ? r.items : []
-      if (!got.length) {
-        st.browseIdx++
-        st.browseSkip = 0
-      } else {
+      if (!got.length) { st.browseIdx++; st.browseSkip = 0 }
+      else {
         st.browseSkip += got.length
         added = collectUniqueSimilar(st, got)
-        if (!added.length && st.browseSkip > 200) {
-          st.browseIdx++
-          st.browseSkip = 0
-        }
+        if (!added.length && st.browseSkip > 200) { st.browseIdx++; st.browseSkip = 0 }
       }
     }
-    if (!added.length && st.primaryDone && !st.seedQueue.length && st.browseIdx >= st.browseSpecs.length) {
-      st.done = true
-    }
+    if (!added.length && st.primaryDone && !st.seedQueue.length && st.browseIdx >= st.browseSpecs.length) st.done = true
   } catch (err) {
     if (st.seq !== similarSeq || tab !== 'similar') return
     st.error = (err && err.message) ? err.message : 'Could not load more similar titles.'
   } finally {
     if (st.seq === similarSeq) {
-      clearSimilarSkeletons()
-      st.loading = false
+      clearSimilarSkeletons(); st.loading = false
       if (added.length) appendSimilarCards(st, added)
-      updateSimilarHeader(st)
-      paintSimilarStatus(st)
+      updateSimilarHeader(st); paintSimilarStatus(st)
       const sent = $('similarSentinel')
-      if (!st.done && !st.error && tab === 'similar' && sent && st.items.length < 240) {
-        const rect = sent.getBoundingClientRect()
-        if (rect.top <= window.innerHeight + 480) {
-          requestAnimationFrame(() => loadMoreSimilarPage(st))
-        }
+      if (!st.done && !st.error && tab === 'similar' && sent && st.items.length < 240 && sent.getBoundingClientRect().top <= window.innerHeight + 480) {
+        requestAnimationFrame(() => loadMoreSimilarPage(st))
       }
     }
   }
 }
 function showSimilarPage (arg) {
   stopSimilarPage()
-  const seq = ++similarSeq
-  const parsed = parseSimilarArg(arg)
+  const seq = ++similarSeq, parsed = parseSimilarArg(arg)
   const seeded = similarPageSeeds.get(parsed.key) || null
   const libTile = parsed.seedImdb ? findLibraryTileByImdb(parsed.seedImdb) : null
-  const target = (seeded && seeded.target) || {
-    imdbId: parsed.seedImdb,
-    title: parsed.seedTitle || (libTile && libTile.title) || '',
-    type: parsed.mt,
-    year: (libTile && libTile.year) || null,
-    genres: []
-  }
+  const target = (seeded && seeded.target) || { imdbId: parsed.seedImdb, title: parsed.seedTitle || (libTile && libTile.title) || '', type: parsed.mt, year: (libTile && libTile.year) || null, genres: [] }
+  const seedImdb = parsed.seedImdb || normCatalogId(target)
   const st = {
-    seq,
-    key: parsed.key,
-    mediaType: parsed.mt,
-    seedImdb: parsed.seedImdb || normCatalogId(target),
-    seedTitle: target.title || '',
+    seq, key: parsed.key, mediaType: parsed.mt, seedImdb, seedTitle: target.title || '',
     genres: Array.isArray(target.genres) ? target.genres.slice() : [],
-    seen: new Set(),
-    items: [],
-    primarySkip: 0,
-    primaryDone: !(parsed.seedImdb || normCatalogId(target)),
-    seedQueue: [],
-    expandedSeeds: new Set(),
-    browseSpecs: similarQuerySpecs(parsed.mt, target.genres),
-    browseIdx: 0,
-    browseSkip: 0,
-    loading: false,
-    done: false,
-    error: ''
-  }
-  if (st.seedImdb) {
-    st.seen.add(st.seedImdb)
-    st.expandedSeeds.add(st.seedImdb)
+    seen: new Set(seedImdb ? [seedImdb] : []), items: [], primarySkip: 0, primaryDone: !seedImdb,
+    seedQueue: [], expandedSeeds: new Set(seedImdb ? [seedImdb] : []),
+    browseSpecs: similarQuerySpecs(parsed.mt, target.genres), browseIdx: 0, browseSkip: 0,
+    loading: false, done: false, error: ''
   }
   similarState = st
-  const grid = $('similarGrid')
-  if (grid) grid.replaceChildren()
+  $('similarGrid')?.replaceChildren()
   const initial = (seeded && Array.isArray(seeded.initialItems)) ? seeded.initialItems : []
-  if (initial.length) {
-    const added = collectUniqueSimilar(st, initial)
-    st.primarySkip = initial.length
-    appendSimilarCards(st, added)
-  }
-  updateSimilarHeader(st)
-  paintSimilarStatus(st)
+  if (initial.length) { st.primarySkip = initial.length; appendSimilarCards(st, collectUniqueSimilar(st, initial)) }
+  updateSimilarHeader(st); paintSimilarStatus(st)
   const sent = $('similarSentinel')
   if (sent && typeof IntersectionObserver !== 'undefined') {
-    similarObserver = new IntersectionObserver(entries => {
-      if (entries.some(e => e.isIntersecting)) loadMoreSimilarPage(st)
-    }, { rootMargin: '480px 0px' })
+    similarObserver = new IntersectionObserver(entries => { if (entries.some(e => e.isIntersecting)) loadMoreSimilarPage(st) }, { rootMargin: '480px 0px' })
     similarObserver.observe(sent)
   }
   if (st.seedImdb && (!st.seedTitle || !st.genres.length)) {
     api('/v1/catalog/title/' + encodeURIComponent(st.seedImdb) + '?optional=1&type=' + encodeURIComponent(st.mediaType)).then(det => {
       if (!det || st.seq !== similarSeq || tab !== 'similar') return
       if (!st.seedTitle && det.title) st.seedTitle = det.title
-      if (Array.isArray(det.genres) && det.genres.length) {
-        st.genres = det.genres.slice()
-        st.browseSpecs = similarQuerySpecs(st.mediaType, st.genres)
-      }
+      if (Array.isArray(det.genres) && det.genres.length) { st.genres = det.genres.slice(); st.browseSpecs = similarQuerySpecs(st.mediaType, st.genres) }
       updateSimilarHeader(st)
     }).catch(() => {})
   }
@@ -4125,119 +3600,74 @@ function findLibraryTileByImdb (imdb) {
   const clean = imdb.toLowerCase().replace(/^imdb:/, '')
   return libraryTiles().find(t => t.imdb && t.imdb.toLowerCase() === clean) || null
 }
-function stageFactsLine (item, libTile) {
-  const parts = []
-  if (item.year) parts.push(String(item.year))
-  if (item.runtime) parts.push(String(item.runtime))
-  if (item.rating) parts.push('★ ' + String(item.rating))
-  if (Array.isArray(item.genres) && item.genres.length) parts.push(item.genres.slice(0, 2).join(' · '))
-  if (libTile) parts.push(libTile.saved ? 'Saved here' : 'In your library')
-  return parts.join(' · ')
+function stageFactsLine (item, libTile, maxGenres = 2) {
+  return [
+    item.year ? String(item.year) : '',
+    item.runtime ? String(item.runtime) : '',
+    item.rating ? ('★ ' + String(item.rating)) : '',
+    Array.isArray(item.genres) && item.genres.length ? item.genres.slice(0, maxGenres).join(' · ') : '',
+    libTile ? (libTile.saved ? 'Saved here' : 'In your library') : ''
+  ].filter(Boolean).join(' · ')
 }
 function paintCinemaStage (box, item, libTile, albumsCount) {
   if (!box || !item) return
-  const imdb = normCatalogId(item)
-  const title = item.title || (libTile && libTile.title) || 'PearTube'
-  const bg = imdb
-    ? h('img', { class: 'cinema-stage-bg', src: '/v1/backdrop/' + encodeURIComponent(imdb) + '?optional=1', alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } })
-    : null
+  const imdb = normCatalogId(item), title = item.title || (libTile && libTile.title) || 'PearTube'
+  const bg = imdb ? h('img', { class: 'cinema-stage-bg', src: '/v1/backdrop/' + encodeURIComponent(imdb) + '?optional=1', alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } }) : null
   const logoEl = imdb
-    ? h('img', {
-      class: 'cinema-stage-logo',
-      // Art is optional: optional=1 answers a missing logo with 204, not a 404 that the console reports.
-      src: '/v1/logo/' + encodeURIComponent(imdb) + '?optional=1',
-      alt: title,
-      onerror: ev => { ev.currentTarget.replaceWith(h('h2', { class: 'cinema-stage-title' }, title)) }
-    })
+    ? h('img', { class: 'cinema-stage-logo', src: '/v1/logo/' + encodeURIComponent(imdb) + '?optional=1', alt: title, onerror: ev => { ev.currentTarget.replaceWith(h('h2', { class: 'cinema-stage-title' }, title)) } })
     : h('h2', { class: 'cinema-stage-title' }, title)
-  const facts = stageFactsLine(item, libTile)
-  const desc = item.description || item.overview || ''
-  const acts = []
-  if (libTile) {
-    acts.push(h('button', { class: 'btn primary', onclick: () => play(nextUp(libTile).i.e) }, heroIcon('play'), 'Play'))
-    acts.push(h('a', { class: 'btn', href: '#title/' + encodeURIComponent(libTile.key) }, 'Details'))
-  } else {
-    acts.push(h('button', {
-      class: 'btn primary',
-      onclick: ev => item.type === 'series' ? startCatalogSeriesQueue(item, false, ev.currentTarget) : playExternalTitle(item, ev.currentTarget)
-    }, heroIcon('play'), 'Play'))
-    acts.push(h('button', { class: 'btn', onclick: ev => openCatalogTitleSheet(item, ev.currentTarget) }, 'Details'))
-  }
+  const facts = stageFactsLine(item, libTile), desc = item.description || item.overview || ''
+  const acts = libTile
+    ? [h('button', { class: 'btn primary', onclick: () => play(nextUp(libTile).i.e) }, heroIcon('play'), 'Play'), h('a', { class: 'btn', href: '#title/' + encodeURIComponent(libTile.key) }, 'Details')]
+    : [h('button', { class: 'btn primary', onclick: ev => item.type === 'series' ? startCatalogSeriesQueue(item, false, ev.currentTarget) : playExternalTitle(item, ev.currentTarget) }, heroIcon('play'), 'Play'),
+       h('button', { class: 'btn', onclick: ev => openCatalogTitleSheet(item, ev.currentTarget) }, 'Details')]
   if (albumsCount > 0) acts.push(h('a', { class: 'btn', href: '#listen' }, 'Listen (' + albumsCount + ')'))
-  box.hidden = false
-  box.className = 'cinema-stage'
-  // replaceChildren prints a null argument as the text "null"; a title with no IMDb id has no backdrop.
+  box.hidden = false; box.className = 'cinema-stage'
   box.replaceChildren(...(bg ? [bg] : []),
-    h('div', { class: 'cinema-stage-body' },
-      logoEl,
-      facts ? h('div', { class: 'cinema-stage-facts' }, facts) : null,
-      desc ? h('p', { class: 'cinema-stage-desc' }, desc) : null,
-      h('div', { class: 'cinema-stage-acts' }, ...acts)))
+    h('div', { class: 'cinema-stage-body' }, logoEl, facts ? h('div', { class: 'cinema-stage-facts' }, facts) : null, desc ? h('p', { class: 'cinema-stage-desc' }, desc) : null, h('div', { class: 'cinema-stage-acts' }, ...acts)))
 }
 function renderHomeHero (albums, videos) {
   const box = $('homeHero')
-  if (curatedStageItem) {
-    paintCinemaStage(box, curatedStageItem, findLibraryTileByImdb(normCatalogId(curatedStageItem)), albums.length)
-    return
-  }
-  const resuming = resumeTiles(videos)
-  const first = resuming[0] || null
+  if (curatedStageItem) return paintCinemaStage(box, curatedStageItem, findLibraryTileByImdb(normCatalogId(curatedStageItem)), albums.length)
+  const first = resumeTiles(videos)[0] || null
   const featured = first ? first.t : (videos.find(t => t.imdb && t.saved === t.items.length) || videos.find(t => t.imdb) || videos[0] || null)
   if (featured) {
-    const mockItem = {
-      imdbId: featured.imdb || '',
-      title: featured.title,
-      year: featured.year || null,
-      type: featured.kind === 'show' ? 'series' : 'movie',
-      description: first ? (timeLeft(first.w.dur - first.w.at) + ' · Continue watching') : ''
-    }
-    paintCinemaStage(box, mockItem, featured, albums.length)
-    return
+    return paintCinemaStage(box, { imdbId: featured.imdb || '', title: featured.title, year: featured.year || null, type: featured.kind === 'show' ? 'series' : 'movie', description: first ? (timeLeft(first.w.dur - first.w.at) + ' · Continue watching') : '' }, featured, albums.length)
   }
   if (!albums.length) { box.hidden = true; box.replaceChildren(); return }
-  box.hidden = false
-  box.className = 'home-pair single'
+  box.hidden = false; box.className = 'home-pair single'
   const allTracks = albumTracksList(albums).map(p => p.i.e).filter(canQueue)
   box.replaceChildren(h('div', { class: 'home-hero music', style: '--h:258' },
-    h('span', { class: 'eyebrow' }, 'Listen'),
-    h('h2', { class: 'hero-title' }, plural(albums.length, 'album', 'albums')),
+    h('span', { class: 'eyebrow' }, 'Listen'), h('h2', { class: 'hero-title' }, plural(albums.length, 'album', 'albums')),
     h('div', { class: 'hero-acts' },
       h('button', { class: 'btn primary', disabled: !allTracks.length, onclick: () => startQueue(allTracks, allTracks[0], 'Library') }, heroIcon('play'), 'Play all'),
       h('button', { class: 'btn', disabled: !allTracks.length, onclick: () => startShuffled(allTracks, 'Library') }, heroIcon('shuffle'), 'Shuffle'))))
 }
 async function openCatalogTitleSheet (item, opener) {
-  const dlg = $('catTitleDlg')
-  const body = $('catTitleBody')
+  const dlg = $('catTitleDlg'), body = $('catTitleBody')
   if (!dlg || !body) return
-  const seq = ++catSheetSeq
-  const imdb = normCatalogId(item)
-  const libTile = findLibraryTileByImdb(imdb)
+  const seq = ++catSheetSeq, imdb = normCatalogId(item), libTile = findLibraryTileByImdb(imdb)
   let currentSimilar = []
   const paint = det => {
-    const d = det || item
-    const title = d.title || item.title || imdb
+    const d = det || item, title = d.title || item.title || imdb
     const bg = imdb ? h('img', { class: 'bg', src: '/v1/backdrop/' + encodeURIComponent(imdb), alt: '', onerror: ev => { ev.currentTarget.style.display = 'none' } }) : null
-    const facts = [d.year ? String(d.year) : '', d.runtime ? String(d.runtime) : '', d.rating ? ('★ ' + String(d.rating)) : '', Array.isArray(d.genres) && d.genres.length ? d.genres.slice(0, 3).join(' · ') : ''].filter(Boolean).join(' · ')
-    const acts = []
-    if (libTile) {
-      acts.push(h('button', { class: 'btn primary', onclick: () => { closeOverlay('ui'); play(nextUp(libTile).i.e) } }, heroIcon('play'), 'Play from Library'))
-      acts.push(h('a', { class: 'btn', href: '#title/' + encodeURIComponent(libTile.key), onclick: () => closeOverlay('ui') }, 'Open in Library'))
-    } else if (item.type === 'series') {
-      acts.push(h('button', { class: 'btn primary', onclick: ev => startCatalogSeriesQueue(d, false, ev.currentTarget) }, heroIcon('play'), 'Play Series'))
-      acts.push(h('button', { class: 'btn', onclick: ev => openExternalSources({ ...d, season: 1, episode: 1, id: d.id + ':s01e01' }, ev.currentTarget) }, 'Sources S1E1'))
-    } else {
-      acts.push(h('button', { class: 'btn primary', onclick: ev => playExternalTitle(d, ev.currentTarget) }, heroIcon('play'), 'Play'))
-      acts.push(h('button', { class: 'btn', onclick: ev => openExternalSources(d, ev.currentTarget) }, 'Sources'))
-      acts.push(h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'external', item: d, title, sub: d.year ? String(d.year) : 'Movie', id: d.id }) }, 'Queue'))
-    }
+    const facts = stageFactsLine(d, null, 3)
+    const acts = libTile
+      ? [h('button', { class: 'btn primary', onclick: () => { closeOverlay('ui'); play(nextUp(libTile).i.e) } }, heroIcon('play'), 'Play from Library'),
+         h('a', { class: 'btn', href: '#title/' + encodeURIComponent(libTile.key), onclick: () => closeOverlay('ui') }, 'Open in Library')]
+      : item.type === 'series'
+        ? [h('button', { class: 'btn primary', onclick: ev => startCatalogSeriesQueue(d, false, ev.currentTarget) }, heroIcon('play'), 'Play Series'),
+           h('button', { class: 'btn', onclick: ev => openExternalSources({ ...d, season: 1, episode: 1, id: d.id + ':s01e01' }, ev.currentTarget) }, 'Sources S1E1')]
+        : [h('button', { class: 'btn primary', onclick: ev => playExternalTitle(d, ev.currentTarget) }, heroIcon('play'), 'Play'),
+           h('button', { class: 'btn', onclick: ev => openExternalSources(d, ev.currentTarget) }, 'Sources'),
+           h('button', { class: 'btn quiet', onclick: () => enqueueVideo({ kind: 'external', item: d, title, sub: d.year ? String(d.year) : 'Movie', id: d.id }) }, 'Queue')]
     const castLine = Array.isArray(d.cast) && d.cast.length ? d.cast.slice(0, 6).join(', ') : ''
-    const similarEl = renderSimilarSection(currentSimilar, d.type || item.type, 'h4', { ...d, imdbId: imdb || normCatalogId(d), title })
     body.replaceChildren(
       h('div', { class: 'cat-hero' }, bg, h('h3', { id: 'catTitleHead', tabindex: '-1' }, title), facts ? h('div', { class: 'cat-meta' }, facts) : null),
       d.description ? h('p', { class: 'cat-desc' }, d.description) : null,
       castLine ? h('p', { class: 'cat-cast' }, h('strong', null, 'Cast: '), castLine) : null,
       h('div', { class: 'row' }, ...acts),
-      similarEl)
+      renderSimilarSection(currentSimilar, d.type || item.type, 'h4', { ...d, imdbId: imdb || normCatalogId(d), title }))
   }
   paint(item)
   if (!dlg.open) openOverlay(dlg, { opener })
@@ -4246,105 +3676,102 @@ async function openCatalogTitleSheet (item, opener) {
   if (imdb) {
     try {
       const det = await api('/v1/catalog/title/' + encodeURIComponent(imdb) + '?optional=1&type=' + encodeURIComponent(item.type || 'movie'))
-      if (det && dlg.open && seq === catSheetSeq) {
-        resolved = { ...item, ...det }
-        paint(resolved)
-      }
-    } catch (err) {
-      console.warn('catalog title detail failed', err)
-    }
+      if (det && dlg.open && seq === catSheetSeq) { resolved = { ...item, ...det }; paint(resolved) }
+    } catch (err) { console.warn('catalog title detail failed', err) }
   }
   if (dlg.open && seq === catSheetSeq) {
     const sim = await loadSimilarTitles(resolved).catch(() => [])
-    if (dlg.open && seq === catSheetSeq && sim.length) {
-      currentSimilar = sim
-      paint(resolved)
-    }
+    if (dlg.open && seq === catSheetSeq && sim.length) { currentSimilar = sim; paint(resolved) }
   }
 }
 function catalogPosterCard (item, onHover) {
-  const imdb = normCatalogId(item)
-  const posterSrc = item.poster || (imdb ? '/v1/poster/' + encodeURIComponent(imdb) : '')
+  const imdb = normCatalogId(item), posterSrc = item.poster || (imdb ? '/v1/poster/' + encodeURIComponent(imdb) : '')
   const art = posterSrc
     ? h('img', { src: posterSrc, alt: item.title || '', loading: 'lazy', decoding: 'async', fetchpriority: 'low', onerror: ev => { ev.currentTarget.replaceWith(generatedPoster(item.title || '', '', item.type === 'series' ? 'show' : 'movie')) } })
     : generatedPoster(item.title || '', '', item.type === 'series' ? 'show' : 'movie')
   const sub = [item.year ? String(item.year) : '', item.rating ? ('★ ' + item.rating) : ''].filter(Boolean).join(' · ')
-  return h('button', {
-    class: 'cinema-card',
-    onmouseenter: onHover ? () => onHover(item) : null,
-    onfocus: onHover ? () => onHover(item) : null,
-    onclick: ev => openCatalogTitleSheet(item, ev.currentTarget)
-  },
-    h('span', { class: 'cinema-card-art' }, art),
-    h('span', { class: 'cinema-card-title' }, item.title || imdb),
-    sub ? h('span', { class: 'cinema-card-sub' }, sub) : null)
+  return h('button', { class: 'cinema-card', onmouseenter: onHover ? () => onHover(item) : null, onfocus: onHover ? () => onHover(item) : null, onclick: ev => openCatalogTitleSheet(item, ev.currentTarget) },
+    h('span', { class: 'cinema-card-art' }, art), h('span', { class: 'cinema-card-title' }, item.title || imdb), sub ? h('span', { class: 'cinema-card-sub' }, sub) : null)
+}
+async function fetchShelfPageFromEngine (spec, skip) {
+  try {
+    const q = '/v1/catalog/shelves?shelfId=' + encodeURIComponent(spec.id) + '&skip=' + skip + '&seed=' + shelfSessionSeed
+    const r = await api(q)
+    const sh = r && Array.isArray(r.shelves) ? r.shelves[0] : null
+    if (sh && Array.isArray(sh.items)) {
+      return { items: sh.items, nextSkip: sh.nextSkip ?? (skip + sh.items.length), done: sh.hasMore === false || !sh.items.length }
+    }
+  } catch (err) { console.debug('catalog/shelves fallback:', err) }
+  const r = await api(catalogBrowseUrl(spec, skip))
+  const got = (r && Array.isArray(r.items)) ? r.items : []
+  return { items: shuffleForSession(got, spec.id + ':skip:' + skip), nextSkip: skip + got.length, done: !got.length }
 }
 async function openShelfBrowseDialog (spec, opener) {
-  const dlg = $('shelfDlg')
-  const titleEl = $('shelfDlgTitle')
-  const body = $('shelfDlgBody')
+  const dlg = $('shelfDlg'), titleEl = $('shelfDlgTitle'), body = $('shelfDlgBody')
   if (!dlg || !titleEl || !body) return
   titleEl.textContent = spec.title
   const entry = curatedCache.get(spec.id) || { items: [], skip: 0, done: false }
-  const paintGrid = () => {
-    const moreBtn = !entry.done
-      ? h('div', { class: 'more' }, h('button', { class: 'btn', onclick: ev => loadNext(ev.currentTarget) }, 'Load more'))
-      : null
-    body.replaceChildren(
-      h('div', { class: 'shelf-grid' }, ...entry.items.map(it => catalogPosterCard(it, null))),
-      moreBtn)
-  }
+  const paintGrid = () => body.replaceChildren(
+    h('div', { class: 'shelf-grid' }, ...entry.items.map(it => catalogPosterCard(it, null))),
+    !entry.done ? h('div', { class: 'more' }, h('button', { class: 'btn', onclick: ev => loadNext(ev.currentTarget) }, 'Load more')) : null)
   const loadNext = async btn => {
     const run = async () => {
-      const q = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '') + '&skip=' + entry.skip
-      const r = await api(q)
-      const got = (r && Array.isArray(r.items)) ? r.items : []
-      const shuffledGot = shuffleForSession(got, spec.id + ':skip:' + entry.skip)
+      const page = await fetchShelfPageFromEngine(spec, entry.skip)
       const seen = new Set(entry.items.map(normCatalogId))
-      for (const it of shuffledGot) {
-        const id = normCatalogId(it)
-        if (id && !seen.has(id)) { seen.add(id); entry.items.push(it) }
-      }
-      entry.skip += got.length
-      if (!got.length) entry.done = true
-      curatedCache.set(spec.id, entry)
-      paintGrid()
+      for (const it of page.items) { const id = normCatalogId(it); if (id && !seen.has(id)) { seen.add(id); entry.items.push(it) } }
+      entry.skip = page.nextSkip; if (page.done) entry.done = true
+      curatedCache.set(spec.id, entry); paintGrid()
     }
-    if (btn) return act(btn, run)
-    return run().catch(() => {})
+    return btn ? act(btn, run) : run().catch(err => console.debug('shelf browse load:', err))
   }
-  paintGrid()
-  openOverlay(dlg, { opener })
+  paintGrid(); openOverlay(dlg, { opener })
   if (!entry.items.length) loadNext()
 }
 function fetchCuratedShelf (spec, onDone) {
   const cur = curatedCache.get(spec.id)
   if (cur && (cur.items.length || cur.loading || cur.done)) return
   const state = cur || { items: [], skip: 0, done: false, loading: false }
-  state.loading = true
-  curatedCache.set(spec.id, state)
-  const url = '/v1/catalog/browse?type=' + encodeURIComponent(spec.type) + '&list=' + encodeURIComponent(spec.list) + (spec.genre ? '&genre=' + encodeURIComponent(spec.genre) : '')
+  state.loading = true; curatedCache.set(spec.id, state)
+  fetchShelfPageFromEngine(spec, 0).then(page => {
+    state.items = page.items; state.skip = page.nextSkip; state.loading = false; if (page.done) state.done = true
+    curatedCache.set(spec.id, state); onDone()
+  }, () => { state.loading = false; state.done = true; curatedCache.set(spec.id, state); onDone() })
+}
+function fetchCuratedWave (specs, filterType, onDone) {
+  const first = specs.slice(0, 5)
+  const pending = first.filter(spec => { const c = curatedCache.get(spec.id); return !c || (!c.items.length && !c.loading && !c.done) })
+  if (!pending.length) return
+  const waveKey = filterType || 'home'
+  if (curatedWaveLoading.has(waveKey)) return
+  curatedWaveLoading.add(waveKey)
+  for (const spec of pending) curatedCache.set(spec.id, { items: [], skip: 0, done: false, loading: true })
+  const url = '/v1/catalog/shelves?surface=home' + (filterType ? '&type=' + encodeURIComponent(filterType) : '') + '&offset=0&limit=5&seed=' + shelfSessionSeed
   api(url).then(r => {
-    const got = (r && Array.isArray(r.items)) ? r.items : []
-    state.items = shuffleForSession(got, spec.id + ':p0')
-    state.skip = got.length
-    state.loading = false
-    if (!got.length) state.done = true
-    curatedCache.set(spec.id, state)
-    onDone()
+    curatedWaveLoading.delete(waveKey)
+    const byId = new Map((r && Array.isArray(r.shelves) ? r.shelves : []).map(sh => [sh.id, sh]))
+    if (!byId.size) {
+      for (const spec of pending) { curatedCache.delete(spec.id); fetchCuratedShelf(spec, onDone) }
+      return
+    }
+    let updated = false
+    for (const spec of pending) {
+      const sh = byId.get(spec.id)
+      if (!sh) { curatedCache.delete(spec.id); fetchCuratedShelf(spec, onDone); continue }
+      const items = Array.isArray(sh.items) ? sh.items : []
+      curatedCache.set(spec.id, { items, skip: sh.nextSkip ?? items.length, loading: false, done: sh.hasMore === false || !items.length })
+      updated = true
+    }
+    if (updated) onDone()
   }, () => {
-    state.loading = false
-    state.done = true
-    curatedCache.set(spec.id, state)
-    onDone()
+    curatedWaveLoading.delete(waveKey)
+    for (const spec of pending) { curatedCache.delete(spec.id); fetchCuratedShelf(spec, onDone) }
   })
 }
 function renderCuratedShelvesInto (container, filterType, updateStage) {
   if (!container) return
   if (S.status && S.status.privateRouting) { container.replaceChildren(); return }
   const specs = filterType ? CURATED_SHELVES.filter(s => s.type === filterType) : CURATED_SHELVES
-  const seenIds = new Set()
-  const nodes = []
+  const seenIds = new Set(), nodes = []
   const onHover = updateStage
     ? item => {
       curatedStageItem = item
@@ -4353,45 +3780,30 @@ function renderCuratedShelvesInto (container, filterType, updateStage) {
     }
     : null
   let promotedStage = Boolean(curatedStageItem)
-  for (let i = 0; i < specs.length; i++) {
-    const spec = specs[i]
+  for (const spec of specs) {
     const cached = curatedCache.get(spec.id)
-    const raw = (cached && cached.items) || []
-    const visible = []
-    for (const it of raw) {
-      const id = normCatalogId(it)
-      if (!id || seenIds.has(id)) continue
-      seenIds.add(id)
-      visible.push(it)
-    }
+    const visible = ((cached && cached.items) || []).filter(it => { const id = normCatalogId(it); if (!id || seenIds.has(id)) return false; seenIds.add(id); return true })
     if (!promotedStage && updateStage && visible.length) {
-      promotedStage = true
-      curatedStageItem = visible[0]
-      const tiles = libraryTiles()
-      paintCinemaStage($('homeHero'), visible[0], findLibraryTileByImdb(normCatalogId(visible[0])), tiles.filter(t => t.kind === 'album').length)
+      promotedStage = true; curatedStageItem = visible[0]
+      paintCinemaStage($('homeHero'), visible[0], findLibraryTileByImdb(normCatalogId(visible[0])), libraryTiles().filter(t => t.kind === 'album').length)
     }
     if (cached && cached.done && !visible.length) continue
     const rail = visible.length
       ? h('div', { class: 'cinema-rail' }, ...visible.slice(0, 18).map(it => catalogPosterCard(it, onHover)))
       : h('div', { class: 'cinema-rail' }, ...Array.from({ length: 7 }, () => h('div', { class: 'cinema-skel', 'aria-hidden': 'true' })))
-    const sec = h('section', { class: 'cinema-shelf', 'data-shelf': spec.id },
-      h('div', { class: 'cinema-shelf-head' },
-        h('h2', null, spec.title),
-        h('button', { class: 'cinema-shelf-all', onclick: ev => openShelfBrowseDialog(spec, ev.currentTarget) }, 'See all ›')),
-      rail)
-    nodes.push(sec)
+    nodes.push(h('section', { class: 'cinema-shelf', 'data-shelf': spec.id },
+      h('div', { class: 'cinema-shelf-head' }, h('h2', null, spec.title), h('button', { class: 'cinema-shelf-all', onclick: ev => openShelfBrowseDialog(spec, ev.currentTarget) }, 'See all ›')),
+      rail))
   }
   container.replaceChildren(...nodes)
   const triggerRedraw = () => renderCuratedShelvesInto(container, filterType, updateStage)
-  // Fetch the first 5 shelves immediately; lazy-load remaining shelves as the user scrolls.
-  for (let i = 0; i < Math.min(5, specs.length); i++) fetchCuratedShelf(specs[i], triggerRedraw)
+  fetchCuratedWave(specs, filterType, triggerRedraw)
   if ('IntersectionObserver' in window) {
     if (curatedObserver) curatedObserver.disconnect()
     curatedObserver = new IntersectionObserver(entries => {
       for (const e of entries) {
         if (!e.isIntersecting) continue
-        const sid = e.target.dataset.shelf
-        const spec = specs.find(s => s.id === sid)
+        const spec = specs.find(s => s.id === e.target.dataset.shelf)
         if (spec) fetchCuratedShelf(spec, triggerRedraw)
         curatedObserver.unobserve(e.target)
       }
@@ -4511,7 +3923,6 @@ function renderHome (force) {
   const videos = tiles.filter(t => t.kind !== 'album')
   const keep = keepPlaying(videos)
   const porch = buildPorchSlots(tiles)
-  // With no movie and no series the video row is the clips, so a library of clips does not leave Home bare.
   const films = videos.filter(t => t.kind !== 'video')
   const row = (films.length ? films : videos).slice(0, HOME_VIDEOS)
   const first = albums.slice(0, HOME_ALBUMS)
@@ -4537,203 +3948,7 @@ function renderHome (force) {
   renderCuratedShelvesInto($('homeCurated'), '', true)
 }
 
-// ---- Watch: the video room. Four views share one library: Rows (default, with kind chips), Tonight (three picks
-// + A-Z index), Video store (spine shelves) and Channels (pseudo-live 4-hour guide).
-const WATCH_MODES = [['rows', 'Rows', ''], ['tonight', 'Tonight', 'tonight'], ['shelf', 'Store', 'shelf'], ['channels', 'Channels', 'channels']]
-function watchMode () {
-  if (placeArg === 'tonight' || placeArg === 'shelf' || placeArg === 'channels') return placeArg
-  return 'rows'
-}
 const libKind = () => (KINDS.find(k => k[2] && k[2] === placeArg) || KINDS[0])[0]
-let tonightPickKey = ''
-function stripArticle (name) {
-  return String(name || '').replace(/^(the|a|an)\\s+/i, '')
-}
-function videoProgressOf (t) {
-  let best = null
-  for (const i of t.items) {
-    const w = watchStore[watchId(i.e)]
-    if (!w || !(w.dur > 0)) continue
-    const pct = w.at / w.dur
-    if (pct < 0.02 || pct > 0.95) continue
-    if (!best || (w.t || 0) > (best.w.t || 0)) best = { i, w, pct }
-  }
-  return best
-}
-function openCoverSheet (opener, t) {
-  const up = nextUp(t)
-  const prog = videoProgressOf(t)
-  const [state] = tileState(t)
-  const totalBytes = t.items.reduce((n, i) => n + (i.e.size || 0), 0)
-  $('coverTitle').textContent = t.title
-  $('coverBody').replaceChildren(h('div', { class: 'cover-card' },
-    posterBox(t.imdb ? '/v1/poster/' + t.imdb : null, t.title, '', t.kind),
-    h('div', { class: 'stack' },
-      h('div', { class: 'meta' }, [tileLine(t), totalBytes ? size(totalBytes) : '', state].filter(Boolean).join(' · ')),
-      prog ? h('div', { class: 'meta' }, timeLeft(prog.w.dur - prog.w.at)) : null,
-      prog ? h('span', { class: 'hero-prog', 'aria-hidden': 'true' }, h('i', { style: 'width:' + Math.max(3, Math.round(prog.pct * 100)) + '%' })) : null,
-      h('div', { class: 'row', style: 'margin-top:8px' },
-        h('button', { class: 'btn primary', type: 'button', onclick: () => { closeOverlay('ui'); play(up.i.e) } }, prog ? 'Continue' : 'Play'),
-        h('button', { class: 'btn', type: 'button', onclick: () => { closeOverlay('ui'); openDetail(t.key) } }, 'Details')))))
-  return openOverlay($('coverDlg'), { opener })
-}
-function renderWatchTonight (all) {
-  const started = resumeTiles(all)
-  const cont = started[0] || null
-  const nextSeries = all.find(t => t.kind === 'show' && (!cont || t.key !== cont.t.key) && nextUp(t).verb === 'Next episode') || null
-  if (!tonightPickKey || !all.some(t => t.key === tonightPickKey)) {
-    const picked = pickSurpriseVideo(all, cont ? cont.t.key : '')
-    tonightPickKey = picked ? picked.key : ''
-  }
-  const surprise = all.find(t => t.key === tonightPickKey) || all[0]
-  const cards = []
-  if (cont) {
-    cards.push(h('div', { class: 'tonight-card', style: '--h:' + hueOf(cont.t.title) },
-      h('span', { class: 'eyebrow' }, 'Continue'),
-      h('h3', null, cont.t.kind === 'show' && cont.i.season ? cont.t.title + ' · ' + epWords(cont.i) : cont.t.title),
-      h('div', { class: 'meta' }, timeLeft(cont.w.dur - cont.w.at)),
-      h('span', { class: 'hero-prog', 'aria-hidden': 'true' }, h('i', { style: 'width:' + Math.max(3, Math.round(cont.pct * 100)) + '%' })),
-      h('div', { class: 'hero-acts' }, h('button', { class: 'btn primary', type: 'button', onclick: () => play(cont.i.e) }, 'Play'))))
-  }
-  if (nextSeries) {
-    const up = nextUp(nextSeries)
-    cards.push(h('div', { class: 'tonight-card', style: '--h:' + hueOf(nextSeries.title) },
-      h('span', { class: 'eyebrow' }, 'Next episode'),
-      h('h3', null, nextSeries.title + ' · ' + epWords(up.i)),
-      h('div', { class: 'meta' }, tileLine(nextSeries)),
-      h('div', { class: 'hero-acts' }, h('button', { class: cont ? 'btn' : 'btn primary', type: 'button', onclick: () => play(up.i.e) }, 'Play'))))
-  }
-  if (surprise) {
-    const up = nextUp(surprise)
-    cards.push(h('div', { class: 'tonight-card', style: '--h:' + hueOf(surprise.title) },
-      h('span', { class: 'eyebrow' }, 'Surprise me'),
-      h('h3', null, surprise.title),
-      h('div', { class: 'meta' }, tileLine(surprise)),
-      h('div', { class: 'hero-acts' },
-        h('button', { class: !cont && !nextSeries ? 'btn primary' : 'btn', type: 'button', onclick: () => play(up.i.e) }, 'Play'),
-        h('button', { class: 'btn quiet', type: 'button', onclick: () => { const nxt = pickSurpriseVideo(all, tonightPickKey); tonightPickKey = nxt ? nxt.key : ''; renderLibrary(true) } }, 'Another'))))
-  }
-  const ordered = all.slice().sort((a, b) => stripArticle(a.title).localeCompare(stripArticle(b.title)))
-  const letters = [...new Set(ordered.map(t => (stripArticle(t.title)[0] || '#').toUpperCase()))].sort((a, b) => a.localeCompare(b))
-  const azJump = h('div', { class: 'az-bar', role: 'group', 'aria-label': 'Jump to a letter' },
-    letters.map(ch => h('button', { type: 'button', onclick: () => { const el = document.getElementById('az-' + ch); if (el) el.scrollIntoView({ block: 'start' }) } }, ch)))
-  const listNodes = []
-  let prevLetter = ''
-  for (const t of ordered) {
-    const letter = (stripArticle(t.title)[0] || '#').toUpperCase()
-    if (letter !== prevLetter) {
-      prevLetter = letter
-      listNodes.push(h('div', { class: 'az-letter', id: 'az-' + letter }, letter))
-    }
-    const prog = videoProgressOf(t)
-    listNodes.push(h('a', { class: 'az-row', href: '#title/' + encodeURIComponent(t.key) },
-      h('span', { class: 'az-swatch', style: '--h:' + hueOf(t.title), 'aria-hidden': 'true' }),
-      h('span', { class: 'grow' }, t.title),
-      h('span', { class: 'meta' }, prog ? timeLeft(prog.w.dur - prog.w.at) : tileLine(t))))
-  }
-  return [h('div', { class: 'tonight-grid' }, ...cards), azJump, h('div', { class: 'az-list' }, ...listNodes)]
-}
-function renderWatchStore (all) {
-  const groups = [
-    ['Series', all.filter(t => t.kind === 'show')],
-    ['Movies', all.filter(t => t.kind === 'movie')],
-    ['Clips', all.filter(t => t.kind === 'video').slice(0, 120)]
-  ].filter(g => g[1].length)
-  return groups.map(([name, list]) => h('section', { class: 'shelf-row', 'aria-label': name },
-    h('h2', null, name),
-    h('div', { class: 'shelf-wrap' },
-      h('div', { class: 'spine-shelf' }, list.map(t => {
-        const prog = videoProgressOf(t)
-        const seasons = t.kind === 'show' ? Math.max(1, new Set(t.items.map(i => i.season || 1)).size) : 1
-        let width = 32
-        if (t.kind === 'show') width = Math.min(84, 42 + seasons * 8)
-        else if (t.kind === 'movie') width = 40
-        const hVal = hueOf(t.title)
-        return h('button', {
-          type: 'button',
-          class: 'spine' + (prog ? ' mark' : ''),
-          style: '--h:' + hVal + ';--w:' + width + 'px;--tall:' + (hVal % 5) * 5,
-          'aria-haspopup': 'dialog',
-          title: t.title,
-          onclick: ev => openCoverSheet(ev.currentTarget, t)
-        },
-          h('span', { class: 'spine-top', 'aria-hidden': 'true' }, t.kind === 'show' ? '×' + t.items.length : ''),
-          h('span', { class: 'spine-name' }, t.title),
-          h('span', { class: 'spine-dot' + (t.saved === t.items.length ? '' : ' away'), 'aria-hidden': 'true' }))
-      })))))
-}
-function entryDurationSecs (e, kind) {
-  const info = infoData.get(e.key)
-  if (info && info.media && info.media.duration > 30) return Math.round(info.media.duration)
-  const w = watchStore[watchId(e)]
-  if (w && w.dur > 30) return Math.round(w.dur)
-  if (kind === 'show') return 42 * 60
-  if (kind === 'movie') return 100 * 60
-  return 20 * 60
-}
-function renderWatchChannels (all) {
-  const MIN_PX = 4
-  const d = new Date()
-  const nowSec = d.getHours() * 3600 + d.getMinutes() * 60
-  const startSec = Math.floor(nowSec / 1800) * 1800
-  const spanSec = 4 * 3600
-  const hhmm = s => {
-    const x = ((s % 86400) + 86400) % 86400
-    return String(Math.floor(x / 3600)).padStart(2, '0') + ':' + String(Math.floor((x % 3600) / 60)).padStart(2, '0')
-  }
-  const makeProg = kind => {
-    if (kind === 'show') {
-      return all.filter(t => t.kind === 'show').flatMap(t => t.items.slice(0, 6).map(i => ({ t, e: i.e, sub: epWords(i), secs: entryDurationSecs(i.e, 'show') })))
-    }
-    return all.filter(t => t.kind === kind).map(t => ({ t, e: t.items[0].e, sub: tileLine(t), secs: entryDurationSecs(t.items[0].e, kind) }))
-  }
-  const chans = [['1', 'Series', makeProg('show')], ['2', 'Movies', makeProg('movie')], ['3', 'Clips', makeProg('video')]].filter(c => c[2].length)
-  if (!chans.length) return [h('div', { class: 'empty' }, 'No video available for channels.')]
-  const laid = chans.map(([no, name, list]) => {
-    const total = Math.max(1, list.reduce((s, x) => s + x.secs, 0))
-    let at = startSec % total
-    let idx = 0
-    while (at >= list[idx].secs) { at -= list[idx].secs; idx = (idx + 1) % list.length }
-    const blocks = []
-    let x = startSec
-    while (x < startSec + spanSec) {
-      const it = list[idx]
-      const from = x
-      const len = Math.max(300, it.secs - at)
-      blocks.push({ it, from, to: Math.min(from + len, startSec + spanSec), into: at, live: nowSec >= from && nowSec < from + len })
-      x = from + len
-      at = 0
-      idx = (idx + 1) % list.length
-    }
-    return { no, name, blocks, live: blocks.find(b => b.live) || blocks[0] }
-  })
-  const onNow = h('div', { class: 'onnow-grid' }, laid.map(c => {
-    const b = c.live
-    const into = Math.max(0, b.into + (nowSec - b.from))
-    const pct = Math.min(100, Math.round((into / Math.max(1, b.it.secs)) * 100))
-    return h('div', { class: 'tonight-card', style: '--h:' + hueOf(b.it.t.title) },
-      h('span', { class: 'eyebrow' }, 'CH ' + c.no + ' · ' + c.name + ' · on now'),
-      h('h3', null, b.it.t.title),
-      h('div', { class: 'meta' }, [b.it.sub, timeLeft(Math.max(60, b.it.secs - into))].filter(Boolean).join(' · ')),
-      h('span', { class: 'hero-prog', 'aria-hidden': 'true' }, h('i', { style: 'width:' + pct + '%' })),
-      h('div', { class: 'hero-acts' }, h('button', { class: 'btn primary', type: 'button', onclick: () => play(b.it.e, into) }, 'Watch')))
-  }))
-  const timesRow = h('div', { class: 'guide-times', 'aria-hidden': 'true' },
-    h('span', { class: 'guide-ch' }, 'Today'),
-    ...Array.from({ length: spanSec / 1800 }, (_, k) => h('span', { style: 'width:' + (30 * MIN_PX) + 'px' }, hhmm(startSec + k * 1800))))
-  const guideRows = laid.map(c => h('div', { class: 'guide-row' },
-    h('span', { class: 'guide-ch' }, h('span', { class: 'meta' }, c.no), h('span', null, c.name)),
-    ...c.blocks.map(b => h('button', {
-      type: 'button',
-      class: 'guide-block' + (b.live ? ' now' : ''),
-      'aria-haspopup': 'dialog',
-      style: '--h:' + hueOf(b.it.t.title) + ';width:' + Math.max(54, Math.round(((b.to - b.from) / 60) * MIN_PX) - 4) + 'px',
-      onclick: ev => openCoverSheet(ev.currentTarget, b.it.t)
-    }, h('strong', null, b.it.t.title), h('small', null, [b.it.sub, hhmm(b.from)].filter(Boolean).join(' · '))))))
-  const nowLeft = 112 + Math.round(((nowSec - startSec) / 60) * MIN_PX)
-  return [onNow, h('div', { class: 'guide', role: 'group', 'aria-label': 'Guide', tabindex: '0' },
-    h('div', { class: 'guide-in' }, timesRow, ...guideRows, h('span', { class: 'guide-now', style: 'left:' + nowLeft + 'px' })))]
-}
 // Selection and queues use held rows. Leave the original tile intact for
 // availability, version counts and the partial-save badge.
 function savedWatchView () {
@@ -4772,12 +3987,11 @@ function renderLibrary (force) {
   const tiles = libraryTiles()
   const every = tiles.filter(t => t.kind !== 'album')
   const all = watchSaved ? every.filter(heldHere) : every
-  const mode = watchMode()
   const kind = libKind()
   const list = all.filter(t => kind === 'all' || t.kind === kind)
-  const keep = mode === 'rows' && kind === 'all' ? resumeTiles(watchSaved ? all.map(watchCandidates) : all) : []
+  const keep = kind === 'all' ? resumeTiles(watchSaved ? all.map(watchCandidates) : all) : []
   // Progress polls arrive every few seconds; redraw only when what the room shows has changed.
-  const signature = [mode, kind, libShown, watchSaved, tonightPickKey, S.offline, S.loaded, needsToken, tiles.length - every.length,
+  const signature = [kind, libShown, watchSaved, S.offline, S.loaded, needsToken, tiles.length - every.length,
     ...keep.map(k => k.i.e.key + Math.round(k.pct * 100)),
     ...list.slice(0, libShown).map(t => t.key + tileState(t)[0] + t.items.length + (watchSaved ? watchCandidates(t).items.map(i => i.e.key).join('/') : ''))].join('|')
   if (!force && signature === libSignature) return
@@ -4842,7 +4056,6 @@ $('watchSaved').onclick = () => {
   renderLibrary(true)
 }
 
-// ---- Listen: the music room. Albums, artists, tracks or liked songs, with Shuffle all and a sortable Tracks table.
 const LISTEN_VIEWS = [['albums', 'Albums', ''], ['artists', 'Artists', 'artists'], ['tracks', 'Tracks', 'tracks']]
 const listenView = () => placeArg === 'liked' ? 'liked' : (LISTEN_VIEWS.find(v => v[2] && v[2] === placeArg) || LISTEN_VIEWS[0])[0]
 const TRACKS_PAGE = 200
@@ -4871,87 +4084,49 @@ function trackQualityInfo (e) {
   return { label: parts.filter(Boolean).join(' '), rank }
 }
 function sortedTrackPairs (list) {
-  if (!trackSort.key) return list
   const k = trackSort.key
-  const dir = trackSort.up ? 1 : -1
-  const known = []
-  const unknown = []
-  for (let idx = 0; idx < list.length; idx++) {
-    const p = list[idx]
-    const e = p.i.e
-    if (k === 'quality') {
-      const q = trackQualityInfo(e)
-      if (q.rank > 0) known.push([q.rank, idx, p])
-      else unknown.push(p)
-    } else if (k === 'size') {
-      if (e.size > 0) known.push([e.size, idx, p])
-      else unknown.push(p)
-    } else if (k === 'time') {
-      const secs = trackSecs(infoData.get(e.key))
-      if (secs > 0) known.push([secs, idx, p])
-      else unknown.push(p)
-    } else if (k === 'title') {
-      known.push([trackName(e), idx, p])
-    } else if (k === 'artist') {
-      known.push([(e.music && e.music.artist) || p.t.artist || '', idx, p])
-    } else if (k === 'album') {
-      known.push([p.t.album || p.t.title || '', idx, p])
-    } else {
-      known.push([idx, idx, p])
-    }
-  }
-  known.sort((a, b) => {
-    let cmp = 0
-    if (typeof a[0] === 'number') cmp = (b[0] - a[0]) * dir
-    else cmp = String(a[0]).localeCompare(String(b[0])) * dir
-    return cmp !== 0 ? cmp : a[1] - b[1]
+  if (!k) return list
+  const dir = trackSort.up ? 1 : -1, known = [], unknown = []
+  const getVal = (p, e, idx) =>
+    k === 'quality' ? (trackQualityInfo(e).rank || null)
+      : k === 'size' ? (e.size > 0 ? e.size : null)
+      : k === 'time' ? (trackSecs(infoData.get(e.key)) || null)
+      : k === 'title' ? trackName(e)
+      : k === 'artist' ? ((e.music && e.music.artist) || p.t.artist || '')
+      : k === 'album' ? (p.t.album || p.t.title || '') : idx
+  list.forEach((p, idx) => {
+    const v = getVal(p, p.i.e, idx)
+    if (v === null) unknown.push(p)
+    else known.push([v, idx, p])
   })
+  known.sort((a, b) => (typeof a[0] === 'number' ? (b[0] - a[0]) * dir : String(a[0]).localeCompare(String(b[0])) * dir) || (a[1] - b[1]))
   return known.map(x => x[2]).concat(unknown)
 }
-function setTrackSort (key) {
-  if (!key) trackSort = { key: '', up: true }
-  else if (trackSort.key === key) trackSort = { key, up: !trackSort.up }
-  else trackSort = { key, up: true }
-  try { sessionStorage.setItem('peartube-track-sort', JSON.stringify(trackSort)) } catch (err) { /* ignore storage errors */ }
+function saveTrackSort (next) {
+  trackSort = next
+  try { sessionStorage.setItem('peartube-track-sort', JSON.stringify(trackSort)) } catch {}
   renderMusic(true)
 }
+const setTrackSort = key => saveTrackSort(!key ? { key: '', up: true } : trackSort.key === key ? { key, up: !trackSort.up } : { key, up: true })
 function renderTracksTable (rows, label) {
-  const ordered = sortedTrackPairs(rows)
-  const queueEntries = ordered.map(p => p.i.e).filter(canQueue)
-  const shown = ordered.slice(0, tracksShown)
-  const narrow = narrowScreen()
-  const parts = []
-  if (narrow) {
+  const ordered = sortedTrackPairs(rows), queueEntries = ordered.map(p => p.i.e).filter(canQueue), shown = ordered.slice(0, tracksShown), parts = []
+  if (narrowScreen()) {
     const picks = [['', 'Library order'], ['title', 'Title'], ['artist', 'Artist'], ['album', 'Album'], ['quality', 'Best quality first'], ['size', 'Largest first']]
-    const sel = h('select', { 'aria-label': 'Sort tracks' }, ...picks.map(([val, text]) => h('option', { value: val, selected: trackSort.key === val }, text)))
-    sel.onchange = () => { trackSort = { key: sel.value, up: true }; try { sessionStorage.setItem('peartube-track-sort', JSON.stringify(trackSort)) } catch (err) { /* ignore storage errors */ } renderMusic(true) }
+    const sel = h('select', { 'aria-label': 'Sort tracks', onchange: ev => saveTrackSort({ key: ev.target.value, up: true }) }, ...picks.map(([val, text]) => h('option', { value: val, selected: trackSort.key === val }, text)))
     parts.push(h('div', { class: 't-sort-pick' }, h('span', { class: 'meta' }, 'Sort'), sel))
   }
   const headBtn = (key, text, right) => {
     const on = trackSort.key === key
-    let ariaSort = 'none'
-    if (on) ariaSort = trackSort.up ? 'ascending' : 'descending'
-    const arrow = on ? (trackSort.up ? ' ↑' : ' ↓') : ''
-    return h('div', { role: 'columnheader', 'aria-sort': ariaSort },
-      h('button', { type: 'button', class: 'th-btn' + (right ? ' right' : ''), onclick: () => setTrackSort(key) }, text + arrow))
+    return h('div', { role: 'columnheader', 'aria-sort': on ? (trackSort.up ? 'ascending' : 'descending') : 'none' },
+      h('button', { type: 'button', class: 'th-btn' + (right ? ' right' : ''), onclick: () => setTrackSort(key) }, text + (on ? (trackSort.up ? ' ↑' : ' ↓') : '')))
   }
   const tblRows = shown.map((p, idx) => {
-    const e = p.i.e
-    const name = trackName(e)
-    const by = (e.music && e.music.artist) || p.t.artist || ''
-    const q = trackQualityInfo(e)
-    const secs = trackSecs(infoData.get(e.key))
-    const go = () => {
-      if (!canQueue(e)) return
-      if (isCurrent(e)) musicToggle('selection')
-      else startQueue(queueEntries, e, label)
-    }
+    const e = p.i.e, name = trackName(e), by = (e.music && e.music.artist) || p.t.artist || '', q = trackQualityInfo(e), secs = trackSecs(infoData.get(e.key))
+    const go = () => { if (canQueue(e)) isCurrent(e) ? musicToggle('selection') : startQueue(queueEntries, e, label) }
     return h('div', { class: 'tracks-trow' + (isCurrent(e) ? ' is-playing' : ''), role: 'row', 'data-track': e.key, 'data-name': name },
       rowHit('Play ' + name, go),
       h('div', { role: 'cell', class: 'c-hide-sm t-right meta' }, String(idx + 1)),
-      h('div', { role: 'cell' },
-        h('button', { type: 'button', class: 't-play-btn', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + name, onclick: ev => { ev.stopPropagation(); go() } },
-          h('span', { class: 't-title' }, name))),
+      h('div', { role: 'cell' }, h('button', { type: 'button', class: 't-play-btn', disabled: !canQueue(e), title: cannotQueue(e), 'aria-label': 'Play ' + name, onclick: ev => { ev.stopPropagation(); go() } }, h('span', { class: 't-title' }, name))),
       h('div', { role: 'cell', class: 't-cell c-hide-sm' }, by ? h('a', { href: '#artist/' + encodeURIComponent(by) }, by) : ''),
       h('div', { role: 'cell', class: 't-cell c-hide-sm' }, h('a', { href: '#album/' + encodeURIComponent(p.t.key) }, p.t.album)),
       h('div', { role: 'cell', class: 't-cell c-hide-sm' }, q.label),
@@ -4960,22 +4135,13 @@ function renderTracksTable (rows, label) {
       h('div', { role: 'cell' }, moreMenu('More', queueOptions([e], p.t.title))))
   })
   const head = h('div', { class: 'tracks-thead', role: 'row' },
-    h('div', { role: 'columnheader', 'aria-sort': trackSort.key ? 'none' : 'ascending' },
-      h('button', { type: 'button', class: 'th-btn right', 'aria-label': 'Library order', onclick: () => setTrackSort('') }, '#')),
-    headBtn('title', 'Title', false),
-    headBtn('artist', 'Artist', false),
-    headBtn('album', 'Album', false),
-    headBtn('quality', 'Quality', false),
-    headBtn('time', 'Time', true),
-    h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'Like')),
-    h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'More')))
+    h('div', { role: 'columnheader', 'aria-sort': trackSort.key ? 'none' : 'ascending' }, h('button', { type: 'button', class: 'th-btn right', 'aria-label': 'Library order', onclick: () => setTrackSort('') }, '#')),
+    headBtn('title', 'Title', false), headBtn('artist', 'Artist', false), headBtn('album', 'Album', false), headBtn('quality', 'Quality', false), headBtn('time', 'Time', true),
+    h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'Like')), h('div', { role: 'columnheader' }, h('span', { class: 'vh' }, 'More')))
   parts.push(h('div', { class: 'tracks-tbl', role: 'table', 'aria-label': label }, head, ...tblRows))
-  if (ordered.length > tracksShown) {
-    parts.push(h('div', { class: 'more' }, h('button', { class: 'btn', onclick: () => { tracksShown += TRACKS_PAGE; renderMusic(true) } }, 'Show more')))
-  }
+  if (ordered.length > tracksShown) parts.push(h('div', { class: 'more' }, h('button', { class: 'btn', onclick: () => { tracksShown += TRACKS_PAGE; renderMusic(true) } }, 'Show more')))
   return parts
 }
-// What Shuffle all plays: every playable track the page lists, after Saved here and the track filter.
 let shufflePool = []
 $('shuffleAll').prepend(heroIcon('shuffle'))
 $('shuffleAll').onclick = () => startShuffled(shufflePool, 'Library')
@@ -5092,7 +4258,6 @@ function renderMusic (force) {
   const filteredTracks = view === 'tracks' ? filterTrackList(tracks) : tracks
   const filteredLiked = view === 'liked' ? filterTrackList(likedPairs) : likedPairs
   shufflePool = filteredTracks.map(p => p.i.e).filter(canQueue)
-  // The copy count is in it too: removing one copy of a track leaves the rows alone but changes what the page says.
   const signature = [view, listenSaved, trackWords, tracksShown, shufflePool.length, trackSort.key, trackSort.up, likedMap.size, npState, S.offline, S.loaded, needsToken,
     ...(listenSaved ? tracks.map(p => p.i.e.key) : []),
     ...all.map(t => t.key + tileState(t)[0] + t.items.length + '/' + (t.keys || []).length)].join('|')
@@ -5139,10 +4304,8 @@ $('trackFilter').addEventListener('input', () => {
   renderMusic(true)
 })
 
-// ---- Add to library: the add box and what is being added now.
 function renderAdd () {
   renderJobs()
-  // The scan is offered only on a relay whose host set an import folder.
   const watching = Boolean(plugin('watch-dir').watching)
   $('folderChip').hidden = !watching
   if (!watching && !$('folderForm').hidden) {
@@ -5151,9 +4314,6 @@ function renderAdd () {
   }
 }
 
-// ---- Search: one field, in the top bar, for everything. Typing narrows the library at once and asks nobody. Enter
-// (or Search) also asks outside the library: the sources that are on, and other relays. The words are part of the
-// address (#search/blue train), so Back returns to them and a reload keeps them.
 const FIND_SHOWN = 12
 // library-rank:begin  src/search-rank.js, so the library ranks as global search does
 const { rankedFirst, catalogRanked } = (${rankKit})()
@@ -5163,7 +4323,6 @@ const findWords = () => $('srcInput').value.trim()
 function showFindWords (words) {
   const box = $('srcInput')
   if (tab !== 'search') { box.value = ''; return }
-  // A bare #search returns to the last search outside, so its results never stand under an empty field.
   if (!words && srcRun) {
     words = srcRun.query
     history.replaceState(history.state, '', '#search/' + encodeURIComponent(words))
@@ -5177,13 +4336,9 @@ $('srcInput').addEventListener('input', () => {
   history.replaceState(history.state, '', to)
   if (tab === 'search') renderFind()
 })
-// Every word must be in the text, in any order; case, width, punctuation and the accents of Latin and Greek
-// letters do not count. A mark that is a letter (Cyrillic й and ё) still counts. fold() keeps each mark with its
-// letter, so a word with an accent inside it stays one word.
 function findIn (words) {
   const need = fold(words).split(' ').filter(Boolean)
   const has = text => { const t = fold(text); return need.length > 0 && need.every(w => t.includes(w)) }
-  // A track is found by its own name, alone or beside its artist or album: one of the words must be in the name.
   has.track = (name, of) => { const n = fold(name); return need.some(w => n.includes(w)) && has(name + ' ' + of) }
   return has
 }
@@ -5212,7 +4367,6 @@ function renderFind (force) {
   }
   const tiles = libraryTiles()
   const has = findIn(words)
-  // Best match first, so the cap cuts noise and never the title asked for: the series Weeds before "In the Weeds".
   const top = (list, titleOf) => rankedFirst(list, words, titleOf, FIND_SHOWN)
   const albums = top(tiles.filter(t => t.kind === 'album' && has(t.title)), t => t.title)
   const tracks = top(tiles.filter(t => t.kind === 'album').flatMap(t => t.items.filter(i => has.track(trackName(i.e), t.title)).map(i => ({ t, e: i.e }))), r => trackName(r.e))
@@ -5242,10 +4396,6 @@ function renderFind (force) {
   paintRows()
 }
 
-// ---- Other relays (POST /v1/search/global): asked beside the sources, with the same words, while its chip is on.
-// Answers that arrive later come with an update event, which asks the same query again for 60 s. A result plays
-// from the relay that holds it; nothing is saved here. The relay takes new words from one address every 3 s and
-// refuses them before that, so new words wait their turn here: the reader sees "Asking relays…", never the refusal.
 const RELAYS = 'relays'
 const relaysCan = () => !S.status.privateRouting
 const relaysOn = () => relaysCan() && !sourcesOff().includes(RELAYS)
@@ -5270,7 +4420,6 @@ function sendGlobal (ask, again) {
   if (key !== globalNew.key) globalNew = { key, at: Date.now() }
   askGlobal().catch(err => {
     if (ask !== globalAsk) return
-    // Another tab, or this page before a reload, asked other words just before: these go once the relay takes them.
     if (err.status === 429 && !again) {
       ask.sent = false
       globalTimer = setTimeout(sendGlobal, RELAYS_PACE, ask, true)
@@ -5307,17 +4456,10 @@ function playRelayEntry (entry) {
 }
 function renderGlobal (rows) {
   say('globalMsg', rows.length ? '' : 'No relay has it yet. Answers can take a few seconds.')
-  $('globalResults').replaceChildren(...rows.map(row => h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, row.title || row.id),
-      h('div', { class: 'meta' }, [size(row.size), plural(row.relays, 'relay', 'relays')].filter(Boolean).join(' · '))),
-    h('div', { class: 'acts' },
-      h('button', { class: 'btn primary', onclick: e => act(e.currentTarget, async () => {
-        const r = await api('/v1/open', { body: { uri: row.magnetUrl } })
-        refresh()
-        playRelayEntry(r.entry)
-      }, 'globalMsg') }, 'Play'),
-      copyBtn('Copy link', row.magnetUrl)))))
+  $('globalResults').replaceChildren(...rows.map(row => infoItem(row.title || row.id, [size(row.size), plural(row.relays, 'relay', 'relays')].filter(Boolean).join(' · '), [
+    h('button', { class: 'btn primary', onclick: e => act(e.currentTarget, async () => { const r = await api('/v1/open', { body: { uri: row.magnetUrl } }); refresh(); playRelayEntry(r.entry) }, 'globalMsg') }, 'Play'),
+    copyBtn('Copy link', row.magnetUrl)
+  ])))
 }
 function searchRelays (words) {
   clearTimeout(globalTimer)
@@ -5344,10 +4486,6 @@ function relaysChip () {
   } }, on ? '✓ ' : '', 'Other relays')
 }
 
-// ==== Sources: one search over Soulseek and YouTube, browse a peer's folders, save, port and job legibility ====
-// POST /v1/search/sources (streamed: each source's part as it finishes), /v1/providers/soulseek/{browse,mirror} and
-// /v1/providers/youtube/mirror. Peer paths use backslashes; they are shown with slashes. A Soulseek row is the
-// matching files of one peer folder; Browse lists that peer's whole share by folder. A YouTube row is one video.
 const slskPath = s => String(s || '').split('\\\\').join('/')
 const slskDir = f => slskPath(f).split('/').slice(0, -1).join('/')
 const slskLeaf = (path, n) => path.split('/').filter(s => s && !s.startsWith('@@')).slice(-(n || 1)).join(' / ')
@@ -5380,7 +4518,6 @@ function slskFolders (files) {
   return [...groups.values()]
 }
 const slskQuality = g => g.rates.length > 1 ? g.rates[0] + ' (mixed)' : g.rates[0]
-// The most common file type of a folder, as a word: "FLAC", "MP3".
 function slskFormat (g) {
   const n = new Map()
   for (const f of g.files) {
@@ -5391,28 +4528,26 @@ function slskFormat (g) {
 }
 const LOSSLESS_FORMATS = new Set(['FLAC', 'WAV', 'ALAC', 'AIFF'])
 
-// The button that starts a mirror then follows it ("Queued at 12", "34%", "Saved") across redraws, so the row that
-// was pressed answers at once; a failed or cancelled mirror gives the button back.
+async function startProviderMirror (startedMap, key, btn, endpoint, body, msgId, toastMsg) {
+  if (startedMap.has(key)) return
+  btn.textContent = 'Starting'
+  const res = await act(btn, () => api(endpoint, { body }), msgId)
+  if (!res || !res.job) { btn.textContent = btn.dataset.label; return }
+  startedMap.set(key, { id: res.job.jobId, at: Date.now() })
+  if (!S.jobs.some(j => j.jobId === res.job.jobId)) S.jobs.unshift(res.job)
+  renderMirrors(); pollMirrors()
+  if (toastMsg) toast(toastMsg)
+}
 function slskMirrorBtn (g, pick, label, msgId, name) {
-  const b = h('button', { class: 'btn primary', 'data-src-key': 's:' + g.key, 'data-label': label, 'aria-label': name || null, onclick: async () => {
+  const b = h('button', { class: 'btn primary', 'data-src-key': 's:' + g.key, 'data-label': label, 'aria-label': name || null, onclick: () => {
     const files = pick()
-    if (!files.length || slskStarted.has(g.key)) return
-    // The first mirror of a session signs in first, which can take seconds; the press is answered at once.
-    b.textContent = 'Starting'
-    const r = await act(b, () => api('/v1/providers/soulseek/mirror', { body: { username: g.username, title: g.title, files: files.map(f => ({ filename: f.filename, size: f.size })) } }), msgId)
-    if (!r || !r.job) { b.textContent = b.dataset.label; return }
-    slskStarted.set(g.key, { id: r.job.jobId, at: Date.now() })
-    if (!S.jobs.some(j => j.jobId === r.job.jobId)) S.jobs.unshift(r.job)
-    renderMirrors()
-    pollMirrors()
+    if (files.length) startProviderMirror(slskStarted, g.key, b, '/v1/providers/soulseek/mirror', { username: g.username, title: g.title, files: files.map(f => ({ filename: f.filename, size: f.size })) }, msgId)
   } }, label)
   srcSyncButton(b)
   if (b.disabled && !b.title) b.title = 'Nothing selected in this folder.'
   return b
 }
 
-// ---- Chips: which sources a search asks. The user's "off" choices are kept, so a source that becomes usable later
-// (Soulseek after setup) arrives on, and an explicit no sticks across reloads.
 const SRC_OFF_KEY = 'peartube.sourcesOff'
 function sourcesOff () {
   try { const v = JSON.parse(localStorage.getItem(SRC_OFF_KEY) || '[]'); return Array.isArray(v) ? v : [] } catch { return [] }
@@ -5429,7 +4564,6 @@ const SRC_UNAVAILABLE = {
   soundcloud: 'SoundCloud search needs the relay, not this device.',
   rumble: 'Rumble search needs the relay, not this device.'
 }
-// on | off | setup | unavailable, from /v1/plugins and the remembered off-set; null when the relay has no such source.
 function sourceState (name) {
   const p = plugin(name)
   if (!p.name) {
@@ -5468,8 +4602,6 @@ function sourceChip (name) {
   return h('button', { class: 'chip', 'data-src': name, 'aria-pressed': String(on), 'aria-label': 'Search ' + label + (warn ? ', ' + warn.toLowerCase() : ''), onclick: () => toggleSource(name) },
     on ? '✓ ' : '', warn ? [h('span', { class: 'warn-ic', 'aria-hidden': 'true' }, '⚠'), ' '] : null, label, warn ? [' · ', h('span', { class: 'st' }, warn)] : null)
 }
-// Turning a source on while results are shown searches it alone for the same words; turning it off drops its group
-// at once, and its answer is ignored if it lands later.
 function toggleSource (name) {
   const off = sourceState(name).state === 'on'
   setSourceOff(name, off)
@@ -5485,7 +4617,6 @@ function renderSourceChips () {
   const box = $('srcChips')
   const focused = box.contains(document.activeElement) ? document.activeElement.dataset.src : ''
   box.replaceChildren(...here.map(sourceChip), relaysChip())
-  // Redrawn every second while a mirror runs: focus comes back without scrolling, or the page jumps to the chips.
   if (focused) { const again = box.querySelector('[data-src="' + focused + '"]'); if (again) again.focus({ preventScroll: true }) }
   const on = sourcesOn()
   const usable = here.filter(n => ['on', 'off'].includes(sourceState(n).state))
@@ -5504,9 +4635,6 @@ function renderSourceChips () {
   $('srcNote').replaceChildren(...notes.map(t => h('div', null, t)))
 }
 
-// ---- One search, answered per source as each finishes. Groups keep a fixed order (the better-copy source first)
-// and fill their slot when their answer lands, so nothing moves under the finger when the slow one arrives. The
-// status line says the start, each arrival and failures; the ticking seconds stay out of it.
 let srcRun = null // { query, groups: Map(name -> group), ctrls, said }
 let srcAsks = 0
 let srcTimer = 0
@@ -5590,13 +4718,11 @@ function srcArrival (name, g) {
   if (name === 'soundcloud') return label + ': ' + plural(g.results.length, 'track', 'tracks') + '.'
   return label + ': ' + slskCount(g.results, ', ') + ' from ' + plural(new Set(g.results.map(r => r.username)).size, 'peer', 'peers') + '.'
 }
-// A folder where one file matched is a track, not an album, so the count names both.
 function slskCount (results, sep) {
   const folders = slskFolders(results)
   const one = folders.filter(f => f.files.length === 1).length
   return [folders.length - one ? plural(folders.length - one, 'album', 'albums') : '', one ? plural(one, 'track', 'tracks') : ''].filter(Boolean).join(sep) || plural(0, 'album', 'albums')
 }
-// One timer for every pending group: it rewrites only the hidden-from-readers seconds in the headers.
 function srcTick () {
   if (srcTimer) return
   srcTimer = setInterval(() => {
@@ -5619,14 +4745,7 @@ $('srcForm').onsubmit = ev => {
   searchRelays(query)
 }
 
-// ---- Groups: one section per source in SOURCES order; only the named ones are redrawn, so a row being pressed in
-// one group is not rebuilt when the other answers. An answer that lands while a press is in progress waits for it to
-// end, status line included. The slower group sits on top, so its rows would push the faster one's down under the
-// pointer or the finger: whatever the reader is on (the row under the mouse, else the first result row on screen,
-// else the first heading or line on screen) is measured before anything an answer changes (groups, the YouTube
-// note, the summary, the status line, the selection bar) and the page is scrolled by however far it moved. A result
-// row, not the heading above it: the YouTube note between them grows when peers answer. A pointer resting on the form
-// above the groups keeps the form still instead.
+// Keep the result under the pointer stationary when another source inserts rows above it.
 function srcRedraw (only, said) {
   if (!pressing) return renderSrcGroups(only, said)
   srcHeld = srcHeld || { names: new Set(), said: null }
@@ -5656,7 +4775,6 @@ function srcAnchor (skip) {
   if (!el) el = rows.find(r => r.classList.contains('item') && seen(r)) || rows.find(seen) || tail.find(r => r.classList.contains('item') && seen(r)) || tail.find(seen) || null
   return el && { el, top: el.getBoundingClientRect().top }
 }
-// said: [run, line, bad] for the status line, written inside the same measured update as the groups.
 function renderSrcGroups (only, said) {
   const run = srcRun
   const names = run ? SOURCES.map(s => s[0]).filter(n => run.groups.has(n)) : []
@@ -5687,7 +4805,6 @@ function renderSrcSummary () {
   const parts = sourcesHere().map(n => {
     const g = run.groups.get(n)
     const label = sourceLabel(n)
-    // A source with no group was not asked: say why, and lead to the fix when there is one.
     if (!g) {
       const st = sourceState(n).state
       if (st === 'setup') return h('span', null, label + ' not set up: ', h('a', { href: '#settings', onclick: ev => { ev.preventDefault(); openSourceSetup() } }, 'set up in Settings'))
@@ -5705,52 +4822,38 @@ function focusSrcHead (name) {
   head.focus({ preventScroll: true })
 }
 const SRC_GLYPH = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2h8.4A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>'
-// The relay's own reason, without repeating the source's name in front of it.
 const srcReason = (name, err) => String(err.message || '').replace(new RegExp('^' + sourceLabel(name) + ' search failed: ', 'i'), '')
+const SRC_MEDIA_META = {
+  youtube: { noun: ['video', 'videos'], listId: 'ytResults', rowFn: r => ytRow(r) },
+  soundcloud: { noun: ['track', 'tracks'], listId: 'scResults', rowFn: r => scRow(r), tail: () => scPickBar() },
+  rumble: { noun: ['video', 'videos'], listId: 'rmbResults', rowFn: r => rmbRow(r) }
+}
 function fillSrcGroup (name, sec) {
-  const g = srcRun.groups.get(name)
-  const label = sourceLabel(name)
-  const secs = Math.max(1, Math.round((g.ms || 0) / 1000)) + ' s'
+  const g = srcRun.groups.get(name), label = sourceLabel(name), secs = Math.max(1, Math.round((g.ms || 0) / 1000)) + ' s', mm = SRC_MEDIA_META[name]
   let count
   if (g.state === 'pending') {
     count = [h('span', { class: 'slsk-spin', 'aria-hidden': 'true' }), name === 'soulseek' ? 'Searching peers… ' : 'Searching ' + label + '… ', h('span', { 'data-secs': '', 'aria-hidden': 'true' }, Math.round((Date.now() - g.started) / 1000) + ' s')]
   } else if (g.state === 'done' && g.results.length) {
-    count = (name === 'youtube' || name === 'rumble') ? plural(g.results.length, 'video', 'videos') + ' · ' + secs
-      : name === 'soundcloud' ? plural(g.results.length, 'track', 'tracks') + ' · ' + secs
-        : [slskCount(g.results, ' · '), plural(new Set(g.results.map(r => r.username)).size, 'peer', 'peers'), secs].join(' · ')
+    count = mm ? plural(g.results.length, mm.noun[0], mm.noun[1]) + ' · ' + secs
+      : [slskCount(g.results, ' · '), plural(new Set(g.results.map(r => r.username)).size, 'peer', 'peers'), secs].join(' · ')
   }
-  const head = h('div', { class: 'src-head' },
+  const kids = [h('div', { class: 'src-head' },
     h('h3', { id: 'srcHead-' + name, tabindex: '-1' }, label, (name === 'youtube' || name === 'soundcloud') ? h('span', { class: 'tag' }, 'Lossy') : null),
-    count ? h('span', { class: 'count' }, count) : null)
-  const again = h('button', { class: 'btn quiet', onclick: () => searchSources(srcRun.query, [name]) }, 'Try again')
-  const kids = [head]
+    count ? h('span', { class: 'count' }, count) : null)]
   if (name === 'youtube') kids.push(h('div', { class: 'src-note', id: 'ytNote' }))
   if (g.state === 'pending') {
     if (name === 'soulseek') kids.push(h('div', { class: 'meta' }, 'Peers answer within a few seconds.'))
   } else if (g.state === 'error') {
     const setup = name === 'soulseek' && g.error.status === 400 && /not configured|not set up/i.test(g.error.message)
     const text = setup ? label + ' is not set up.' : g.error.status === 504 ? label + ' did not answer in ' + secs + '.' : label + ' search failed: ' + srcReason(name, g.error)
-    kids.push(h('div', { class: 'msg err', role: 'alert' }, h('span', null, text), setup ? h('button', { class: 'btn', onclick: openSourceSetup }, 'Open Settings') : again))
+    kids.push(h('div', { class: 'msg err', role: 'alert' }, h('span', null, text), setup ? h('button', { class: 'btn', onclick: openSourceSetup }, 'Open Settings') : h('button', { class: 'btn quiet', onclick: () => searchSources(srcRun.query, [name]) }, 'Try again')))
   } else if (!g.results.length) {
-    if (name === 'youtube') {
-      kids.push(h('div', { class: 'msg' }, 'No videos found for “' + srcRun.query + '”.' + (sourceState('youtube').degraded ? ' YouTube search may be out of date.' : '')))
-    } else if (name === 'soundcloud') {
-      kids.push(h('div', { class: 'msg' }, 'No tracks found for “' + srcRun.query + '”.'))
-    } else if (name === 'rumble') {
-      kids.push(h('div', { class: 'msg' }, 'No videos found for “' + srcRun.query + '”.'))
-    } else {
-      kids.push(h('div', { class: 'msg' }, 'No matching albums found in ' + secs + '.'), h('div', { class: 'meta' }, 'Try fewer words, such as the album name.'))
-    }
-  } else if (name === 'youtube') {
-    if (g.truncated) kids.push(h('div', { class: 'meta wrap' }, 'Showing the first ' + g.results.length + ' videos. Add a word to narrow it.'))
-    kids.push(h('div', { class: 'list', id: 'ytResults' }, g.results.map(ytRow)))
-  } else if (name === 'soundcloud') {
-    if (g.truncated) kids.push(h('div', { class: 'meta wrap' }, 'Showing the first ' + g.results.length + ' tracks. Add a word to narrow it.'))
-    kids.push(h('div', { class: 'list', id: 'scResults' }, g.results.map(scRow)))
-    kids.push(scPickBar())
-  } else if (name === 'rumble') {
-    if (g.truncated) kids.push(h('div', { class: 'meta wrap' }, 'Showing the first ' + g.results.length + ' videos. Add a word to narrow it.'))
-    kids.push(h('div', { class: 'list', id: 'rmbResults' }, g.results.map(rmbRow)))
+    if (mm) kids.push(h('div', { class: 'msg' }, 'No ' + mm.noun[1] + ' found for “' + srcRun.query + '”.' + (name === 'youtube' && sourceState('youtube').degraded ? ' YouTube search may be out of date.' : '')))
+    else kids.push(h('div', { class: 'msg' }, 'No matching albums found in ' + secs + '.'), h('div', { class: 'meta' }, 'Try fewer words, such as the album name.'))
+  } else if (mm) {
+    if (g.truncated) kids.push(h('div', { class: 'meta wrap' }, 'Showing the first ' + g.results.length + ' ' + mm.noun[1] + '. Add a word to narrow it.'))
+    kids.push(h('div', { class: 'list', id: mm.listId }, g.results.map(mm.rowFn)))
+    if (mm.tail) kids.push(mm.tail())
   } else {
     if (g.truncated) kids.push(h('div', { class: 'meta wrap' }, 'Showing the first results. Add a word to narrow it.'))
     kids.push(...renderSlskResults(g))
@@ -5759,7 +4862,6 @@ function fillSrcGroup (name, sec) {
   sec.replaceChildren(...kids)
 }
 
-// ---- Soulseek group: one row per peer folder. What the copy is on the first line, whether it will come on the second.
 const slskSorts = { quality: (a, b) => b.score - a.score || b.bytes - a.bytes, size: (a, b) => b.bytes - a.bytes }
 function renderSlskResults (part) {
   const groups = slskFolders(part.results)
@@ -5786,7 +4888,6 @@ function renderSlskResults (part) {
           slskMirrorBtn(g, () => g.files, g.files.length === 1 ? 'Save track' : 'Save album', 'srcMsg', (g.files.length === 1 ? 'Save track ' + slskLeaf(slskPath(g.files[0].filename)) : 'Save album ' + g.title) + ' from ' + g.username)))
     }))]
 }
-// The FLAC-like format peers offered for this search, if any: the reason to look above before saving a lossy copy.
 function peersLossless () {
   const g = srcRun && srcRun.groups.get('soulseek')
   if (!g || g.state !== 'done') return ''
@@ -5794,7 +4895,6 @@ function peersLossless () {
   for (const f of slskFolders(g.results)) { const x = slskFormat(f); if (LOSSLESS_FORMATS.has(x)) n.set(x, (n.get(x) || 0) + 1) }
   return [...n].sort((a, b) => b[1] - a[1]).map(x => x[0])[0] || ''
 }
-// The YouTube group's advice follows the Soulseek group's state, so a lossy save is a choice made knowing the rest.
 function renderYtNote () {
   const box = $('ytNote')
   if (!box) return
@@ -5818,43 +4918,42 @@ function renderYtNote () {
   box.replaceChildren(...[h('span', null, text), btn].filter(Boolean))
 }
 
-// ---- YouTube rows: the whole row selects the video as a track; Save track saves it alone. The label is the
-// promise of what a save gives, so it is fixed, not read from the row. No row links out to YouTube. The tags sit at
-// the start of the first meta line, never in the clamped title, so a phone shows them too.
-const ytPicked = new Map() // videoId -> { row, query }, in the order picked: that order numbers the tracks
-// A video the title calls a full album, or any long one: either saves as one track.
+const ytPicked = new Map()
 const ytAlbumVideo = r => /\\bfull\\s+album\\b/i.test(r.title)
 const ytFull = r => r.length >= 1200 || ytAlbumVideo(r)
+function mediaSourceRow ({ attrKey, id, r, checkbox, metaKids, subLine, acts }) {
+  const inner = [
+    checkbox || null,
+    ytThumbBox(r),
+    h('span', { class: 'info' },
+      h('span', { class: 'name' }, r.title),
+      h('span', { class: 'meta wrap' }, ...metaKids),
+      subLine ? h('span', { class: 'meta wrap' }, subLine) : null)
+  ]
+  return h('div', { class: 'item src-row yt-item', [attrKey]: id },
+    h(checkbox ? 'label' : 'div', { class: 'yt-pick-row' }, ...inner),
+    h('div', { class: 'acts' }, ...acts))
+}
 function ytRow (r) {
-  const n = [...ytPicked.keys()].indexOf(r.videoId) + 1
-  const full = ytFull(r)
+  const n = [...ytPicked.keys()].indexOf(r.videoId) + 1, full = ytFull(r)
   const watchUrl = r.url || (r.videoId ? 'https://www.youtube.com/watch?v=' + encodeURIComponent(r.videoId) : '')
   const watch = watchUrl ? h('button', { class: 'btn primary', 'aria-label': 'Watch “' + r.title + '”', onclick: () => openDiscoverWatch(watchUrl, { title: r.title, duration: r.length || 0, creatorName: r.channel || '', source: 'youtube' }) }, 'Watch') : null
   const save = h('button', { class: 'btn', 'data-src-key': 'y:' + r.videoId, 'data-label': full ? 'Save as one track' : 'Save track', 'aria-label': 'Save “' + r.title + '” as a track', onclick: ev => openYtSave([r], ev.currentTarget) }, full ? 'Save as one track' : 'Save track')
   srcSyncButton(save)
-  return h('div', { class: 'item src-row yt-item', 'data-vid': r.videoId },
-    h('label', { class: 'yt-pick-row' },
-      h('input', { type: 'checkbox', checked: n > 0, 'aria-label': 'Select “' + r.title + '”', onchange: ev => ytPick(r, ev.target.checked) }),
-      ytThumbBox(r),
-      h('span', { class: 'info' },
-        h('span', { class: 'name' }, r.title),
-        h('span', { class: 'meta wrap' }, n ? [h('span', { class: 'tag' }, 'Track ' + n), ' '] : null, full ? [h('span', { class: 'tag' }, ytAlbumVideo(r) ? 'Full album video' : 'Long video'), ' '] : null,
-          h('span', { class: 'tag src-tag' }, 'YouTube'), ' ' + YT_CODEC + ' · lossy'),
-        // The duration is on the picture already; this line is only for the channel, when the relay knows it.
-        r.channel ? h('span', { class: 'meta wrap' }, r.channel) : null)),
-    h('div', { class: 'acts' }, watch, save))
+  return mediaSourceRow({
+    attrKey: 'data-vid', id: r.videoId, r, subLine: r.channel, acts: [watch, save],
+    checkbox: h('input', { type: 'checkbox', checked: n > 0, 'aria-label': 'Select “' + r.title + '”', onchange: ev => ytPick(r, ev.target.checked) }),
+    metaKids: [n ? [h('span', { class: 'tag' }, 'Track ' + n), ' '] : null, full ? [h('span', { class: 'tag' }, ytAlbumVideo(r) ? 'Full album video' : 'Long video'), ' '] : null, h('span', { class: 'tag src-tag' }, 'YouTube'), ' ' + YT_CODEC + ' · lossy']
+  })
 }
 function ytPick (r, on) {
   if (on) ytPicked.set(r.videoId, { row: r, query: srcRun ? srcRun.query : '' })
   else ytPicked.delete(r.videoId)
   say('srcMsg', plural(ytPicked.size, 'video', 'videos') + ' selected.')
-  renderYtRows(r.videoId)
-  renderYtPick()
+  renderYtRows(r.videoId); renderYtPick()
 }
-// Redraws the YouTube rows in place (track numbers follow the picks) and keeps focus on the same checkbox.
 function renderYtRows (focusVid) {
-  const list = $('ytResults')
-  const g = srcRun && srcRun.groups.get('youtube')
+  const list = $('ytResults'), g = srcRun && srcRun.groups.get('youtube')
   if (!list || !g) return
   ytThumbsLetGo(list)
   list.replaceChildren(...g.results.map(ytRow))
@@ -5870,45 +4969,22 @@ function renderYtPick () {
   $('ytPickSave').textContent = n === 1 ? 'Save track' : 'Save ' + n + ' as album'
 }
 $('ytPickSave').onclick = ev => openYtSave([...ytPicked.values()].map(p => p.row), ev.currentTarget)
-$('ytPickClear').onclick = () => {
-  ytPicked.clear()
-  say('srcMsg', '0 videos selected.')
-  renderYtRows()
-  renderYtPick()
-  $('srcInput').focus()
-}
+$('ytPickClear').onclick = () => { ytPicked.clear(); say('srcMsg', '0 videos selected.'); renderYtRows(); renderYtPick(); $('srcInput').focus() }
 
-// ---- SoundCloud and Rumble rows: SoundCloud saves single tracks or selected albums via /v1/providers/soundcloud/mirror;
-// Rumble saves videos (or audio-only tracks) via /v1/providers/rumble/mirror. Both track live job progress.
-const scPicked = new Map() // trackId -> { row, query }
-async function scSaveTrack (r, btn) {
-  if (scStarted.has(r.trackId)) return
-  btn.textContent = 'Starting'
-  const artist = r.artist || r.channel || 'SoundCloud'
-  const res = await act(btn, () => api('/v1/providers/soundcloud/mirror', { body: { trackId: r.trackId, url: r.url, title: r.title, artist, album: r.title } }), 'srcMsg')
-  if (!res || !res.job) { btn.textContent = btn.dataset.label; return }
-  scStarted.set(r.trackId, { id: res.job.jobId, at: Date.now() })
-  if (!S.jobs.some(j => j.jobId === res.job.jobId)) S.jobs.unshift(res.job)
-  renderMirrors()
-  pollMirrors()
-  toast('Saving “' + r.title + '” from SoundCloud')
-}
+const scPicked = new Map()
+const scSaveTrack = (r, btn) => startProviderMirror(scStarted, r.trackId, btn, '/v1/providers/soundcloud/mirror',
+  { trackId: r.trackId, url: r.url, title: r.title, artist: r.artist || r.channel || 'SoundCloud', album: r.title }, 'srcMsg', 'Saving “' + r.title + '” from SoundCloud')
 function scRow (r) {
   const n = [...scPicked.keys()].indexOf(r.trackId) + 1
   const playBtn = r.url ? h('button', { class: 'btn primary', 'aria-label': 'Play “' + r.title + '”', onclick: () => openDiscoverWatch(r.url, { title: r.title, duration: r.length || 0, creatorName: r.artist || r.channel || '', source: 'soundcloud', audioOnly: true }) }, 'Play') : null
   const saveTrack = h('button', { class: 'btn', 'data-src-key': 'c:' + r.trackId, 'data-label': 'Save track', 'aria-label': 'Save track “' + r.title + '” from SoundCloud', onclick: ev => scSaveTrack(r, ev.currentTarget) }, 'Save track')
   const saveAlbum = h('button', { class: 'btn', 'aria-label': 'Save “' + r.title + '” as album', onclick: ev => openYtSave([r], ev.currentTarget, 'soundcloud') }, 'Save album')
   srcSyncButton(saveTrack)
-  return h('div', { class: 'item src-row yt-item', 'data-scid': r.trackId },
-    h('label', { class: 'yt-pick-row' },
-      h('input', { type: 'checkbox', checked: n > 0, 'aria-label': 'Select “' + r.title + '”', onchange: ev => scPick(r, ev.target.checked) }),
-      ytThumbBox(r),
-      h('span', { class: 'info' },
-        h('span', { class: 'name' }, r.title),
-        h('span', { class: 'meta wrap' }, n ? [h('span', { class: 'tag' }, 'Track ' + n), ' '] : null,
-          h('span', { class: 'tag src-tag' }, 'SoundCloud'), ' 128 kbps · lossy'),
-        r.artist || r.channel ? h('span', { class: 'meta wrap' }, r.artist || r.channel) : null)),
-    h('div', { class: 'acts' }, playBtn, saveAlbum, saveTrack))
+  return mediaSourceRow({
+    attrKey: 'data-scid', id: r.trackId, r, subLine: r.artist || r.channel, acts: [playBtn, saveAlbum, saveTrack],
+    checkbox: h('input', { type: 'checkbox', checked: n > 0, 'aria-label': 'Select “' + r.title + '”', onchange: ev => scPick(r, ev.target.checked) }),
+    metaKids: [n ? [h('span', { class: 'tag' }, 'Track ' + n), ' '] : null, h('span', { class: 'tag src-tag' }, 'SoundCloud'), ' 128 kbps · lossy']
+  })
 }
 function scPick (r, on) {
   if (on) scPicked.set(r.trackId, { row: r, query: srcRun ? srcRun.query : '' })
@@ -5924,45 +5000,26 @@ function scPickBar () {
     h('button', { class: 'btn quiet', onclick: () => { scPicked.clear(); renderScRows() } }, 'Clear'))
 }
 function renderScRows (focusId) {
-  const list = $('scResults')
-  const g = srcRun && srcRun.groups.get('soundcloud')
+  const list = $('scResults'), g = srcRun && srcRun.groups.get('soundcloud')
   if (!list || !g) return
   ytThumbsLetGo(list)
   list.replaceChildren(...g.results.map(scRow))
-  const oldBar = $('scPick')
-  if (oldBar) oldBar.replaceWith(scPickBar())
+  $('scPick')?.replaceWith(scPickBar())
   const box = focusId && list.querySelector('[data-scid="' + focusId + '"] input')
   if (box) box.focus()
 }
-async function rmbSave (r, audio, btn) {
-  const key = (audio ? 'a:' : 'v:') + r.rumbleId
-  if (rmbStarted.has(key)) return
-  btn.textContent = 'Starting'
-  const body = audio
-    ? { title: r.title, url: r.url, rumbleId: r.rumbleId, audio: true, artist: r.channel || 'Rumble', album: r.title }
-    : { title: r.title, url: r.url, rumbleId: r.rumbleId, audio: false }
-  const res = await act(btn, () => api('/v1/providers/rumble/mirror', { body }), 'srcMsg')
-  if (!res || !res.job) { btn.textContent = btn.dataset.label; return }
-  rmbStarted.set(key, { id: res.job.jobId, at: Date.now() })
-  if (!S.jobs.some(j => j.jobId === res.job.jobId)) S.jobs.unshift(res.job)
-  renderMirrors()
-  pollMirrors()
-  toast('Saving “' + r.title + '” from Rumble')
-}
+const rmbSave = (r, audio, btn) => startProviderMirror(rmbStarted, (audio ? 'a:' : 'v:') + r.rumbleId, btn, '/v1/providers/rumble/mirror',
+  audio ? { title: r.title, url: r.url, rumbleId: r.rumbleId, audio: true, artist: r.channel || 'Rumble', album: r.title } : { title: r.title, url: r.url, rumbleId: r.rumbleId, audio: false },
+  'srcMsg', 'Saving “' + r.title + '” from Rumble')
 function rmbRow (r) {
   const watch = r.url ? h('button', { class: 'btn primary', 'aria-label': 'Watch “' + r.title + '”', onclick: () => openDiscoverWatch(r.url, { title: r.title, duration: r.length || 0, creatorName: r.channel || '', source: 'rumble' }) }, 'Watch') : null
   const saveVideo = h('button', { class: 'btn', 'data-src-key': 'r:v:' + r.rumbleId, 'data-label': 'Save video', 'aria-label': 'Save video “' + r.title + '” from Rumble', onclick: ev => rmbSave(r, false, ev.currentTarget) }, 'Save video')
   const saveTrack = h('button', { class: 'btn', 'data-src-key': 'r:a:' + r.rumbleId, 'data-label': 'Save track', 'aria-label': 'Save audio of “' + r.title + '” from Rumble', onclick: ev => rmbSave(r, true, ev.currentTarget) }, 'Save track')
-  srcSyncButton(saveVideo)
-  srcSyncButton(saveTrack)
-  return h('div', { class: 'item src-row yt-item', 'data-rmbid': r.rumbleId },
-    h('div', { class: 'yt-pick-row' },
-      ytThumbBox(r),
-      h('span', { class: 'info' },
-        h('span', { class: 'name' }, r.title),
-        h('span', { class: 'meta wrap' }, h('span', { class: 'tag src-tag' }, 'Rumble'), ' Video'),
-        r.channel ? h('span', { class: 'meta wrap' }, r.channel) : null)),
-    h('div', { class: 'acts' }, watch, saveTrack, saveVideo))
+  srcSyncButton(saveVideo); srcSyncButton(saveTrack)
+  return mediaSourceRow({
+    attrKey: 'data-rmbid', id: r.rumbleId, r, subLine: r.channel, acts: [watch, saveTrack, saveVideo],
+    metaKids: [h('span', { class: 'tag src-tag' }, 'Rumble'), ' Video']
+  })
 }
 
 // ---- Thumbnails: fetched from the relay with the token (never from the source's image host), lazily, four at a time,
@@ -5983,7 +5040,6 @@ function ytThumbBox (r, small) {
   else if (url === undefined && r.thumbnail && key) { if (ytThumbIO) ytThumbIO.observe(box); else ytThumbAsk(r.thumbnail, key) }
   return box
 }
-// Rows about to be redrawn stop being watched, so the observer never holds boxes that left the page.
 function ytThumbsLetGo (root) {
   if (ytThumbIO) for (const box of root.querySelectorAll('.yt-thumb')) ytThumbIO.unobserve(box)
 }
@@ -6006,7 +5062,6 @@ function ytThumbPump () {
       .finally(() => { ytThumbBusy--; ytThumbPump() })
   }
 }
-// A new search lets go of the last one's pictures, except those of picked items, which the save dialog shows.
 function ytThumbsPrune () {
   ytThumbWait.length = 0
   for (const [vid, url] of ytThumbs) {
@@ -6016,252 +5071,70 @@ function ytThumbsPrune () {
   }
 }
 
-// ---- Save dialog: the videos become the tracks of an album the owner names. Suggestions come from the titles and
-// are only ever prefilled into fields the owner can change; the relay never guesses them.
 let ytSave = null // { tracks: [{ r, title }], opener, done }
-// A title is the uploader's, not the album's: brackets about the upload, words trailing it ("Lyrics", "HQ",
-// "- Full Album"), decorations (combining underlines, surrounding quotes) all go, so none of it reaches the library.
-const YT_BRACKET = /[([][^()[\\]]*\\b(official|video|audio|lyrics?|visuali[sz]er|hd|hq|4k|remaster(ed)?|full\\s+album|black\\s+screen)\\b[^()[\\]]*[)\\]]/gi
-const YT_YEAR = /[([]\\s*((19|20)[0-9]{2})\\s*[)\\]]/g
-const YT_TAIL = /(\\s*[-–—|~:•]\\s*|\\s+)(full\\s+album|official\\s+(music\\s+)?(video|audio)|lyrics?(\\s+video)?|hd|hq|4k)$/i
-// Upload noise wherever it stands, unbracketed too ("Time 1080p BEST QUALITY"): resolutions and frame rates,
-// quality boasts, "official video", "lyric video", "full album", remasters. Whole phrases only, so "HDMI", "Lyrical",
-// "Official Secrets" or "Remasters" stay.
-const YT_NOISE = /\\b(?:(?:best|high|highest|top|super|ultra|max(?:imum)?|great)\\s+(?:sound\\s+|audio\\s+)?quality|(?:hq|hd|hi[- ]?res|4k|8k|uhd|fhd|full\\s+hd|ultra\\s+hd|[0-9]{3,4}p(?:\\s?(?:60|50|30)(?:\\s?fps)?)?|[0-9]{2,3}\\s?fps|[0-9]{3}\\s?kbps)(?:\\s+(?:audio|sound|version|quality))?|official\\s+(?:music\\s+|lyrics?\\s+|hd\\s+|4k\\s+)?(?:video|audio|visuali[sz]er|clip|m\\/v)|official\\s+lyrics?|lyrics?\\s+video|with\\s+lyrics|full\\s+(?:album|ep|lp)|(?:(?:19|20)[0-9]{2}\\s+)?(?:digitally\\s+)?remaster(?:ed)?(?:\\s+(?:19|20)[0-9]{2})?(?:\\s+version)?|m\\/v)\\b/gi
-const YT_MARKS = /[\\u0300-\\u036f\\u1ab0-\\u1aff\\u1dc0-\\u1dff\\u20d0-\\u20ff\\ufe20-\\ufe2f]/g
-const ytUnquote = s => { const m = s.match(/^["“”„«‹'‘’]\\s*(.+?)\\s*["“”»›'‘’]$/); return m ? m[1] : s }
-function ytClean (title) {
-  // NFC first, so an accent that has its own letter (é) stays and only decoration left over is dropped.
-  let s = String(title || '').normalize('NFC').replace(YT_MARKS, '')
-  const year = (s.match(/[([]\\s*((19|20)[0-9]{2})\\s*[)\\]]/) || [])[1] || ''
-  s = s.replace(YT_BRACKET, ' ').replace(YT_YEAR, ' ').replace(YT_NOISE, ' ')
-  // What the noise leaves behind: empty or padded brackets, doubled or leading separators.
-  s = s.replace(/[([]\\s*[)\\]]/g, ' ').replace(/([([])\\s+/g, '$1').replace(/\\s+([)\\]])/g, '$1')
-    .replace(/\\s*([-–—|~:•])(?:\\s*[-–—|~:•])+\\s*/g, ' $1 ').replace(/^\\s*[-–—|~:•]+\\s*/, '').replace(/\\s+/g, ' ').trim()
-  for (let was = ''; was !== s;) { was = s; s = s.replace(YT_TAIL, '').replace(/\\s*[-–—|~:•]$/, '').trim() }
-  return { text: ytUnquote(s), year }
-}
-const ytCleanTitle = s => ytClean(s).text
-const ytSplit = s => { const m = s.match(/^(.+?)\\s+[-–—]\\s+(.+)$/); return m ? [m[1].trim(), ytUnquote(m[2].trim())] : [null, s] }
-// The left of " - " is an artist only with evidence: an artist in the library (whose spelling wins), the searched
-// words or their initials ("SOAD"), a left side other videos of the search share, or a right side that is what was
-// searched for. A left side that is another video's song ("Soldier Side" of "Soldier Side - Intro") is never one.
-// Without evidence the field stays empty: better than a wrong one.
-const ytTitleCase = s => s === s.toLowerCase() ? s.replace(/(^|\\s)\\S/g, c => c.toUpperCase()) : s
-function ytEvidence (queries, pool) {
-  const known = new Map()
-  for (const q of queries) if (fold(q)) known.set(fold(q), { name: q.trim(), lib: false })
-  for (const t of libraryTiles()) if (t.kind === 'album' && fold(t.artist)) known.set(fold(t.artist), { name: t.artist, lib: true })
-  const lefts = new Map()
-  const rights = new Set()
-  for (const r of new Map(pool.map(r => [r.videoId, r])).values()) {
-    const [left, right] = ytSplit(ytCleanTitle(r.title))
-    if (!left) continue
-    lefts.set(fold(left), (lefts.get(fold(left)) || 0) + 1)
-    rights.add(fold(right))
-  }
-  return { known, lefts, rights, queries: queries.map(fold) }
-}
-function ytArtistOf (left, right, ev) {
-  const f = fold(left)
-  if (!f) return null
-  const hit = ev.known.get(f)
-  if (hit && hit.lib) return hit.name
-  if (ev.rights.has(f)) return null
-  if (hit) return left
-  if (ev.queries.some(q => q.startsWith(f + ' '))) return left
-  if (!f.includes(' ') && f.length >= 3) {
-    for (const [k, v] of ev.known) {
-      const words = k.split(' ')
-      for (let n = 3; n <= words.length; n++) {
-        if (words.slice(0, n).map(w => w[0]).join('') !== f) continue
-        if (v.lib) { if (n === words.length) return v.name; continue }
-        const lib = ev.known.get(words.slice(0, n).join(' '))
-        if (lib && lib.lib) return lib.name
-        const typed = v.name.split(/\\s+/)
-        if (typed.length === words.length) return ytTitleCase(typed.slice(0, n).join(' '))
-      }
-    }
-  }
-  if ((ev.lefts.get(f) || 0) >= 2) return left
-  const r = fold(right)
-  if (r && ev.queries.some(q => q === r || q.endsWith(' ' + r))) return left
-  return null
-}
-// "System Of A Down Hypnotize", with no separator: an artist at its start when the library has it, or other videos
-// of the search put it before their " - " (never one they use as a song name).
-function ytPrefix (s, ev) {
-  const words = s.split(' ')
-  for (let n = words.length - 1; n >= 1; n--) {
-    const lead = words.slice(0, n).join(' ')
-    const f = fold(lead)
-    const hit = ev.known.get(f)
-    const rest = ytUnquote(words.slice(n).join(' '))
-    if (hit && hit.lib) return [hit.name, rest]
-    if (ev.lefts.get(f) && !ev.rights.has(f)) return [lead, rest]
-  }
-  return null
-}
-// The album in the library that holds a song of this name, and the name as the library spells it: where one saved
-// song belongs. Without a known artist the name must be unique and longer than one word ("Intro" is on many albums).
-function ytLibraryTrack (title, artist) {
-  const f = fold(title)
-  if (!f) return null
-  const named = t => t.items.map(i => i.e).find(e => fold(trackName(e)) === f) || t.items.flatMap(i => i.alts).find(e => fold(trackName(e)) === f)
-  const hits = libraryTiles().filter(t => t.kind === 'album' && (!artist || fold(t.artist) === fold(artist)) && named(t))
-  if (!artist && (hits.length !== 1 || !f.includes(' '))) return null
-  const tile = hits.sort((a, b) => allYt(a) - allYt(b))[0]
-  return tile ? { tile, name: trackName(named(tile)) } : null
-}
-function ytSuggest (rows, queries, pool) {
-  const ev = ytEvidence(queries, [...rows, ...(pool || [])])
-  const known = ev.known
-  const clean = rows.map(r => ytClean(r.title))
-  const read = clean.map(c => {
-    const [left, right] = ytSplit(c.text)
-    const a = left && ytArtistOf(left, right, ev)
-    if (a) return [a, right]
-    if (left) return [null, fold(left) === fold(right) ? right : c.text, true]
-    return ytPrefix(c.text, ev) || [null, c.text]
-  })
-  const count = new Map()
-  for (const [a] of read) if (a) count.set(fold(a), (count.get(fold(a)) || 0) + 1)
-  const top = [...count].sort((x, y) => y[1] - x[1])[0]
-  let artist = top && top[1] * 2 >= rows.length ? read.find(p => p[0] && fold(p[0]) === top[0])[0] : ''
-  let titles = read.map((p, i) => p[0] && artist && fold(p[0]) === fold(artist) ? p[1] : p[0] ? clean[i].text : p[1])
-  if (!artist) {
-    const ch = rows.map(r => r.channel).find(Boolean)
-    if (ch) artist = ch.replace(/\\s+-\\s+Topic$/i, '').replace(/(VEVO|\\s+Official)$/i, '').trim()
-  }
-  let album = ''
-  let year = ''
-  let hint = ''
-  if (rows.length === 1 && ytFull(rows[0])) {
-    // One long video is one track named as the album it holds; it is never "a single". Split at " - " with no
-    // known artist on either side, which half is the album is a guess, so the field stays empty.
-    album = artist || !read[0][2] ? titles[0] : ''
-    year = clean[0].year || (rows[0].title.match(/\\b(19|20)[0-9]{2}\\b/) || [''])[0]
-  } else if (rows.length === 1) {
-    // One song: the album the library already files it under, else its own name, as a single's album usually is.
-    const libArtist = artist || ([...known.values()].find(k => k.lib && queries.some(q => fold(q) === fold(k.name) || fold(q).startsWith(fold(k.name) + ' '))) || {}).name || ''
-    const lib = ytLibraryTrack(titles[0], libArtist)
-    if (lib) {
-      artist = lib.tile.artist
-      album = lib.tile.album
-      titles = [lib.name]
-      hint = 'Artist and album match this song in your library. Check them.'
-    } else {
-      album = titles[0]
-      year = clean[0].year
-    }
-  }
-  titles = titles.map(t => t || '')
-  if (!hint) {
-    const single = rows.length === 1 && !ytFull(rows[0])
-    const names = [artist ? 'artist' : '', album && !single ? 'album' : '', year ? 'year' : ''].filter(Boolean)
-    const said = names.length > 1 ? names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1] : names[0] || ''
-    const from = said ? said[0].toUpperCase() + said.slice(1) + ' from the video ' + (rows.length > 1 ? 'titles' : 'title') : ''
-    hint = single ? (from ? from + '; album is the song name.' : 'Album is the song name, as for a single.')
-      : from ? from + '. Check ' + (names.length > 1 ? 'them.' : 'it.') : ''
-  }
-  return { artist, album, year, titles, hint }
-}
+const { ytCleanTitle, ytSuggest } = (${createTitleSuggestions})({
+  fold, libraryTiles, trackName: entry => trackName(entry), allYt, ytFull
+})
 function openYtSave (rows, opener, provider = 'youtube') {
   if (!rows.length) return
-  const isSoundcloud = provider === 'soundcloud'
-  const queries = [...new Set(rows.map(r => (isSoundcloud ? (scPicked.get(r.trackId) || {}).query : (ytPicked.get(r.videoId) || {}).query) || (srcRun ? srcRun.query : '')).filter(Boolean))]
+  const isScSave = provider === 'soundcloud'
+  const queries = [...new Set(rows.map(r => (isScSave ? scPicked.get(r.trackId) : ytPicked.get(r.videoId))?.query || srcRun?.query || '').filter(Boolean))]
   const s = ytSuggest(rows, queries, (srcRun && srcRun.groups.get(provider) || {}).results)
-  const fallbackArtist = isSoundcloud ? (rows.map(r => r.artist || r.channel).find(Boolean) || '') : ''
   ytSave = { provider, tracks: rows.map((r, i) => ({ r, title: s.titles[i] || r.title })), opener, done: false }
-  $('ytSaveTitle').textContent = isSoundcloud ? 'Save from SoundCloud' : 'Save from YouTube'
-  $('ytArtist').value = s.artist || fallbackArtist
+  $('ytSaveTitle').textContent = isScSave ? 'Save from SoundCloud' : 'Save from YouTube'
+  $('ytArtist').value = s.artist || (isScSave ? (rows.map(r => r.artist || r.channel).find(Boolean) || '') : '')
   $('ytAlbum').value = s.album || (rows.length === 1 ? rows[0].title : '')
   $('ytYear').value = s.year
-  $('ytSaveHint').hidden = !s.hint
-  $('ytSaveHint').textContent = s.hint
-  say('ytSaveMsg', '')
-  $('ytSaveLive').textContent = ''
-  renderYtSaveTracks()
-  ytSaveNotes()
-  openOverlay($('ytSave'), { opener }).then(() => {
-    // A focused field on a touch screen raises the keyboard over half the form, so the title takes focus there.
-    if (matchMedia('(pointer: coarse)').matches) $('ytSaveTitle').focus()
-    else $('ytArtist').focus()
-  })
+  $('ytSaveHint').hidden = !s.hint; $('ytSaveHint').textContent = s.hint
+  say('ytSaveMsg', ''); $('ytSaveLive').textContent = ''
+  renderYtSaveTracks(); ytSaveNotes()
+  openOverlay($('ytSave'), { opener }).then(() => (matchMedia('(pointer: coarse)').matches ? $('ytSaveTitle') : $('ytArtist')).focus())
 }
-// Where each track lands. Saved into an album the library already has, a song it holds takes that song's number (the
-// copies then share one row) and a new one goes after the album's last track; otherwise the dialog's order. A song
-// the album already has from YouTube is a duplicate: left out unless the owner ticks "Save again" on its row.
 function ytPlan () {
-  const list = ytSave.tracks
-  const has = libraryHas($('ytArtist').value.trim(), $('ytAlbum').value.trim())
-  const twins = list.map(() => null)
-  const dups = list.map(() => false)
-  const plan = () => ({ has, nums, twins, dups, send: list.filter((t, k) => !dups[k] || t.again) })
+  const list = ytSave.tracks, has = libraryHas($('ytArtist').value.trim(), $('ytAlbum').value.trim())
+  const twins = list.map(() => null), dups = list.map(() => false)
   let nums = list.map((_, i) => i + 1)
+  const plan = () => ({ has, nums, twins, dups, send: list.filter((t, k) => !dups[k] || t.again) })
   if (!has) return plan()
-  const disc = has.items.filter(i => i.season == null || i.season <= 1)
+  const disc = has.items.filter(i => i.season == null || i.season <= 1), used = new Set(), isSameSrc = ytSave.provider === 'soundcloud' ? isSc : isYt
   nums = list.map(() => 0)
-  const used = new Set()
-  const isSameSrc = ytSave.provider === 'soundcloud' ? isSc : isYt
   list.forEach((t, k) => {
-    const f = fold(t.title.trim() || ytCleanTitle(t.r.title))
-    const named = x => [x.e, ...x.alts].some(e => fold(trackName(e)) === f)
+    const f = fold(t.title.trim() || ytCleanTitle(t.r.title)), named = x => [x.e, ...x.alts].some(e => fold(trackName(e)) === f)
     dups[k] = has.items.some(x => named(x) && [x.e, ...x.alts].some(isSameSrc))
     const i = disc.find(named)
     if (i && i.episode >= 1 && i.episode <= 999 && !used.has(i.episode)) { twins[k] = i; nums[k] = i.episode; used.add(i.episode) }
   })
   let last = Math.max(0, ...disc.map(i => i.episode || 0))
-  list.forEach((t, k) => {
-    if (nums[k]) return
-    last++
-    while (used.has(last)) last++
-    nums[k] = Math.min(last, 999)
-    used.add(nums[k])
-  })
+  list.forEach((t, k) => { if (!nums[k]) { do last++; while (used.has(last)); used.add(nums[k] = Math.min(last, 999)) } })
   return plan()
 }
-// The numbers beside the titles, each row's duplicate line, the Save button and the line under them follow the plan,
-// redrawn in place so typing keeps focus.
 function ytNumber (plan) {
-  const n = ytSave.tracks.length
+  const n = ytSave.tracks.length, m = plan.send.length
   $('ytTracks').querySelectorAll('li > .tn').forEach((s, k) => { s.textContent = String(plan.nums[k]) })
   $('ytTracks').querySelectorAll('li > .yt-dup').forEach((d, k) => { d.hidden = !plan.dups[k] })
-  const m = plan.send.length
   $('ytSaveBtn').textContent = n === 1 ? 'Save track' : m === n ? 'Save ' + n + ' as album' : 'Save ' + plural(m, 'track', 'tracks')
   $('ytTracksHint').hidden = n === 1
   $('ytTracksHint').textContent = plan.has ? 'Numbered to fit the album already here.' : 'Numbered in this order on disc 1.'
 }
 function renderYtSaveTracks (focus) {
-  const list = ytSave.tracks
-  const n = list.length
-  const isScSave = ytSave.provider === 'soundcloud'
+  const list = ytSave.tracks, n = list.length, isScSave = ytSave.provider === 'soundcloud'
   $('ytSaveSub').textContent = plural(n, 'track', 'tracks') + (isScSave ? ' · lossy 128 kbps' : ' · lossy ' + YT_CODEC)
   $('ytTracksLegend').textContent = n === 1 ? 'Track' : 'Tracks'
   const icon = (kind, i, text, label, off, fn) => h('button', { class: 'ic-btn', 'data-mv': kind + '-' + i, 'aria-label': label, 'aria-disabled': off ? 'true' : null, onclick: () => { if (!off) fn() } }, text)
   $('ytTracks').replaceChildren(...list.map((t, i) => {
     const name = t.title.trim() || ytCleanTitle(t.r.title)
-    return h('li', null,
-      h('span', { class: 'tn', 'aria-hidden': 'true' }, String(i + 1)),
-      ytThumbBox(t.r, true),
+    return h('li', null, h('span', { class: 'tn', 'aria-hidden': 'true' }, String(i + 1)), ytThumbBox(t.r, true),
       h('input', { type: 'text', id: 'ytTrack-' + i, value: t.title, required: true, autocomplete: 'off', spellcheck: 'false', placeholder: ytCleanTitle(t.r.title) || 'e.g. So What', 'aria-label': 'Title of track ' + (i + 1), oninput: ev => { t.title = ev.target.value; ytNotesSoon() } }),
       h('span', { class: 'dur' }, duration(t.r.length)),
-      // One track has nothing to reorder or leave out, so it gets no buttons to skip past.
-      n > 1 ? h('span', { class: 'mv' },
-        icon('up', i, '↑', 'Move ' + name + ' up', i === 0, () => ytMove(i, -1, 'up')),
-        icon('down', i, '↓', 'Move ' + name + ' down', i === n - 1, () => ytMove(i, 1, 'down')),
-        icon('rm', i, '✕', 'Remove ' + name, false, () => ytRemove(i))) : null,
-      // Shown by the plan when the album already has this song from YouTube; the tick is the owner's override.
-      h('div', { class: 'yt-dup', hidden: true },
-        h('span', null, 'Already saved from ' + sourceLabel(ytSave.provider || 'youtube') + '; left out.'),
+      n > 1 ? h('span', { class: 'mv' }, icon('up', i, '↑', 'Move ' + name + ' up', i === 0, () => ytMove(i, -1, 'up')), icon('down', i, '↓', 'Move ' + name + ' down', i === n - 1, () => ytMove(i, 1, 'down')), icon('rm', i, '✕', 'Remove ' + name, false, () => ytRemove(i))) : null,
+      h('div', { class: 'yt-dup', hidden: true }, h('span', null, 'Already saved from ' + sourceLabel(ytSave.provider || 'youtube') + '; left out.'),
         h('label', null, h('input', { type: 'checkbox', checked: Boolean(t.again), 'aria-label': 'Save ' + name + ' again', onchange: ev => { t.again = ev.target.checked; ytSaveNotes() } }), ' Save again')))
   }))
   ytNumber(ytPlan())
-  if (focus) { const b = $('ytTracks').querySelector('[data-mv="' + focus + '"]'); if (b) b.focus() }
+  if (focus) $('ytTracks').querySelector('[data-mv="' + focus + '"]')?.focus()
 }
 function ytMove (i, by, kind) {
-  const list = ytSave.tracks
-  const j = i + by
+  const list = ytSave.tracks, j = i + by
   ;[list[i], list[j]] = [list[j], list[i]]
   renderYtSaveTracks(kind + '-' + j)
   $('ytSaveLive').textContent = (list[j].title.trim() || 'The track') + ' is now track ' + ytPlan().nums[j] + '.'
@@ -6272,33 +5145,22 @@ function ytRemove (i) {
   if (ytSave.tracks.length === 1) $('ytTrack-0').focus()
   ytSaveNotes()
 }
-// The album already on the shelf under the same artist and name (the shelf's own grouping), or null.
 const libraryHas = (artist, album) => libraryTiles().find(t => t.kind === 'album' && fold(t.artist) === fold(artist) && fold(t.album) === fold(album)) || null
-// What the save will do to the library, said before it happens: a song already there, where a new one goes.
 function ytSaveNotes () {
-  const lines = []
+  const lines = [], plan = ytPlan()
   if ((ytSave.provider || 'youtube') === 'youtube' && plugin('youtube').canSave === false) lines.push('YouTube is refusing saves from this network right now.')
-  const plan = ytPlan()
   ytNumber(plan)
   if (plan.has) {
-    const q = commonQuality(plan.has)
-    // A song already here from YouTube says so on its own row, unless the owner chose to save it again.
-    const twins = ytSave.tracks.map((t, k) => plan.twins[k] && (!plan.dups[k] || t.again) ? [t, plan.twins[k]] : null).filter(Boolean)
+    const q = commonQuality(plan.has), twins = ytSave.tracks.map((t, k) => plan.twins[k] && (!plan.dups[k] || t.again) ? [t, plan.twins[k]] : null).filter(Boolean)
     for (const [t, i] of twins.slice(0, 3)) {
       const what = copyQuality(i.e, infoData.get(i.e.key)) || q
       lines.push((t.title.trim() || 'This song') + ' is already track ' + i.episode + ' here' + (what ? ', in ' + what : '') + '. This adds a second copy.')
     }
     if (twins.length > 3) lines.push(plural(twins.length - 3, 'more song is', 'more songs are') + ' already here.')
     const fresh = plan.nums.filter((_, k) => !plan.twins[k])
-    if (fresh.length) {
-      lines.push('Your library has this album' + (q ? ' (' + q + ')' : '') + '. ' +
-        (fresh.length === 1 ? 'This saves as track ' + fresh[0] + '.' : 'These save as tracks ' + Math.min(...fresh) + '–' + Math.max(...fresh) + '.'))
-    }
+    if (fresh.length) lines.push('Your library has this album' + (q ? ' (' + q + ')' : '') + '. ' + (fresh.length === 1 ? 'This saves as track ' + fresh[0] + '.' : 'These save as tracks ' + Math.min(...fresh) + '–' + Math.max(...fresh) + '.'))
   }
-  if (peersLossless()) {
-    // The way to those copies, not just their mention: the dialog closes on the peers' heading.
-    lines.push(['Peers offered ' + peersLossless() + ' for this search. ', h('button', { class: 'btn', onclick: () => { ytSave.opener = null; closeYtSave().then(() => focusSrcHead('soulseek')) } }, 'Show peer copies')])
-  }
+  if (peersLossless()) lines.push(['Peers offered ' + peersLossless() + ' for this search. ', h('button', { class: 'btn', onclick: () => { ytSave.opener = null; closeYtSave().then(() => focusSrcHead('soulseek')) } }, 'Show peer copies')])
   if (ytSave.tracks.some(t => ytFull(t.r))) lines.push('One long video saves as one track.')
   $('ytSaveNote').hidden = !lines.length
   $('ytSaveNote').replaceChildren(...lines.map(t => h('div', null, t)))
@@ -6308,9 +5170,7 @@ const ytNotesSoon = () => { clearTimeout(ytNoteTimer); ytNoteTimer = setTimeout(
 for (const id of ['ytArtist', 'ytAlbum']) $(id).addEventListener('input', ytNotesSoon)
 $('ytSaveForm').onsubmit = async ev => {
   ev.preventDefault()
-  const artist = $('ytArtist').value.trim()
-  const album = $('ytAlbum').value.trim()
-  const year = $('ytYear').value.trim()
+  const artist = $('ytArtist').value.trim(), album = $('ytAlbum').value.trim(), year = $('ytYear').value.trim()
   const fail = (id, text) => { say('ytSaveMsg', text, true); $(id).focus() }
   if (!artist) return fail('ytArtist', 'Add the artist, e.g. Miles Davis.')
   if (!album) return fail('ytAlbum', 'Add the album name, e.g. Kind of Blue.')
@@ -6324,31 +5184,21 @@ $('ytSaveForm').onsubmit = async ev => {
     return $('ytTracks').querySelector('.yt-dup input').focus()
   }
   say('ytSaveMsg', '')
-  const btn = $('ytSaveBtn')
-  const label = btn.textContent
-  btn.textContent = 'Saving…'
-  // The dialog this save belongs to: Cancel, Close and Esc still work while the relay answers, so by then
-  // another save may be on screen, and its selection and form are not this one's to touch.
-  const mine = ytSave
-  const isScSave = mine.provider === 'soundcloud'
-  const body = isScSave
-    ? { artist, album, ...(year ? { year } : {}), tracks: plan.send.map(t => ({ trackId: t.r.trackId, url: t.r.url, title: t.title.trim(), track: plan.nums[mine.tracks.indexOf(t)] })) }
-    : { artist, album, ...(year ? { year } : {}), tracks: plan.send.map(t => ({ videoId: t.r.videoId, title: t.title.trim(), track: plan.nums[mine.tracks.indexOf(t)] })) }
-  const endpoint = isScSave ? '/v1/providers/soundcloud/mirror' : '/v1/providers/youtube/mirror'
-  // A refusal the owner can act on (the album folder holds other files) leads; the relay's words stay as detail.
+  const btn = $('ytSaveBtn'), label = btn.textContent, mine = ytSave, isScSave = mine.provider === 'soundcloud'
+  btn.textContent = 'Saving…'; btn.disabled = true; btn.title = 'Saving this album.'
+  const body = {
+    artist, album, ...(year ? { year } : {}),
+    tracks: plan.send.map(t => ({ ...(isScSave ? { trackId: t.r.trackId, url: t.r.url } : { videoId: t.r.videoId }), title: t.title.trim(), track: plan.nums[mine.tracks.indexOf(t)] }))
+  }
   let r = null
-  btn.disabled = true
-  btn.title = 'Saving this album.'
-  try { r = await api(endpoint, { body }) } catch (err) { if (ytSave === mine) ytSayFail('ytSaveMsg', err.message); else toast('Could not save “' + album + '”: ' + err.message) } finally { btn.disabled = false }
+  try { r = await api(isScSave ? '/v1/providers/soundcloud/mirror' : '/v1/providers/youtube/mirror', { body }) }
+  catch (err) { if (ytSave === mine) ytSayFail('ytSaveMsg', err.message); else toast('Could not save “' + album + '”: ' + err.message) }
+  finally { btn.disabled = false }
   if (ytSave === mine) btn.textContent = label
   if (!r || !r.job) return
-  if (isScSave) {
-    for (const t of mine.tracks) scPicked.delete(t.r.trackId)
-    for (const t of plan.send) scStarted.set(t.r.trackId, { id: r.job.jobId, at: Date.now() })
-  } else {
-    for (const t of mine.tracks) ytPicked.delete(t.r.videoId)
-    for (const t of plan.send) ytStarted.set(t.r.videoId, { id: r.job.jobId, at: Date.now() })
-  }
+  const [pickedMap, startedMap, idKey] = isScSave ? [scPicked, scStarted, 'trackId'] : [ytPicked, ytStarted, 'videoId']
+  for (const t of mine.tracks) pickedMap.delete(t.r[idKey])
+  for (const t of plan.send) startedMap.set(t.r[idKey], { id: r.job.jobId, at: Date.now() })
   mine.done = true
   if (ytSave === mine) closeYtSave()
   if (!S.jobs.some(j => j.jobId === r.job.jobId)) S.jobs.unshift(r.job)
@@ -6357,12 +5207,9 @@ $('ytSaveForm').onsubmit = async ev => {
   else { renderYtRows(); renderYtPick() }
   pollMirrors()
   toast('Saving “' + (body.tracks.length === 1 ? body.tracks[0].title : album) + '” from ' + (isScSave ? 'SoundCloud' : 'YouTube'))
-  const name = document.querySelector('[data-job="' + r.job.jobId + '"] .name')
-  if (name) name.focus()
+  document.querySelector('[data-job="' + r.job.jobId + '"] .name')?.focus()
 }
-// Cancel (data-cancel) and Close (data-close) are the overlay rules' own: Close asks about typed text, Cancel does not.
 const closeYtSave = () => overlay && overlay.el === $('ytSave') ? closeOverlay('ui') : Promise.resolve()
-// Esc, Cancel and Close give focus back to the control that opened the dialog (or its redrawn twin).
 $('ytSave').addEventListener('close', () => {
   if (!ytSave || ytSave.done) return
   const o = ytSave.opener
@@ -6371,10 +5218,6 @@ $('ytSave').addEventListener('close', () => {
   if (back) back.focus()
 })
 
-// Browse: a peer's shared files open as a page of their own (#shelf/<user>, under Discover), so Back returns to the
-// search and Discover lists the shelf to open again. The relay caches a peer's list for a few minutes, so reopening is
-// instant; the first fetch can take seconds (up to 30), so it shows a ticking spinner, and a peer that does not answer
-// is said plainly.
 let shelfFocus = null // { username, dir }: the folder that a Browse press came from, opened first on the shelf
 function openSlskBrowse (username, focusDir) {
   shelfFocus = { username, dir: focusDir || '' }
@@ -6384,7 +5227,6 @@ function showShelf (username) {
   if (!username) { location.replace('#discover'); return }
   const focus = shelfFocus && shelfFocus.username === username ? shelfFocus.dir : null
   shelfFocus = null
-  // Back or Forward to a shelf that is loaded, or still loading, shows it as it was.
   if (focus === null && slskView && slskView.username === username && !slskView.error) return renderSlskBrowse()
   loadShelf(username, focus || '', false)
 }
@@ -6443,57 +5285,35 @@ function renderSlskFolders () {
   $('slskFolders').replaceChildren(...items)
 }
 function slskFolderItem (g) {
-  const v = slskView
-  const off = v.off.get(g.key) || new Set()
+  const v = slskView, off = v.off.get(g.key) || new Set(), open = v.open.has(g.key)
   v.off.set(g.key, off)
-  const open = v.open.has(g.key)
   const picked = () => g.files.filter(f => !off.has(f.filename))
-  const label = () => {
-    const n = picked().length
-    return n === g.files.length ? 'Save folder' : n ? 'Save ' + plural(n, 'track', 'tracks') : 'None selected'
-  }
+  const label = () => { const n = picked().length; return n === g.files.length ? 'Save folder' : n ? 'Save ' + plural(n, 'track', 'tracks') : 'None selected' }
   const mirror = slskMirrorBtn(g, picked, label(), 'slskBrowseMsg')
-  // Nothing picked keeps the button off, also when a finished mirror gives it back.
   mirror.toggleAttribute('data-none', !picked().length)
   if (!picked().length) { mirror.disabled = true; mirror.title = 'Nothing selected in this folder.' }
   const where = slskLeaf(g.dir, 2)
   const facts = [plural(g.files.length, 'track', 'tracks'), slskQuality(g), size(g.bytes), g.secs ? slskMinutes(g.secs) : ''].filter(Boolean).join(' · ')
   const toggle = h('button', { class: 'btn quiet', 'aria-expanded': String(open), onclick: () => { if (open) v.open.delete(g.key); else v.open.add(g.key); renderSlskFolders() } }, open ? 'Hide files' : 'Files')
-  // Each file can be mirrored on its own: it lands in its album's folder as a track of that album (the relay reads
-  // its tags, else this folder's name, and says so on the job), and is followed live like a folder mirror.
   const one = f => {
     const b = slskMirrorBtn({ key: slskKey(g.username, f.filename), username: g.username, title: '', files: [f] }, () => [f], 'Save track', 'slskBrowseMsg')
-    b.className = 'btn quiet slsk-one'
-    b.setAttribute('aria-label', 'Save track ' + slskLeaf(slskPath(f.filename)))
+    b.className = 'btn quiet slsk-one'; b.setAttribute('aria-label', 'Save track ' + slskLeaf(slskPath(f.filename)))
     return b
   }
-  const files = open
-    ? h('div', { class: 'slsk-files' }, ...g.files.map(f => h('div', { class: 'slsk-file' },
-        h('label', null,
-          h('input', { type: 'checkbox', checked: !off.has(f.filename), onchange: ev => {
-            if (ev.target.checked) off.delete(f.filename)
-            else off.add(f.filename)
-            mirror.toggleAttribute('data-none', !picked().length)
-            mirror.dataset.label = label()
-            if (slskStarted.has(g.key)) return
-            mirror.textContent = mirror.dataset.label
-            mirror.disabled = !picked().length
-            mirror.title = mirror.disabled ? 'Nothing selected in this folder.' : ''
-          } }),
-          h('span', { class: 'grow' }, slskLeaf(slskPath(f.filename)))),
-        h('span', { class: 'meta' }, [slskRate(f.bit_depth, f.sample_rate, f.bitrate), duration(f.length), size(f.size)].filter(Boolean).join(' · ')),
-        one(f))))
-    : null
+  const files = open ? h('div', { class: 'slsk-files' }, ...g.files.map(f => h('div', { class: 'slsk-file' },
+    h('label', null, h('input', { type: 'checkbox', checked: !off.has(f.filename), onchange: ev => {
+      if (ev.target.checked) off.delete(f.filename); else off.add(f.filename)
+      mirror.toggleAttribute('data-none', !picked().length); mirror.dataset.label = label()
+      if (slskStarted.has(g.key)) return
+      mirror.textContent = mirror.dataset.label; mirror.disabled = !picked().length; mirror.title = mirror.disabled ? 'Nothing selected in this folder.' : ''
+    } }), h('span', { class: 'grow' }, slskLeaf(slskPath(f.filename)))),
+    h('span', { class: 'meta' }, [slskRate(f.bit_depth, f.sample_rate, f.bitrate), duration(f.length), size(f.size)].filter(Boolean).join(' · ')),
+    one(f)))) : null
   return h('div', { class: 'item slsk-folder' + (slskKey(v.username, v.focus) === g.key ? ' focus' : '') },
-    h('div', { class: 'slsk-row' },
-      h('div', { class: 'info' }, h('div', { class: 'name' }, g.title), h('div', { class: 'meta' }, where !== g.title ? where + ' · ' + facts : facts)),
-      h('div', { class: 'acts' }, toggle, mirror)),
+    h('div', { class: 'slsk-row' }, h('div', { class: 'info' }, h('div', { class: 'name' }, g.title), h('div', { class: 'meta' }, where !== g.title ? where + ' · ' + facts : facts)), h('div', { class: 'acts' }, toggle, mirror)),
     files)
 }
 
-// ---- Discover: follow creators across YouTube, SoundCloud, and Rumble, browse topics on demand, and jump back to
-// visited Soulseek shelves or library artists. Nothing asks a third-party source until the user clicks a topic or has
-// followed creators. Every creator avatar and item thumbnail is fetched from the relay with authHeaders() into a blob URL.
 const SHELVES_KEY = 'peartube-shelves'
 function visitedShelves () {
   try {
@@ -6652,7 +5472,6 @@ function discErrorText (err) {
   return who ? who + ' (' + msg + ')' : msg
 }
 
-// Forgets the followed creators, their feed and every picture, and drops the requests on their way.
 function dropDiscover () {
   discState.turn++
   discState.feedSeq++
@@ -6691,7 +5510,6 @@ const DISC_LOCKED = 'The vault is locked. Unlock it in Channels to see and follo
 const DISC_UNKNOWN = 'The relay has not said yet if the vault is locked. The page asks again every few seconds.'
 const discUnknown = () => needsToken ? 'Sign in with the access token to see and follow creators.' : DISC_UNKNOWN
 const discIds = list => JSON.stringify((list || []).map(c => c.id))
-// Follows or unfollows. Null when the vault turned meanwhile: the answer is then not to be painted.
 async function changeFollows (path, opts) {
   const locks = vaultLocks
   if (!vaultKnown()) await readVault()
@@ -6717,21 +5535,16 @@ async function changeFollows (path, opts) {
 async function loadDiscoverFeed (forceRefresh) {
   if (discState.unavailable) return
   if (!discState.creators.length) {
-    discState.feedItems = []
-    discState.feedErrors = []
-    discState.feedLoading = false
+    Object.assign(discState, { feedItems: [], feedErrors: [], feedLoading: false })
     renderDiscoverV2(true)
     return
   }
-  const seq = ++discState.feedSeq
-  const news = vaultNews
-  discState.feedLoading = true
-  renderDiscoverV2(true)
-  const qs = new URLSearchParams()
+  const seq = ++discState.feedSeq, news = vaultNews
+  discState.feedLoading = true; renderDiscoverV2(true)
+  const qs = new URLSearchParams({ limit: '40' })
   if (discState.filterSource) qs.set('source', discState.filterSource)
   if (discState.filterCreator) qs.set('creator', discState.filterCreator)
   if (forceRefresh) qs.set('refresh', '1')
-  qs.set('limit', '40')
   try {
     const res = await api('/v1/discover/feed?' + qs.toString())
     if (seq !== discState.feedSeq) return
@@ -6742,42 +5555,28 @@ async function loadDiscoverFeed (forceRefresh) {
     if (!discState.feedItems.length && !discState.feedErrors.length && askEmptyAgain(news)) reloadDiscover()
   } catch (err) {
     if (seq !== discState.feedSeq) return
-    if (err.status === 404) {
-      discState.unavailable = true
-    } else {
-      discState.feedErrors = [{ name: 'Feed', message: err.message }]
-    }
+    if (err.status === 404) discState.unavailable = true
+    else discState.feedErrors = [{ name: 'Feed', message: err.message }]
   } finally {
-    if (seq === discState.feedSeq) {
-      discState.feedLoading = false
-      renderDiscoverV2(true)
-    }
+    if (seq === discState.feedSeq) { discState.feedLoading = false; renderDiscoverV2(true) }
   }
 }
 
 async function loadDiscoverInitial () {
-  if (discState.loaded || discState.loadingCreators || discState.unavailable || vaultLocked()) return
-  if (needsToken && !token) return
-  const turn = discState.turn
-  const news = vaultNews
-  discState.loadingCreators = true
-  renderDiscoverV2(true)
+  if (discState.loaded || discState.loadingCreators || discState.unavailable || vaultLocked() || (needsToken && !token)) return
+  const turn = discState.turn, news = vaultNews
+  discState.loadingCreators = true; renderDiscoverV2(true)
   try {
     const res = await api('/v1/discover/creators')
     if (turn !== discState.turn) return
     discState.creators = Array.isArray(res.creators) ? res.creators : []
     if (!discState.creators.length && askEmptyAgain(news)) return reloadDiscover()
-    discState.loaded = true
-    discState.loadingCreators = false
-    // Draws the creators too: drawn before it, the page would say for a moment that there are no films.
+    discState.loaded = true; discState.loadingCreators = false
     await loadDiscoverFeed(false)
   } catch (err) {
     if (turn !== discState.turn) return
     discState.loadingCreators = false
-    if (err.status === 404) {
-      discState.unavailable = true
-      discState.loaded = true
-    }
+    if (err.status === 404) { discState.unavailable = true; discState.loaded = true }
     renderDiscoverV2(true)
   }
 }
@@ -6786,23 +5585,13 @@ async function browseDiscoverTopic (topic) {
   const q = String(topic || '').trim()
   if (!q) return
   if (discState.mode === 'browse' && discState.browseQuery === q && !discState.browseLoading) {
-    discState.mode = 'feed'
-    discState.browseQuery = ''
-    if (discState.feedDirty) {
-      discState.feedDirty = false
-      loadDiscoverFeed(false)
-    } else {
-      renderDiscoverV2(true)
-    }
+    discState.mode = 'feed'; discState.browseQuery = ''
+    if (discState.feedDirty) { discState.feedDirty = false; loadDiscoverFeed(false) }
+    else renderDiscoverV2(true)
     return
   }
   const seq = ++discState.browseSeq
-  discState.mode = 'browse'
-  discState.browseQuery = q
-  discState.browseLoading = true
-  discState.browseItems = []
-  discState.browseCreators = []
-  discState.browseErrors = []
+  Object.assign(discState, { mode: 'browse', browseQuery: q, browseLoading: true, browseItems: [], browseCreators: [], browseErrors: [] })
   renderDiscoverV2(true)
   try {
     const res = await api('/v1/discover/browse', { body: { query: q, sources: DISC_BROWSE_SOURCES, limit: 12 } })
@@ -6814,10 +5603,7 @@ async function browseDiscoverTopic (topic) {
     if (seq !== discState.browseSeq) return
     discState.browseErrors = [{ name: 'Browse', message: err.message }]
   } finally {
-    if (seq === discState.browseSeq) {
-      discState.browseLoading = false
-      renderDiscoverV2(true)
-    }
+    if (seq === discState.browseSeq) { discState.browseLoading = false; renderDiscoverV2(true) }
   }
 }
 
@@ -6832,18 +5618,12 @@ async function followDiscoverCreator (payload, btn, msgId) {
     else toast('Following ' + who)
     if (discState.mode === 'browse') {
       discState.feedDirty = true
-      const followedUrls = new Set(discState.creators.map(c => String(c.url || '').toLowerCase()))
-      const followedIds = new Set(discState.creators.map(c => c.id))
+      const followedUrls = new Set(discState.creators.map(c => String(c.url || '').toLowerCase())), followedIds = new Set(discState.creators.map(c => c.id))
       for (const bc of discState.browseCreators) {
-        if (followedIds.has(bc.id) || (bc.url && followedUrls.has(bc.url.toLowerCase())) || (res.creator && bc.source === res.creator.source && bc.name === res.creator.name)) {
-          bc.followed = true
-        }
+        if (followedIds.has(bc.id) || (bc.url && followedUrls.has(bc.url.toLowerCase())) || (res.creator && bc.source === res.creator.source && bc.name === res.creator.name)) bc.followed = true
       }
       renderDiscoverV2(true)
-    } else {
-      discState.feedDirty = false
-      await loadDiscoverFeed(false)
-    }
+    } else { discState.feedDirty = false; await loadDiscoverFeed(false) }
   }, msgId)
 }
 
@@ -6854,46 +5634,29 @@ async function unfollowDiscoverCreator (creator, btn) {
     discState.creators = Array.isArray(res.creators) ? res.creators : discState.creators.filter(c => c.id !== creator.id)
     if (discState.filterCreator === creator.id) discState.filterCreator = ''
     toast('Unfollowed ' + (creator.name || creator.id))
-    if (discState.mode === 'feed') {
-      discState.feedDirty = false
-      await loadDiscoverFeed(false)
-    } else {
-      discState.feedDirty = true
-      renderDiscoverV2(true)
-    }
+    if (discState.mode === 'feed') { discState.feedDirty = false; await loadDiscoverFeed(false) }
+    else { discState.feedDirty = true; renderDiscoverV2(true) }
   })
 }
 
 async function acquireDiscoverItem (item, audioOnly, btn) {
   const useAudio = Boolean(audioOnly || item.audioOnly)
-  const payload = {
-    id: item.acquireId,
-    title: item.title,
-    source: { url: item.url, page: true, audio: useAudio }
-  }
-  if (audioOnly && !item.audioOnly) {
-    payload.music = { title: item.title, artist: item.creatorName }
-  } else if (item.music) {
-    payload.music = item.music
-  }
+  const payload = { id: item.acquireId, title: item.title, source: { url: item.url, page: true, audio: useAudio } }
+  if (audioOnly && !item.audioOnly) payload.music = { title: item.title, artist: item.creatorName }
+  else if (item.music) payload.music = item.music
   const locks = vaultLocks
-  discState.pendingAcquire.add(item.acquireId)
-  renderDiscoverV2(true)
+  discState.pendingAcquire.add(item.acquireId); renderDiscoverV2(true)
   try {
     await act(btn, async () => {
       let job = null
-      try { job = await api('/v1/acquire', { body: payload }) } catch (err) {
-        throw locks === vaultLocks ? err : new Error('A video could not be added.')
-      }
+      try { job = await api('/v1/acquire', { body: payload }) }
+      catch (err) { throw locks === vaultLocks ? err : new Error('A video could not be added.') }
       if (!useAudio && item.source === 'youtube') rememberEntrySource(item.acquireId, item.url)
-      if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
+      if (job?.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
       if (locks === vaultLocks) toast('Adding “' + item.title + '” to PearTube')
       refresh()
     })
-  } finally {
-    discState.pendingAcquire.delete(item.acquireId)
-    renderDiscoverV2(true)
-  }
+  } finally { discState.pendingAcquire.delete(item.acquireId); renderDiscoverV2(true) }
 }
 
 let discoverWatchSeq = 0
@@ -6901,289 +5664,123 @@ async function openDiscoverWatch (url, meta = {}, startAt = 0, qualityId = '', o
   const targetUrl = String(url || '').trim()
   if (!targetUrl) return
   if (!opts.fromQueue) primeAudioGesture()
-  const reqSeq = ++discoverWatchSeq
-  const locks = vaultLocks
-  // A newer press, or a lock since: the answer opens nothing. The film or queue that already plays goes on.
+  const reqSeq = ++discoverWatchSeq, locks = vaultLocks
   const late = () => reqSeq !== discoverWatchSeq || (locks !== vaultLocks && !opts.fromQueue && !opts.keepQueue)
+  const notifyErr = msg => { if (player) showStatus(msg, true); toast(msg) }
   if (player) showStatus('Loading video…')
   else toast('Loading video…')
   let w
-  try {
-    w = await api('/v1/discover/watch', { body: { url: targetUrl, ...(qualityId ? { quality: qualityId } : {}) } })
-  } catch (err) {
-    if (late()) return
-    const msg = (err && err.message) || 'Could not load video.'
-    if (player) showStatus(msg, true)
-    toast(msg)
-    return
-  }
+  try { w = await api('/v1/discover/watch', { body: { url: targetUrl, ...(qualityId ? { quality: qualityId } : {}) } }) }
+  catch (err) { if (!late()) notifyErr((err && err.message) || 'Could not load video.'); return }
   if (late()) return
-  if (!w || !w.streamUrl) {
-    const msg = 'No playable stream found.'
-    if (player) showStatus(msg, true)
-    toast(msg)
-    return
-  }
-  const watchUrl = w.webpageUrl || targetUrl
-  const title = w.title || meta.title || 'Video'
-  const dur = Number(w.duration) || Number(meta.duration) || 0
-  const chapters = Array.isArray(w.chapters) ? w.chapters : []
+  if (!w || !w.streamUrl) return notifyErr('No playable stream found.')
+  const watchUrl = w.webpageUrl || targetUrl, title = w.title || meta.title || 'Video', dur = Number(w.duration) || Number(meta.duration) || 0
+  const srcName = w.source || meta.source || '', creator = w.creator?.name || meta.creatorName || ''
   const synthEntry = {
-    id: w.id || watchUrl,
-    title,
-    streamUrl: w.streamUrl,
-    duration: dur,
-    size: 0,
-    chapters,
+    id: w.id || watchUrl, title, streamUrl: w.streamUrl, duration: dur, size: 0,
+    chapters: Array.isArray(w.chapters) ? w.chapters : [],
     ...(w.storyboard ? { storyboard: w.storyboard } : {}),
-    _discoverWatch: { ...w, webpageUrl: watchUrl, _meta: meta },
-    _externalStream: true
+    _discoverWatch: { ...w, webpageUrl: watchUrl, _meta: meta }, _externalStream: true
   }
   if (!opts.keepQueue && !opts.fromQueue) {
     const related = Array.isArray(w.related) ? w.related.filter(r => r && r.url) : []
     if (related.length) {
-      const curItem = {
-        kind: 'discover',
-        url: watchUrl,
-        meta: { title, duration: dur, creatorName: w.creator?.name || meta.creatorName || '', source: w.source || meta.source || '' },
-        title,
-        sub: [w.creator?.name || meta.creatorName || '', discSourceName(w.source || meta.source)].filter(Boolean).join(' · ') || 'Now playing',
-        id: synthEntry.id
-      }
-      const nextItems = related.map(rel => ({
-        kind: 'discover',
-        url: rel.url,
-        meta: { title: rel.title || rel.url, duration: Number(rel.duration) || 0, creatorName: rel.creator || '', thumbnail: rel.thumb || '', source: w.source || meta.source || '' },
-        title: rel.title || rel.url,
-        sub: [rel.creator || '', rel.duration > 0 ? duration(rel.duration) : ''].filter(Boolean).join(' · ') || discSourceName(w.source || meta.source),
-        id: rel.url
-      }))
-      videoQueue = [curItem, ...nextItems]
-      videoQueueIdx = 0
-      videoQueueShuffle = false
-      videoQueueLabel = w.creator?.name || discSourceName(w.source || meta.source) || 'Up next'
-    } else {
-      clearVideoQueue()
-    }
+      videoQueue = [
+        { kind: 'discover', url: watchUrl, meta: { title, duration: dur, creatorName: creator, source: srcName }, title, sub: [creator, discSourceName(srcName)].filter(Boolean).join(' · ') || 'Now playing', id: synthEntry.id },
+        ...related.map(rel => ({ kind: 'discover', url: rel.url, meta: { title: rel.title || rel.url, duration: Number(rel.duration) || 0, creatorName: rel.creator || '', thumbnail: rel.thumb || '', source: srcName }, title: rel.title || rel.url, sub: [rel.creator || '', rel.duration > 0 ? duration(rel.duration) : ''].filter(Boolean).join(' · ') || discSourceName(srcName), id: rel.url }))
+      ]
+      videoQueueIdx = 0; videoQueueShuffle = false; videoQueueLabel = creator || discSourceName(srcName) || 'Up next'
+    } else clearVideoQueue()
   }
   openPlayer(synthEntry, startAt)
 }
 
 function discCardEl (item) {
-  const libEntry = discLibraryEntry(item)
-  const inLib = Boolean(libEntry) || Boolean(item.inLibrary)
-  const activeJob = discActiveJob(item)
-  const isAdding = Boolean(activeJob) || discState.pendingAcquire.has(item.acquireId)
-  const onWatch = () => {
-    if (libEntry && playable(libEntry)) { play(libEntry); return }
-    openDiscoverWatch(item.url, item)
-  }
+  const libEntry = discLibraryEntry(item), inLib = Boolean(libEntry) || Boolean(item.inLibrary)
+  const isAdding = Boolean(discActiveJob(item)) || discState.pendingAcquire.has(item.acquireId)
+  const onWatch = () => { if (libEntry && playable(libEntry)) play(libEntry); else openDiscoverWatch(item.url, item) }
   const thumb = h('div', {
-    class: 'disc-thumb',
-    role: 'button',
-    tabindex: '0',
-    'aria-label': (item.audioOnly ? 'Play ' : 'Watch ') + item.title,
-    onclick: onWatch,
-    onkeydown: ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onWatch() } }
-  },
-    h('span', { class: 'yt-ph' }),
-    h('span', { class: 'disc-badge-src' }, discSourceName(item.source)),
+    class: 'disc-thumb', role: 'button', tabindex: '0', 'aria-label': (item.audioOnly ? 'Play ' : 'Watch ') + item.title,
+    onclick: onWatch, onkeydown: ev => { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onWatch() } }
+  }, h('span', { class: 'yt-ph' }), h('span', { class: 'disc-badge-src' }, discSourceName(item.source)),
     item.duration > 0 ? h('span', { class: 'disc-badge-dur' }, duration(item.duration)) : null)
   discAttachThumb(thumb, item.thumbnail)
-
-  const metaParts = [item.creatorName]
-  if (item.publishedAt > 0) metaParts.push(sinceWords(item.publishedAt))
-
-  let watchBtn = null
-  let mainBtn
-  if (inLib) {
-    mainBtn = h('button', {
-      class: 'btn in-lib',
-      type: 'button',
-      'data-fk': 'disc-act-' + item.id,
-      title: 'Play from your library',
-      onclick: onWatch
-    }, 'In library')
-  } else {
-    watchBtn = h('button', {
-      class: 'btn primary',
-      type: 'button',
-      'data-fk': 'disc-watch-' + item.id,
-      onclick: onWatch
-    }, item.audioOnly ? 'Play' : 'Watch')
-    if (isAdding) {
-      mainBtn = h('button', { class: 'btn', type: 'button', disabled: true, 'data-fk': 'disc-act-' + item.id }, 'Adding…')
-    } else {
-      mainBtn = h('button', {
-        class: 'btn',
-        type: 'button',
-        'data-fk': 'disc-act-' + item.id,
-        onclick: e => acquireDiscoverItem(item, false, e.currentTarget)
-      }, 'Add to PearTube')
-    }
-  }
-
-  let audioBtn = null
-  if (!item.audioOnly && !inLib && !isAdding) {
-    audioBtn = h('button', {
-      class: 'btn quiet',
-      type: 'button',
-      'data-fk': 'disc-aud-' + item.id,
-      title: 'Save audio only to Listen',
-      onclick: e => acquireDiscoverItem(item, true, e.currentTarget)
-    }, 'Audio')
-  }
-
-  return h('article', { class: 'disc-card' },
-    thumb,
+  const acts = inLib
+    ? [h('button', { class: 'btn in-lib', type: 'button', 'data-fk': 'disc-act-' + item.id, title: 'Play from your library', onclick: onWatch }, 'In library')]
+    : [
+        h('button', { class: 'btn primary', type: 'button', 'data-fk': 'disc-watch-' + item.id, onclick: onWatch }, item.audioOnly ? 'Play' : 'Watch'),
+        isAdding
+          ? h('button', { class: 'btn', type: 'button', disabled: true, 'data-fk': 'disc-act-' + item.id }, 'Adding…')
+          : h('button', { class: 'btn', type: 'button', 'data-fk': 'disc-act-' + item.id, onclick: e => acquireDiscoverItem(item, false, e.currentTarget) }, 'Add to PearTube'),
+        !item.audioOnly && !isAdding ? h('button', { class: 'btn quiet', type: 'button', 'data-fk': 'disc-aud-' + item.id, title: 'Save audio only to Listen', onclick: e => acquireDiscoverItem(item, true, e.currentTarget) }, 'Audio') : null
+      ]
+  return h('article', { class: 'disc-card' }, thumb,
     h('div', { class: 'disc-body' },
       h('div', { class: 'disc-title', title: item.title, onclick: onWatch }, item.title),
-      h('div', { class: 'disc-meta' }, metaParts.filter(Boolean).join(' · '))),
-    h('div', { class: 'disc-acts' }, watchBtn, mainBtn, audioBtn))
+      h('div', { class: 'disc-meta' }, [item.creatorName, item.publishedAt > 0 ? sinceWords(item.publishedAt) : ''].filter(Boolean).join(' · '))),
+    h('div', { class: 'disc-acts' }, ...acts))
 }
 
-function discItemState (it) {
-  if (discEntryInLibrary(it)) return 'lib'
-  if (discActiveJob(it) || discState.pendingAcquire.has(it.acquireId)) return 'add'
-  return 'new'
+const discItemState = it => discEntryInLibrary(it) ? 'lib' : (discActiveJob(it) || discState.pendingAcquire.has(it.acquireId)) ? 'add' : 'new'
+const discBackToFeed = (forceRefresh = false, creator = undefined) => {
+  discState.mode = 'feed'; discState.browseQuery = ''
+  if (creator !== undefined) discState.filterCreator = creator
+  loadDiscoverFeed(forceRefresh)
 }
 
-let discoverV2Shown = ''
-let discWaitShown = ''
+let discoverV2Shown = '', discWaitShown = ''
 function renderDiscoverV2 (force) {
-  const isBrowse = discState.mode === 'browse'
-  // The follow list, and the marks of it in topic results, stay off the page until the first word on the vault.
-  const known = vaultKnown()
-  const marked = c => Boolean(known && c.followed)
+  const isBrowse = discState.mode === 'browse', known = vaultKnown(), marked = c => Boolean(known && c.followed)
   const creators = known ? discState.creators : []
   const rawItems = isBrowse ? discState.browseItems : discState.feedItems
-  const visibleItems = rawItems.filter(item => {
-    if (discState.filterSource && item.source !== discState.filterSource) return false
-    if (!isBrowse && discState.filterCreator && item.creatorId !== discState.filterCreator) return false
-    return true
-  })
+  const visibleItems = rawItems.filter(item => (!discState.filterSource || item.source === discState.filterSource) && (isBrowse || !discState.filterCreator || item.creatorId === discState.filterCreator))
   const errors = isBrowse ? discState.browseErrors : known ? discState.feedErrors : []
-  const itemStates = visibleItems.map(it => it.id + ':' + discItemState(it))
-  const sig = JSON.stringify([
-    known, Boolean(vaultError), needsToken,
-    discState.loaded, discState.loadingCreators, discState.unavailable,
-    discState.mode, discState.browseQuery, discState.browseLoading, discState.feedLoading,
-    discState.filterSource, discState.filterCreator,
-    creators.map(c => c.id + ':' + c.name),
-    discState.browseCreators.map(c => c.id + ':' + (c.followed ? '1' : '0')),
-    errors.map(discErrorText),
-    itemStates
-  ])
+  const sig = JSON.stringify([known, Boolean(vaultError), needsToken, discState.loaded, discState.loadingCreators, discState.unavailable,
+    discState.mode, discState.browseQuery, discState.browseLoading, discState.feedLoading, discState.filterSource, discState.filterCreator,
+    creators.map(c => c.id + ':' + c.name), discState.browseCreators.map(c => c.id + ':' + (c.followed ? '1' : '0')),
+    errors.map(discErrorText), visibleItems.map(it => it.id + ':' + discItemState(it))])
   if (!force && sig === discoverV2Shown) return
   discoverV2Shown = sig
 
-  $('discFollowInput').disabled = discState.unavailable
-  $('discFollowBtn').disabled = discState.unavailable
+  $('discFollowInput').disabled = $('discFollowBtn').disabled = discState.unavailable
   if ($('discFollowToggle')) $('discFollowToggle').disabled = discState.unavailable
-
   redrawKeepingFocus($('discTopics'), [
     h('span', { class: 'disc-topics-label' }, 'Topics'),
-    ...DISC_TOPICS.map(topic => h('button', {
-      class: 'chip',
-      type: 'button',
-      'data-fk': 'disc-topic-' + topic,
-      'aria-pressed': String(isBrowse && discState.browseQuery === topic),
-      disabled: discState.unavailable,
-      onclick: () => browseDiscoverTopic(topic)
-    }, topic))
+    ...DISC_TOPICS.map(topic => h('button', { class: 'chip', type: 'button', 'data-fk': 'disc-topic-' + topic, 'aria-pressed': String(isBrowse && discState.browseQuery === topic), disabled: discState.unavailable, onclick: () => browseDiscoverTopic(topic) }, topic))
   ])
 
   const creatorRow = $('discCreators')
   discThumbsLetGo(creatorRow)
-  const creatorEls = []
-  if (creators.length) {
-    creatorEls.push(h('button', {
-      class: 'chip',
-      type: 'button',
-      'data-fk': 'disc-creator-all',
-      'aria-pressed': String(!isBrowse && !discState.filterCreator),
-      onclick: () => {
-        discState.mode = 'feed'
-        discState.browseQuery = ''
-        discState.filterCreator = ''
-        loadDiscoverFeed(false)
-      }
-    }, 'All creators'))
-    for (const c of creators) {
+  const creatorEls = creators.length ? [
+    h('button', { class: 'chip', type: 'button', 'data-fk': 'disc-creator-all', 'aria-pressed': String(!isBrowse && !discState.filterCreator), onclick: () => discBackToFeed(false, '') }, 'All creators'),
+    ...creators.map(c => {
       const active = !isBrowse && discState.filterCreator === c.id
-      const selectBtn = h('button', {
-        class: 'disc-creator-btn',
-        type: 'button',
-        'data-fk': 'disc-creator-' + c.id,
-        'aria-pressed': String(active),
-        onclick: () => {
-          discState.mode = 'feed'
-          discState.browseQuery = ''
-          discState.filterCreator = active ? '' : c.id
-          loadDiscoverFeed(false)
-        }
-      },
-        discAvatarEl(c.name, c.avatar),
-        h('span', { class: 'disc-creator-name' }, c.name),
-        h('span', { class: 'disc-creator-src' }, discSourceName(c.source)))
-      const unfollowBtn = h('button', {
-        class: 'disc-creator-x',
-        type: 'button',
-        'data-fk': 'disc-unfollow-' + c.id,
-        'aria-label': 'Unfollow ' + c.name,
-        title: 'Unfollow ' + c.name,
-        onclick: e => { e.stopPropagation(); unfollowDiscoverCreator(c, e.currentTarget) }
-      }, '×')
-      creatorEls.push(h('span', { class: 'disc-creator', 'data-active': String(active) }, selectBtn, unfollowBtn))
-    }
-    creatorEls.push(h('button', {
-      class: 'btn quiet',
-      type: 'button',
-      id: 'discRefresh',
-      'data-fk': 'disc-refresh',
-      disabled: discState.feedLoading,
-      onclick: () => {
-        discState.mode = 'feed'
-        discState.browseQuery = ''
-        loadDiscoverFeed(true)
-      }
-    }, discState.feedLoading ? 'Refreshing…' : 'Refresh'))
-  }
+      return h('span', { class: 'disc-creator', 'data-active': String(active) },
+        h('button', { class: 'disc-creator-btn', type: 'button', 'data-fk': 'disc-creator-' + c.id, 'aria-pressed': String(active), onclick: () => discBackToFeed(false, active ? '' : c.id) },
+          discAvatarEl(c.name, c.avatar), h('span', { class: 'disc-creator-name' }, c.name), h('span', { class: 'disc-creator-src' }, discSourceName(c.source))),
+        h('button', { class: 'disc-creator-x', type: 'button', 'data-fk': 'disc-unfollow-' + c.id, 'aria-label': 'Unfollow ' + c.name, title: 'Unfollow ' + c.name, onclick: e => { e.stopPropagation(); unfollowDiscoverCreator(c, e.currentTarget) } }, '×'))
+    }),
+    h('button', { class: 'btn quiet', type: 'button', id: 'discRefresh', 'data-fk': 'disc-refresh', disabled: discState.feedLoading, onclick: () => discBackToFeed(true) }, discState.feedLoading ? 'Refreshing…' : 'Refresh')
+  ] : []
   creatorRow.hidden = !creatorEls.length
   redrawKeepingFocus(creatorRow, creatorEls)
 
   const srcRow = $('discSources')
-  const showFilterSources = !discState.unavailable && (creators.length > 0 || isBrowse)
-  const showSources = !discState.unavailable
-  srcRow.hidden = !showSources
-  if (showSources) {
-    const srcButtons = showFilterSources ? DISC_SOURCES.map(([val, label]) => h('button', {
-      class: 'chip',
-      type: 'button',
-      'data-fk': 'disc-src-' + (val || 'all'),
-      'aria-pressed': String(discState.filterSource === val),
-      onclick: () => {
-        discState.filterSource = val
-        if (discState.mode === 'feed') loadDiscoverFeed(false)
-        else renderDiscoverV2(true)
-      }
+  srcRow.hidden = discState.unavailable
+  if (!discState.unavailable) {
+    const srcButtons = (creators.length > 0 || isBrowse) ? DISC_SOURCES.map(([val, label]) => h('button', {
+      class: 'chip', type: 'button', 'data-fk': 'disc-src-' + (val || 'all'), 'aria-pressed': String(discState.filterSource === val),
+      onclick: () => { discState.filterSource = val; if (discState.mode === 'feed') loadDiscoverFeed(false); else renderDiscoverV2(true) }
     }, label)) : []
-    srcButtons.push(h('button', {
-      class: 'chip',
-      type: 'button',
-      'data-fk': 'disc-src-soulseek',
-      onclick: () => {
-        if (sourceState('soulseek')?.state === 'off') setSourceOff('soulseek', false)
-        goPlace('#search', () => { renderSourcesStatus(); $('srcInput').focus() })
-      }
-    }, 'Search Soulseek'))
+    srcButtons.push(h('button', { class: 'chip', type: 'button', 'data-fk': 'disc-src-soulseek', onclick: () => {
+      if (sourceState('soulseek')?.state === 'off') setSourceOff('soulseek', false)
+      goPlace('#search', () => { renderSourcesStatus(); $('srcInput').focus() })
+    } }, 'Search Soulseek'))
     redrawKeepingFocus(srcRow, srcButtons)
   }
 
-  const browseBar = $('discBrowseBar')
-  browseBar.hidden = !isBrowse
+  $('discBrowseBar').hidden = !isBrowse
   $('discBrowseTitle').textContent = isBrowse ? 'Topic: ' + discState.browseQuery : ''
-
   const bcBox = $('discBrowseCreators')
   discThumbsLetGo(bcBox)
   const bCreators = isBrowse ? discState.browseCreators.filter(c => !discState.filterSource || c.source === discState.filterSource) : []
@@ -7191,24 +5788,14 @@ function renderDiscoverV2 (force) {
   if (bCreators.length) {
     redrawKeepingFocus(bcBox, bCreators.map(c => h('div', { class: 'disc-bcreator' },
       discAvatarEl(c.name, c.avatar),
-      h('div', { class: 'info' },
-        h('div', { class: 'name', title: c.name }, c.name),
-        h('div', { class: 'meta' }, discSourceName(c.source))),
-      h('button', {
-        class: marked(c) ? 'btn quiet' : 'btn',
-        type: 'button',
-        disabled: !known || marked(c),
-        'data-fk': 'disc-bfollow-' + c.id,
-        onclick: e => followDiscoverCreator({ source: c.source, url: c.url, name: c.name, channelId: c.channelId, handle: c.handle }, e.currentTarget)
-      }, marked(c) ? 'Following' : 'Follow'))))
-  } else {
-    bcBox.replaceChildren()
-  }
+      h('div', { class: 'info' }, h('div', { class: 'name', title: c.name }, c.name), h('div', { class: 'meta' }, discSourceName(c.source))),
+      h('button', { class: marked(c) ? 'btn quiet' : 'btn', type: 'button', disabled: !known || marked(c), 'data-fk': 'disc-bfollow-' + c.id,
+        onclick: e => followDiscoverCreator({ source: c.source, url: c.url, name: c.name, channelId: c.channelId, handle: c.handle }, e.currentTarget) }, marked(c) ? 'Following' : 'Follow'))))
+  } else bcBox.replaceChildren()
 
-  const errBox = $('discErrors')
   const errLines = errors.map(discErrorText).filter(Boolean)
-  errBox.hidden = !errLines.length
-  errBox.textContent = errLines.length ? 'Some sources could not be reached: ' + errLines.join(' · ') : ''
+  $('discErrors').hidden = !errLines.length
+  $('discErrors').textContent = errLines.length ? 'Some sources could not be reached: ' + errLines.join(' · ') : ''
 
   const gridWrap = $('discFeedGrid')
   const loading = isBrowse ? discState.browseLoading : known ? discState.feedLoading || discState.loadingCreators : !vaultError && !needsToken
@@ -7216,32 +5803,16 @@ function renderDiscoverV2 (force) {
   if (wait && wait === discWaitShown) return
   discWaitShown = wait
   discThumbsLetGo(gridWrap)
-  if (discState.unavailable) {
-    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, 'Creator discovery is not available on this peer.'))
-    return
-  }
-  if (wait) {
-    gridWrap.replaceChildren(h('div', { class: 'slsk-wait' }, h('span', { class: 'slsk-spin', 'aria-hidden': 'true' }), wait))
-    return
-  }
-  if (!isBrowse && !known) {
-    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, discUnknown()))
-    return
-  }
+  const emptyP = text => gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, text))
+  if (discState.unavailable) return emptyP('Creator discovery is not available on this peer.')
+  if (wait) return gridWrap.replaceChildren(h('div', { class: 'slsk-wait' }, h('span', { class: 'slsk-spin', 'aria-hidden': 'true' }), wait))
+  if (!isBrowse && !known) return emptyP(discUnknown())
   if (!isBrowse && vaultLocked()) {
-    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, DISC_LOCKED), h('div', { class: 'row', style: 'margin-top:12px' },
+    return gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, DISC_LOCKED), h('div', { class: 'row', style: 'margin-top:12px' },
       h('button', { class: 'btn', type: 'button', onclick: () => goPlace('#channels', () => $('vaultCard').scrollIntoView({ block: 'center' })) }, 'Open Channels')))
-    return
   }
-  if (!isBrowse && !creators.length) {
-    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, 'Pick a topic above or use Follow creator.'))
-    return
-  }
-  if (!visibleItems.length) {
-    const emptyText = isBrowse ? 'No results matched this filter.' : 'No creator drops found for this filter.'
-    gridWrap.replaceChildren(h('p', { class: 'disc-empty' }, emptyText))
-    return
-  }
+  if (!isBrowse && !creators.length) return emptyP('Pick a topic above or use Follow creator.')
+  if (!visibleItems.length) return emptyP(isBrowse ? 'No results matched this filter.' : 'No creator drops found for this filter.')
   redrawKeepingFocus(gridWrap, [h('div', { class: 'disc-grid' }, ...visibleItems.map(discCardEl))])
 }
 
@@ -7294,7 +5865,6 @@ function discoverOpened () {
 }
 let discoverShown = ''
 function renderDiscover () {
-  // Beside the list, not after it: the first drawing waits for both.
   if (!vaultKnown() && !needsToken && !vaultRead && !vaultPause) readVault()
   if (!discState.loaded && !discState.loadingCreators && !discState.unavailable) loadDiscoverInitial()
   renderDiscoverV2(false)
@@ -7318,47 +5888,39 @@ $('discAsk').onclick = () => {
   goPlace('#search', () => $('srcInput').focus())
 }
 
-// ---- Progress: one card per album being added from a source, redrawn every second from /v1/jobs while any is
-// active. A queue place is the peer saying yes, later, so it reads as a place in line, never as a stall; only a minute
-// of silence with no place is a warning. A YouTube save has no size until it is done, so it counts tracks, never a
-// percentage. A failure shows the relay's own reason, plus the port fix when this session has evidence peers cannot
-// reach the relay (inbound failures and no transfer yet), or a plain line for YouTube's known refusals.
 function srcActive (j) { return SOURCE_NAMES.has(j.plugin) && MIRROR_ACTIVE.has(j.status) }
 const slskFor = ms => ms < 90_000 ? Math.round(ms / 1000) + ' s' : Math.round(ms / 60_000) + ' min'
 const slskPct = j => j.total ? Math.min(j.status === 'done' ? 100 : 99, Math.floor((j.bytes || 0) / j.total * 100)) : null
 const isPageSource = j => j.plugin === 'youtube' || j.plugin === 'soundcloud' || j.plugin === 'rumble'
-// What a job is doing: a sentence for its card and a word or two for the button that started it.
 const jobState = j => isPageSource(j) ? ytJobState(j) : slskJobState(j)
-function ytJobState (j) {
-  const n = j.fileCount || 1
-  const skipped = (j.skipped || []).length
-  const label = sourceLabel(j.plugin)
-  const isVideo = j.plugin === 'rumble' && !j.audio
-  const unit = isVideo ? ['video', 'videos'] : ['track', 'tracks']
-  const what = j.plugin === 'youtube' ? YT_LABEL : j.plugin === 'soundcloud' ? SC_LABEL : ''
-  if (j.status === 'done' && skipped) return { tone: 'warn', text: 'Saved ' + (n - skipped) + ' of ' + plural(n, unit[0], unit[1]), short: 'Saved ' + (n - skipped) + ' of ' + n }
-  if (j.status === 'done') return { tone: 'ok', text: 'Saved · ' + plural(n, unit[0], unit[1]) + ' · ' + size(j.size || j.bytes || 0), ...(what ? { what } : {}), short: 'Saved' }
+function commonJobState (j) {
   if (j.status === 'failed') return { tone: 'bad', text: 'Failed', short: 'Failed' }
   if (j.status === 'cancelled') return { tone: '', text: 'Cancelled', short: 'Cancelled' }
   if (j.status === 'announcing') return j.phase === 'waiting' ? { tone: '', text: 'Waiting for another import to finish', short: 'Waiting' } : { tone: '', text: 'Adding to your library', short: 'Adding' }
-  if (j.status === 'transferring') return n > 1 ? { tone: '', text: 'Downloading ' + unit[0] + ' ' + j.fileIndex + ' of ' + n + ' from ' + label, short: 'Track ' + j.fileIndex + ' of ' + n } : { tone: '', text: 'Downloading from ' + label, short: 'Saving' }
-  return { tone: '', text: 'Waiting to start', short: 'Waiting' }
+  return null
+}
+function ytJobState (j) {
+  const n = j.fileCount || 1, skipped = (j.skipped || []).length, label = sourceLabel(j.plugin)
+  const unit = j.plugin === 'rumble' && !j.audio ? ['video', 'videos'] : ['track', 'tracks']
+  const what = j.plugin === 'youtube' ? YT_LABEL : j.plugin === 'soundcloud' ? SC_LABEL : ''
+  if (j.status === 'done') return skipped
+    ? { tone: 'warn', text: 'Saved ' + (n - skipped) + ' of ' + plural(n, unit[0], unit[1]), short: 'Saved ' + (n - skipped) + ' of ' + n }
+    : { tone: 'ok', text: 'Saved · ' + plural(n, unit[0], unit[1]) + ' · ' + size(j.size || j.bytes || 0), ...(what ? { what } : {}), short: 'Saved' }
+  return commonJobState(j) || (j.status === 'transferring'
+    ? (n > 1 ? { tone: '', text: 'Downloading ' + unit[0] + ' ' + j.fileIndex + ' of ' + n + ' from ' + label, short: 'Track ' + j.fileIndex + ' of ' + n } : { tone: '', text: 'Downloading from ' + label, short: 'Saving' })
+    : { tone: '', text: 'Waiting to start', short: 'Waiting' })
 }
 function slskJobState (j) {
   const pct = slskPct(j)
   if (j.status === 'done') return { tone: 'ok', text: 'Saved · ' + plural(j.fileCount || 1, 'track', 'tracks') + ' · ' + size(j.size || j.bytes || 0), short: 'Saved' }
-  if (j.status === 'failed') return { tone: 'bad', text: 'Failed', short: 'Failed' }
-  if (j.status === 'cancelled') return { tone: '', text: 'Cancelled', short: 'Cancelled' }
-  if (j.status === 'announcing') return j.phase === 'waiting' ? { tone: '', text: 'Waiting for another import to finish', short: 'Waiting' } : { tone: '', text: 'Adding to your library', short: 'Adding' }
-  if (j.status === 'transferring') return { tone: '', text: 'Downloading from ' + j.peer + (pct != null ? ' · ' + pct + '%' : ''), short: pct != null ? pct + '%' : 'Downloading' }
-  if (j.phase === 'retrying') return { tone: 'warn', text: j.note || 'Connection paused — retrying…', short: 'Retrying' }
-  if (j.phase === 'connecting') return { tone: '', text: 'Connecting to ' + j.peer, short: 'Connecting' }
-  if (j.queuePlace > 0) return { tone: '', text: 'Queued at ' + j.queuePlace + ' on ' + j.peer, short: 'Queued at ' + j.queuePlace }
-  if (j.queuePlace === 0) return { tone: '', text: 'Next in line on ' + j.peer, short: 'Next in line' }
-  if (j.idleMs > 60_000) return { tone: 'warn', text: 'No answer from ' + j.peer + ' for ' + slskFor(j.idleMs), short: 'No answer' }
-  return { tone: '', text: 'Asking ' + j.peer + ' to send', short: 'Asking' }
+  return commonJobState(j) || (j.status === 'transferring' ? { tone: '', text: 'Downloading from ' + j.peer + (pct != null ? ' · ' + pct + '%' : ''), short: pct != null ? pct + '%' : 'Downloading' }
+    : j.phase === 'retrying' ? { tone: 'warn', text: j.note || 'Connection paused — retrying…', short: 'Retrying' }
+    : j.phase === 'connecting' ? { tone: '', text: 'Connecting to ' + j.peer, short: 'Connecting' }
+    : j.queuePlace > 0 ? { tone: '', text: 'Queued at ' + j.queuePlace + ' on ' + j.peer, short: 'Queued at ' + j.queuePlace }
+    : j.queuePlace === 0 ? { tone: '', text: 'Next in line on ' + j.peer, short: 'Next in line' }
+    : j.idleMs > 60_000 ? { tone: 'warn', text: 'No answer from ' + j.peer + ' for ' + slskFor(j.idleMs), short: 'No answer' }
+    : { tone: '', text: 'Asking ' + j.peer + ' to send', short: 'Asking' })
 }
-// The amount line: bytes of the whole album, the speed while bytes move, and how long nothing has changed.
 function slskAmount (j) {
   const got = j.total ? size(j.bytes || 0) + ' of ' + size(j.total) : j.bytes ? size(j.bytes) + ' so far' : ''
   const quiet = j.idleMs > 15_000 ? slskFor(j.idleMs) : ''
@@ -7368,12 +5930,9 @@ function slskAmount (j) {
   return [got, note].filter(Boolean).join(' · ')
 }
 const slskPortFix = n => ['Publish port ' + n + ' (', h('code', null, '-p ' + n + ':' + n), ') and forward it on your router.']
-// The album or video a finished job added: by the files it saved, else by the release or entry id.
 const jobAlbumEntry = j => (j.sha256s && j.sha256s.length ? S.entries.find(e => j.sha256s.includes(e.sha256)) : null) ||
   (isPageSource(j) && j.id ? S.entries.find(e => e.seriesKey === j.id || e.id === j.id) : null) || null
-// Progress a reader can trust: bytes of a known total (Soulseek), else tracks done of tracks asked (page sources).
 function jobProgress (j) {
-  // Waiting for another import: everything is downloaded but nothing is in the library yet, so no amount is shown.
   if (j.status === 'announcing' && j.phase === 'waiting') return h('div', { class: 'bar-track indef wait', role: 'progressbar', 'aria-valuetext': 'Waiting' }, h('div'))
   if (!isPageSource(j)) {
     return h('div', { class: 'bar-track' + (j.status === 'transferring' || j.status === 'announcing' ? '' : ' wait') }, h('div', { style: 'width:' + (j.status === 'announcing' ? 100 : slskPct(j) || 0) + '%' }))
@@ -7390,9 +5949,6 @@ function jobProgress (j) {
   if (n > 30) return h('div', { class: 'bar-track', ...aria }, h('div', { style: 'width:' + Math.round(doneN / n * 100) + '%' }))
   return h('div', { class: 'bar-steps', ...aria }, Array.from({ length: n }, (_, i) => h('i', { class: i < doneN ? 'done' : i === doneN && j.status === 'transferring' ? 'now' : '' })))
 }
-// What went wrong, as a sentence the owner can act on, from YouTube's or the relay's own words (kept as detail).
-// Whole words and phrases only: "age" inside "storage" or "webpage" is no age gate. The order matters: YouTube says
-// "Video unavailable" before a country block too.
 const YT_FAIL_HINTS = [
   [/refusing downloads|\\bbot check\\b|not a bot/i, 'YouTube blocks saves from this relay’s network. Try later, or from another network.'],
   [/\\bcountry\\b|not available in your|geo[- ]?restrict/i, 'This video is blocked where the relay is. Pick another upload.'],
@@ -7402,15 +5958,12 @@ const YT_FAIL_HINTS = [
   [/\\bstalled\\b|timed out|\\btimeout\\b|ETIMEDOUT/i, 'YouTube stopped sending. Try again.']
 ]
 const ytFailHint = error => ((YT_FAIL_HINTS.find(([re]) => re.test(String(error || ''))) || [])[1]) || ''
-// The provider's or relay's own words, one press away under the sentence.
 const ytWhy = (lines, fk) => h('details', { class: 'meta why' }, h('summary', { 'data-fk': fk || null }, 'Details'), lines.map(t => h('div', { class: 'wrap' }, t)))
 function ytSayFail (id, error) {
   const hint = ytFailHint(error)
   say(id, hint || error, true)
   if (hint) $(id).append(ytWhy([error]))
 }
-// The song a one-track save is of, from its file name ("04 - Revenga.m4a"): such a card names the song, not just
-// the album it went into.
 const ytJobSong = j => (j.plugin === 'youtube' || j.plugin === 'soundcloud' || (j.plugin === 'rumble' && j.audio)) && j.fileCount === 1 && j.file ? j.file.replace(/^[0-9]+ - /, '').replace(/[.][a-z0-9]{2,4}$/i, '') : ''
 function srcJobItem (j) {
   const yt = isPageSource(j)
@@ -7445,8 +5998,6 @@ function srcJobItem (j) {
       // Once a job's own import runs there is nothing left to cancel, so no button offers it.
       active && j.status === 'announcing' && j.phase !== 'waiting' ? null : btn(active ? 'Cancel' : 'Dismiss', e => act(e.currentTarget, async () => { await api('/v1/jobs/' + j.jobId, { method: 'DELETE' }); refresh() }))))
 }
-// A button that started a job follows it; "s:" Soulseek, "y:" YouTube, "c:" SoundCloud, "r:" Rumble. A job that
-// failed, was cancelled, or left the list (dismissed, or trimmed by the relay) gives the button back.
 function srcSyncButton (b) {
   const key = b.dataset.srcKey
   const started = key.startsWith('y:') ? ytStarted : key.startsWith('c:') ? scStarted : key.startsWith('r:') ? rmbStarted : slskStarted
@@ -7466,15 +6017,12 @@ function srcSyncButton (b) {
 }
 function renderSrcJobs () {
   const box = $('srcJobs')
-  // Focus survives the once-a-second redraw: a card's button, or the name a new save moved focus to. It comes back
-  // without scrolling: a plain focus() pulled the page back to the card every second while the owner scrolled away.
   const at = box.contains(document.activeElement) ? document.activeElement : null
   const fk = at ? at.dataset.fk || (at.classList.contains('name') ? 'name:' + at.closest('[data-job]').dataset.job : '') : ''
   const recent = Date.now() - 3600_000
   const jobs = S.jobs.filter(j => SOURCE_NAMES.has(j.plugin) && (j.status !== 'done' || j.created > recent))
     .sort((a, b) => MIRROR_ACTIVE.has(b.status) - MIRROR_ACTIVE.has(a.status) || b.created - a.created).slice(0, 5)
   box.hidden = !jobs.length
-  // Opened details stay open too.
   const opened = new Set([...box.querySelectorAll('details[open]')].map(d => d.closest('[data-job]').dataset.job))
   box.replaceChildren(...jobs.map(srcJobItem))
   for (const d of box.querySelectorAll('details')) d.open = opened.has(d.closest('[data-job]').dataset.job)
@@ -7486,8 +6034,6 @@ function renderMirrors () {
   renderPills()
   if (tab === 'search') renderSourcesStatus()
 }
-// Cheap and independent of the full refresh, which holds still while a film plays. When the last mirror ends, one
-// full refresh loads the new album's tracks so its card can open it.
 let slskPolling = false
 async function pollMirrors () {
   if (slskPolling) return
@@ -7527,10 +6073,7 @@ function renderSourcesStatus () {
   $('slskPort').replaceChildren(...(note ? note.kids : []))
   renderSrcJobs()
 }
-// ==== end Sources ====
 
-// ---- Library: a title, an album and an artist are places of their own. This opens one from anywhere — a tile, the
-// music bar, a finished job — without the caller having to know which kind it is.
 let detailArg = null
 let detailSeason = null
 function openDetail (key, season = null) {
@@ -7539,7 +6082,6 @@ function openDetail (key, season = null) {
   detailSeason = season
   goPlace((t && t.kind === 'album' ? '#album/' : '#title/') + encodeURIComponent(key))
 }
-// Play on a TV: this browser, the TVs, and the way to pair one, from a film's page, its file rows and the player.
 function castButton (e) {
   if (!S.cast && !S.chromecast) return null
   return h('button', { class: 'btn', 'aria-haspopup': 'dialog', onclick: ev => tvMenu(ev.currentTarget, e) }, 'Play on a TV')
@@ -7690,10 +6232,6 @@ function downloadBtn (e, quiet, nameOverride) {
   if (!e || !e.streamUrl) return null
   return h('a', { class: 'btn' + (quiet ? ' quiet' : ''), 'data-download': true, href: downloadHref(e, nameOverride), download: '' }, 'Download')
 }
-// ---- Delete (DeleteAndSingleMirror)
-// Two presses: the first arms the button ("Confirm", and what goes said beside it) for 5 s, the second deletes. The
-// owner only, and only this channel's entries: another channel's are its owner's to remove. The toast says whether
-// the file left the disk too (a mirrored file does; one in the import folder stays).
 const ownEntry = e => Boolean(S.settings && e && e.source === S.status.channel)
 const ICON_TRASH = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 11v6M14 11v6M9 7l1-3h4l1 3M7 7l1 13h8l1-13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
 function removedText (r) {
@@ -7728,7 +6266,6 @@ function armDelete (b, idle, ask, run) {
       return
     }
     reset()
-    // A delete chosen in a menu closes the menu first, since the page under it changes.
     if (overlay && overlay.el.classList.contains('menu') && overlay.el.contains(b)) closeOverlay('ui').then(() => act(b, run))
     else act(b, run)
   }
@@ -7740,8 +6277,6 @@ function deleteBtn (e, quiet) {
   const b = h('button', { class: 'btn' + (quiet ? ' quiet' : '') })
   return armDelete(b, () => { b.textContent = 'Delete' }, null, () => removeEntries({ key: e.key }))
 }
-// A row that holds a YouTube copy beside another one: its trash says which copy it removes (the one that plays), and
-// the YouTube copy gets a control of its own, so the lossy copy can go without the better one.
 const trackMixed = i => (i.alts || []).some(a => isYt(a) !== isYt(i.e))
 function trackDeleteLabel (i) {
   const e = i.e
@@ -7763,7 +6298,6 @@ function trackYtDeleteBtn (i) {
   const b = h('button', { class: 'track-alt-del', 'aria-label': 'Remove YouTube copy of ' + trackName(i.e) })
   return armDelete(b, () => { b.textContent = 'Remove YouTube copy' }, null, () => removeEntries({ keys: copies.map(a => a.key) }))
 }
-// One press for the whole album: every track this channel holds under its release, in one request.
 function albumDeleteBtn (t) {
   const own = t.items.filter(i => ownEntry(i.e))
   if (!own.length) return null
@@ -7777,7 +6311,6 @@ function albumDeleteBtn (t) {
   })
   return [b, ask]
 }
-// ---- end Delete
 function fileRow (label, e, withHealth, labelText, onPlayOverride) {
   const text = labelText || (typeof label === 'string' ? label : '')
   const from = sourceName(e.source)
@@ -7798,17 +6331,10 @@ function fileRow (label, e, withHealth, labelText, onPlayOverride) {
   shown ? infoPanel(e) : null)
 }
 
-// ---- Music
-// A track is a track, not one of a film's versions: the row shows the number it is addressed by (its disc and track
-// from the id's ':sNNeMM' suffix) and the name the announce carries in 'music.title'. The announce title is the album
-// on every track, so without 'music' an album's rows would all read the same.
 const trackName = e => (e.music && e.music.title) || (e.id.split(':').pop() || '').toUpperCase() || e.title || 'Track'
 const trackNo = e => e.season != null && e.episode != null
   ? (e.season > 1 ? e.season + '-' : '') + String(e.episode).padStart(2, '0')
   : ''
-// What a track is, in the terms a listener judges a copy by: the sample rate and depth of a lossless file, or the
-// bitrate of a lossy one, plus the bitrate the file's own size works out to. The header is read once per file and
-// cached; until it arrives the cell is empty rather than a guess.
 function qualityOf (e, d) {
   if (isYt(e)) return YT_LABEL + ' · lossy copy'
   if (isSc(e)) return SC_LABEL + ' · lossy copy'
@@ -7824,10 +6350,6 @@ function qualityOf (e, d) {
   const br = bitrate(e.size, secs)
   return [a && a.codec, base, containerLossless ? 'lossless container' : br, containerLossless ? br + ' file' : ''].filter(Boolean).join(' · ')
 }
-// A row's second line says only what sets the track apart: an artist who is not the album's, a copy that is not
-// what the rest of the album is (one 16-bit track on a 24-bit album, a YouTube copy on a FLAC album), not saved here
-// yet, or held twice. On a clean album every row is one line. The tooltip keeps the full verdict. The album page
-// gives the common codec, depth and rate once, above the track list.
 function trackMeta (i, d, albumArtist, common) {
   const e = i.e
   const artist = e.music && e.music.artist
@@ -7835,7 +6357,6 @@ function trackMeta (i, d, albumArtist, common) {
   const ytAlso = !isYt(e) && i.alts.some(isYt)
   return [artist && artist !== albumArtist ? artist : '', q !== common ? q : '', saved(e) ? '' : where(e), ytAlso ? 'Also from YouTube' : i.copies > 1 ? i.copies + ' copies' : ''].filter(Boolean).join(' · ')
 }
-// What most of an album's tracks are, among the headers read so far.
 function commonQuality (t) {
   const n = new Map()
   for (const i of t.items) {
@@ -7846,9 +6367,7 @@ function commonQuality (t) {
 }
 const trackSecs = d => (d && d.media && d.media.duration) || 0
 const ICON_DOWNLOAD = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
-// A row is one pointer target, and that target is a real button; the row's own controls sit above it.
 const rowHit = (label, go) => h('button', { class: 'row-hit', type: 'button', tabindex: '-1', 'aria-label': label, onclick: ev => { ev.stopPropagation(); go() } })
-// The whole row plays its track; the number turns into play or pause on the row being hovered or playing.
 function trackRow (i, t, common) {
   const e = i.e
   const d = infoData.get(e.key)
@@ -7876,8 +6395,6 @@ function albumVerdict (t) {
   const common = commonQuality(t)
   return common === YT_LABEL ? 'From ' + YT_LABEL : common
 }
-// Under the verdict, only when an album mixes a YouTube copy with another: which one plays, and what exists only
-// on YouTube.
 function albumAlso (t) {
   if (!hasYt(t) || allYt(t)) return ''
   const known = t.items.flatMap(i => [i.e, ...i.alts]).find(e => !isYt(e) && shortQuality(infoData.get(e.key)))
@@ -7891,9 +6408,7 @@ function albumAlso (t) {
   if (only) lines.push(plural(only, 'track', 'tracks') + ' only from ' + YT_LABEL + '.')
   return lines.join(' ')
 }
-// Headers land one by one after the page opens; each redraws the lines that depend on them, never the rows. Those that
-// land in one frame share one repaint. A page redrawn before that frame was built from the same headers, so the old
-// page's repaint is dropped.
+// Headers land one by one; coalesce row updates into one repaint per frame.
 let albumPaint = null
 function queueAlbumPaint (am, t) {
   if (!albumPaint) {
@@ -7937,10 +6452,7 @@ function paintAlbumPage (t) {
   }
 }
 
-// ---- Music: one queue, one audio element, one bar along the bottom of every tab
-// The queue is what plays next, in the order the queue panel shows. Starting one replaces it; shuffling only reorders
-// it, so the panel never lies about what comes next. The queue, the spot in it and the volume are kept in this
-// browser, so a reload comes back to the same track, paused where it was.
+// ---- Music: one queue, one audio element
 const ICON_PLAY = '<svg class="i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.2-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z"/></svg>'
 const ICON_PAUSE = '<svg class="i-pause" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="5" width="4" height="14" rx="1.2"/><rect x="13.5" y="5" width="4" height="14" rx="1.2"/></svg>'
 const MUSIC_KEY = 'peartube-music'
@@ -7966,7 +6478,6 @@ let lastMusicSave = 0
 let musicRestored = false
 let playedSince = false // sound has come out since this queue was last saved: a pause after that is a person's
 const albumName = title => String(title || '').split(' · ').pop()
-// Pausing the current audio never starts a file, even if refresh evicted a later song.
 const canToggleMusic = () => (audioEl && !audioEl.paused) || canResumeMusic()
 // The unfiltered row can name the original even after playback switched to
 // its held copy. Only keys folded into that same catalog row can match.
@@ -7983,18 +6494,13 @@ const nowLine = (verb, i) => verb + ' “' + trackName(queue[i]) + '”' + (queu
 
 function musicAudio () {
   if (audioEl) return audioEl
-  // Attached, not floating: a detached media element has no document to schedule playback against, and its
-  // events are the only thing that keeps the bar honest about what is playing.
   const a = audioEl = el('audio')
-  a.preload = 'auto'
-  a.hidden = true
+  a.preload = 'auto'; a.hidden = true
   a.volume = Number.isFinite(musicStore.vol) ? Math.min(1, Math.max(0, musicStore.vol)) : 1
   document.body.append(a)
   a.addEventListener('playing', () => {
     if (a.paused || heldForVideo) return
-    npState = 'playing'
-    failedInRow = 0
-    playedSince = true
+    npState = 'playing'; failedInRow = 0; playedSince = true
     if (npAnnounce) { toast(npAnnounce); npAnnounce = '' }
     paintBar()
   })
@@ -8002,38 +6508,26 @@ function musicAudio () {
   a.addEventListener('pause', () => {
     if (!a.paused) return
     if (npState !== 'done' && npState !== 'error') npState = 'paused'
-    paintBar()
-    saveMusic(true, playedSince && !heldForVideo)
-    playedSince = false
+    paintBar(); saveMusic(true, playedSince && !heldForVideo); playedSince = false
   })
   a.addEventListener('ended', trackEnded)
   a.addEventListener('timeupdate', () => { paintTime(); saveMusic(false, !a.paused) })
-  a.addEventListener('progress', paintTime)
-  a.addEventListener('durationchange', paintTime)
+  a.addEventListener('progress', paintTime); a.addEventListener('durationchange', paintTime)
   a.addEventListener('error', async () => {
     const src = a.getAttribute('src')
     if (!src || !queue.length) return
-    const e = queue[queueIndex]
-    const wanted = npState !== 'paused' // the browser itself pauses a track that fails
-    npState = 'error'
-    npAnnounce = ''
-    npError = 'Could not play this track'
-    paintBar()
+    const e = queue[queueIndex], wanted = npState !== 'paused'
+    npState = 'error'; npAnnounce = ''; npError = 'Could not play this track'; paintBar()
     const why = await whyUnplayable(a.error, src)
     if (a.getAttribute('src') !== src) return
-    npError = why
-    toast('Could not play “' + trackName(e) + '”. ' + why + '.')
+    npError = why; toast('Could not play “' + trackName(e) + '”. ' + why + '.')
     if (queueShuffled && wanted && npState === 'error' && !heldForVideo && why !== NO_RELAY && ++failedInRow < queue.length && musicNext()) return
     paintBar()
   })
-  // Media keys and the system's now-playing panel drive the same queue as the bar.
   const ms = navigator.mediaSession
-  const actions = [['play', () => { if (a.paused) musicToggle() }], ['pause', () => { if (!a.paused) a.pause() }], ['previoustrack', musicPrev], ['nexttrack', musicNext], ['seekto', d => musicSeek(d.seekTime)]]
-  if (ms) for (const [name, fn] of actions) { try { ms.setActionHandler(name, fn) } catch {} }
+  if (ms) for (const [name, fn] of [['play', () => { if (a.paused) musicToggle() }], ['pause', () => { if (!a.paused) a.pause() }], ['previoustrack', musicPrev], ['nexttrack', musicNext], ['seekto', d => musicSeek(d.seekTime)]]) { try { ms.setActionHandler(name, fn) } catch {} }
   return a
 }
-// A media error alone cannot tell a missing file from a broken one: code 4 covers both a 404 and a format this
-// browser lacks. One byte asked of the same URL tells them apart.
 const NO_RELAY = 'Could not reach the relay'
 async function whyUnplayable (err, src) {
   if (err && err.code === 3) return 'The file is damaged and could not be decoded'
@@ -8048,75 +6542,39 @@ function setMediaSession (e) {
   if (!navigator.mediaSession || typeof MediaMetadata !== 'function') return
   try { navigator.mediaSession.metadata = new MediaMetadata({ title: trackName(e), artist: (e.music && e.music.artist) || '', album: albumName(e.title) }) } catch {}
 }
-// The two players use one list of occurrences, one current index and one audio element. The boundary marks
-// where songs added after the original list begin. An entry key can occur more than once.
-let queueBoundary = 0
-let queueRevision = 0
-let queueShuffled = false // a shuffled list goes on past a track that will not play
-let failedInRow = 0 // tracks that failed since the last sound, so a list where all fail comes to an end
-let repeatList = musicStore.repeat === true
-let heldForVideo = false
-let parkedAt = 0
-let musicActivity = Number(musicStore.t) || 0
+let queueBoundary = 0, queueRevision = 0, queueShuffled = false, failedInRow = 0
+let repeatList = musicStore.repeat === true, heldForVideo = false, parkedAt = 0, musicActivity = Number(musicStore.t) || 0
 const canQueue = e => playable(e) && e.season != null && e.episode != null && !String(e.id).startsWith('imdb:')
 const cannotQueue = e => canQueue(e) ? null : 'This file has no track number, so it cannot join the list.'
 const musicPosition = () => audioEl && audioEl.getAttribute('src') ? audioEl.currentTime || 0 : parkedAt
 const musicLength = () => Number.isFinite(audioEl?.duration) ? audioEl.duration : trackSecs(infoData.get(queue[queueIndex]?.key))
-// Save the restriction per occurrence, including additions to mixed queues.
-function queuedSongs (list) {
-  const songs = list.filter(canQueue)
-  if (savedMusicView()) {
-    for (let i = 0; i < songs.length; i++) songs[i] = { ...songs[i], savedOnly: true }
-  }
-  return songs
-}
-// Every Shuffle that starts a queue goes through here, so each shuffled queue skips a track that does not play.
+const queuedSongs = list => { const songs = list.filter(canQueue); return savedMusicView() ? songs.map(s => ({ ...s, savedOnly: true })) : songs }
 const startShuffled = (list, title) => startQueue(shuffled(list), null, title, true)
 function startQueue (list, start, title, isShuffled = false) {
   const q = queuedSongs(list)
   if (!q.length) return
-  queue = q
-  queueBoundary = q.length
-  queueRevision++
-  queueTitle = title || q[0].title
-  queueShuffled = isShuffled
-  failedInRow = 0
-  const verb = isShuffled ? 'Shuffling' : 'Playing'
-  const i = start ? Math.max(0, q.findIndex(e => e.key === start.key)) : 0
+  queue = q; queueBoundary = q.length; queueRevision++; queueTitle = title || q[0].title; queueShuffled = isShuffled; failedInRow = 0
+  const verb = isShuffled ? 'Shuffling' : 'Playing', i = start ? Math.max(0, q.findIndex(e => e.key === start.key)) : 0
   playAt(i, i === 0 && q.length > 1 ? verb + ' “' + albumName(queueTitle) + '”, ' + plural(q.length, 'track', 'tracks') : nowLine(verb, i))
 }
 function addToQueue (list, next, title) {
   const added = queuedSongs(list)
   if (!added.length) return
   if (!queue.length) {
-    // Adding is not Play: a fresh list waits on its first song without starting a sound or opening a file.
-    queue = added
-    queueIndex = 0
-    queueBoundary = added.length
-    queueTitle = title || added[0].title
-    parkedAt = 0
-    npState = 'paused'
-    musicAudio()
-    setMediaSession(added[0])
+    queue = added; queueIndex = 0; queueBoundary = added.length; queueTitle = title || added[0].title; parkedAt = 0; npState = 'paused'
+    musicAudio(); setMediaSession(added[0])
   } else {
     const at = next ? queueIndex + 1 : queue.length
     queue = queue.slice(0, at).concat(added, queue.slice(at))
     if (next && at < queueBoundary) queueBoundary += added.length
   }
-  queueRevision++
-  saveMusic(true)
-  paintBar()
+  queueRevision++; saveMusic(true); paintBar()
   toast('Added ' + plural(added.length, 'track', 'tracks') + ' to Up next')
 }
-function queueOptions (list, title) {
-  if (!list.some(canQueue)) return []
-  return [['Play next', true], ['Play last', false]].map(([label, next]) => h('button', { class: 'btn quiet', onclick: () => addToQueue(list, next, title) }, label))
-}
+const queueOptions = (list, title) => list.some(canQueue) ? [['Play next', true], ['Play last', false]].map(([label, next]) => h('button', { class: 'btn quiet', onclick: () => addToQueue(list, next, title) }, label)) : []
 function resolveQueuedSong (i, resumeSaved = false, allowNetwork = false) {
   const song = queue[i]
   if (!song?.savedOnly && !resumeSaved) return song
-  // An explicit unrestricted resume may use the same file from the network
-  // once. Keep savedOnly on the occurrence for future traversal and replay.
   const current = heldSong(song) || (allowNetwork && songCopy(song, canQueue))
   if (!current) return null
   if (current.key === song.key && current.streamUrl === song.streamUrl) return song
@@ -8125,132 +6583,74 @@ function resolveQueuedSong (i, resumeSaved = false, allowNetwork = false) {
 }
 function playAt (i, announce, offset = 0, e = resolveQueuedSong(i)) {
   if (!e) return toast('This song is no longer saved here.')
-  hideSeekUndo()
-  closePlayer()
-  heldForVideo = false
-  queueIndex = i
-  parkedAt = 0
-  npAnnounce = announce || ''
-  npError = ''
-  npLoading()
+  hideSeekUndo(); closePlayer(); heldForVideo = false; queueIndex = i; parkedAt = 0; npAnnounce = announce || ''; npError = ''; npLoading()
   const a = musicAudio()
-  a.preload = 'auto'
-  a.src = resolveStreamUrl(e.streamUrl)
-  // A second selection can arrive before metadata clears the previous pending seek.
-  a.currentTime = offset
-  a.play().catch(err => {
-    if (err.name === 'NotAllowedError' && queue[queueIndex] === e) { npState = 'paused'; npAnnounce = ''; paintBar() }
-  })
-  musicActivity = Date.now()
-  setMediaSession(e)
-  saveMusic(true)
-  paintBar()
+  a.preload = 'auto'; a.src = resolveStreamUrl(e.streamUrl); a.currentTime = offset
+  a.play().catch(err => { if (err.name === 'NotAllowedError' && queue[queueIndex] === e) { npState = 'paused'; npAnnounce = ''; paintBar() } })
+  musicActivity = Date.now(); setMediaSession(e); saveMusic(true); paintBar()
 }
 function musicToggle (intent) {
   const a = audioEl
   if (!a || !queue.length) return
   if (npState === 'done') {
-    for (let i = 0; i < queue.length; i++) {
-      if (resolveQueuedSong(i)) return playAt(i, nowLine('Playing', i))
-    }
+    for (let i = 0; i < queue.length; i++) if (resolveQueuedSong(i)) return playAt(i, nowLine('Playing', i))
     return toast('No songs in this queue are still saved here.')
-  } else if (a.paused || npState === 'error' || !a.getAttribute('src')) {
-    const previous = queue[queueIndex]
-    const saved = savedMusicView()
-    const current = resolveQueuedSong(queueIndex, saved, intent === 'selection' && !saved)
-    if (!current) return toast('This song is no longer saved here.')
-    if (npState === 'error' || !a.getAttribute('src')) return playAt(queueIndex, '', parkedAt, current)
-    if (current !== previous) return playAt(queueIndex, '', musicPosition(), current)
-    closePlayer()
-    heldForVideo = false
-    a.play().catch(() => { npState = 'paused'; paintBar() })
-    saveMusic(true, true)
-    paintBar()
-  } else a.pause()
+  }
+  if (!a.paused && npState !== 'error' && a.getAttribute('src')) return a.pause()
+  const previous = queue[queueIndex], saved = savedMusicView()
+  const current = resolveQueuedSong(queueIndex, saved, intent === 'selection' && !saved)
+  if (!current) return toast('This song is no longer saved here.')
+  if (npState === 'error' || !a.getAttribute('src')) return playAt(queueIndex, '', parkedAt, current)
+  if (current !== previous) return playAt(queueIndex, '', musicPosition(), current)
+  closePlayer(); heldForVideo = false
+  a.play().catch(() => { npState = 'paused'; paintBar() })
+  saveMusic(true, true); paintBar()
 }
-// Previous and Next are not Play. When a video holds the sound, choose the track without opening it.
 function skipMusic (i) {
   hideSeekUndo()
-  if (!heldForVideo) { playAt(i); return }
-  queueIndex = i
-  parkedAt = 0
-  audioEl.removeAttribute('src')
-  audioEl.load()
-  npState = 'paused'
-  setMediaSession(queue[i])
-  saveMusic(true)
-  paintBar()
+  if (!heldForVideo) return playAt(i)
+  queueIndex = i; parkedAt = 0; audioEl.removeAttribute('src'); audioEl.load(); npState = 'paused'
+  setMediaSession(queue[i]); saveMusic(true); paintBar()
 }
 function musicNext () {
   const end = repeatList ? queueIndex + queue.length : queue.length - 1
-  for (let n = queueIndex + 1; n <= end; n++) {
-    const i = n % queue.length
-    if (resolveQueuedSong(i)) { skipMusic(i); return true }
-  }
+  for (let n = queueIndex + 1; n <= end; n++) { const i = n % queue.length; if (resolveQueuedSong(i)) { skipMusic(i); return true } }
   return false
 }
 function musicPrev () {
   if (!queue.length) return
-  if (queueIndex === 0 || (musicPosition() > 3 && npState !== 'error')) musicSeek(0)
-  else {
-    for (let i = queueIndex - 1; i >= 0; i--) {
-      if (resolveQueuedSong(i)) { skipMusic(i); break }
-    }
-  }
+  if (queueIndex === 0 || (musicPosition() > 3 && npState !== 'error')) return musicSeek(0)
+  for (let i = queueIndex - 1; i >= 0; i--) if (resolveQueuedSong(i)) { skipMusic(i); break }
 }
 function musicSeek (secs) {
   if (!queue.length || !Number.isFinite(secs)) return
   const to = Math.max(0, Math.min(musicLength() || secs, secs))
-  if (audioEl?.getAttribute('src')) audioEl.currentTime = to
-  else parkedAt = to
-  saveMusic(true)
-  paintTime()
+  if (audioEl?.getAttribute('src')) audioEl.currentTime = to; else parkedAt = to
+  saveMusic(true); paintTime()
 }
 function shuffleUpcoming () {
   const first = queueIndex + 1
   if (queue.length - first < 2) return
-  let changed = false
-  for (let i = queue.length - 1; i > first; i--) {
-    const j = first + Math.floor(Math.random() * (i - first + 1))
-    if (j !== i) { [queue[i], queue[j]] = [queue[j], queue[i]]; changed = true }
-  }
-  if (!changed) [queue[first], queue[first + 1]] = [queue[first + 1], queue[first]]
-  // The order is now the listener's shuffle, not the order of the album and its later additions.
-  queueShuffled = true
-  queueBoundary = first
-  queueRevision++
-  saveMusic(true)
-  paintBar()
+  const orig = queue.slice(first), next = shuffled(orig)
+  if (next.every((x, i) => x === orig[i])) [next[0], next[1]] = [next[1], next[0]]
+  queue.splice(first, orig.length, ...next)
+  queueShuffled = true; queueBoundary = first; queueRevision++; saveMusic(true); paintBar()
 }
 function removeUpcoming (i, clear) {
   if (i <= queueIndex || i >= queue.length) return
   queue.splice(i, clear ? queue.length - i : 1)
   queueBoundary = clear ? Math.min(queueBoundary, i) : queueBoundary - Number(i < queueBoundary)
-  queueRevision++
-  saveMusic(true)
-  paintBar()
+  queueRevision++; saveMusic(true); paintBar()
 }
 function trackEnded () {
-  if (!audioEl?.ended || heldForVideo || player || !queue.length) return
-  if (musicNext()) return
-  npState = 'done'
-  toast('Finished “' + albumName(queueTitle) + '”')
-  saveMusic(true)
-  paintBar()
+  if (!audioEl?.ended || heldForVideo || player || !queue.length || musicNext()) return
+  npState = 'done'; toast('Finished “' + albumName(queueTitle) + '”'); saveMusic(true); paintBar()
 }
 function musicStop () {
-  hideSeekUndo()
-  queue = []
-  queueShuffled = false
-  queueTitle = ''
-  queueIndex = queueBoundary = parkedAt = musicActivity = 0
-  queueRevision++
-  heldForVideo = false
-  npState = 'idle'
-  clearTimeout(npSlowTimer)
+  hideSeekUndo(); queue = []; queueShuffled = false; queueTitle = ''; queueIndex = queueBoundary = parkedAt = musicActivity = 0
+  queueRevision++; heldForVideo = false; npState = 'idle'; clearTimeout(npSlowTimer)
   if (audioEl) { audioEl.pause(); audioEl.removeAttribute('src'); audioEl.load() }
-  saveMusic(true)
-  paintBar()
+  saveMusic(true); paintBar()
 }
 function saveMusic (now, active = false) {
   const stamp = Date.now()
@@ -8262,8 +6662,6 @@ function saveMusic (now, active = false) {
   try { localStorage.setItem(MUSIC_KEY, JSON.stringify(musicStore)) } catch {}
   if (now && tab === 'home') renderHome()
 }
-// Restore the same occurrence, even when a song appears twice or a song before it has left the library. Do not
-// assign the stream to an audio element until Play: even a metadata preload could fetch a remote song on a visit.
 function restoreMusic () {
   if (musicRestored || !S.entries.length) return
   musicRestored = true
@@ -8271,33 +6669,25 @@ function restoreMusic () {
   if (queue.length || !Array.isArray(m.keys) || !Number.isInteger(m.i)) return
   const byKey = catalogFiles()
   function restoredSong (n) {
-    const file = m.files?.[n]
-    const exact = byKey.get(m.keys[n])
+    const file = m.files?.[n], exact = byKey.get(m.keys[n])
     const song = !file || (exact && publicFileId(exact) === file) ? exact : publicFile(file)
     return canQueue(song) ? song : null
   }
   const cur = restoredSong(m.i)
   if (!cur) return
-  queue = []
-  queueBoundary = 0
+  queue = []; queueBoundary = 0
+  const bnd = Number.isInteger(m.boundary) ? m.boundary : m.keys.length
   for (let n = 0; n < m.keys.length; n++) {
     const e = n === m.i ? cur : restoredSong(n)
     if (!e) continue
     if (n === m.i) queueIndex = queue.length
-    if (n < (Number.isInteger(m.boundary) ? m.boundary : m.keys.length)) queueBoundary++
+    if (n < bnd) queueBoundary++
     queue.push(m.savedOnly?.[n] === true ? { ...e, savedOnly: true } : e)
   }
-  queueRevision++
-  queueTitle = m.title || cur.title
-  parkedAt = Number.isFinite(m.at) ? Math.max(0, m.at) : 0
-  heldForVideo = m.video === true
-  queueShuffled = m.shuffled === true
-  npState = m.finished ? 'done' : 'paused'
-  musicAudio()
-  setMediaSession(cur)
-  paintBar()
+  queueRevision++; queueTitle = m.title || cur.title; parkedAt = Number.isFinite(m.at) ? Math.max(0, m.at) : 0
+  heldForVideo = m.video === true; queueShuffled = m.shuffled === true; npState = m.finished ? 'done' : 'paused'
+  musicAudio(); setMediaSession(cur); paintBar()
 }
-// All controls write through the same transport. The list redraws only when its order or current index changes.
 const musicHref = (place, value) => '#' + place + '/' + encodeURIComponent(value)
 const musicText = (node, value) => { if (node.textContent !== value) node.textContent = value }
 function musicArt (id, t, e) {
@@ -8352,67 +6742,40 @@ function renderQueue () {
   list.replaceChildren(rows)
 }
 function paintBar () {
-  const e = queue[queueIndex]
-  const full = tab === 'playing'
+  const e = queue[queueIndex], full = tab === 'playing'
   $('np').hidden = !e || full
   document.body.classList.toggle('at-playing', full)
   document.body.classList.toggle('np-on', Boolean(e) && !full)
-  $('fpEmpty').hidden = Boolean(e)
-  $('fpBody').hidden = !e
-  renderQueue()
-  paintRows()
-  paintHearts()
+  $('fpEmpty').hidden = Boolean(e); $('fpBody').hidden = !e
+  renderQueue(); paintRows(); paintHearts()
   if (tab === 'home') renderHome()
   if (tab === 'listen') renderMusic()
-  if (!e) {
-    document.title = 'PearTube'
-    if (navigator.mediaSession) navigator.mediaSession.metadata = null
-    return
-  }
-  const playing = Boolean(audioEl && !audioEl.paused && !heldForVideo)
-  const label = playing ? 'Pause' : 'Play'
-  const t = tileOf(e)
-  const name = e.music?.artist || t?.artist || 'Unknown artist'
-  const album = t?.album || albumName(e.title)
-  const albumLink = t ? musicHref('album', t.key) : '#listen'
-  const artistLink = musicHref('artist', t?.artist || name)
+  if (!e) { document.title = 'PearTube'; if (navigator.mediaSession) navigator.mediaSession.metadata = null; return }
+  const playing = Boolean(audioEl && !audioEl.paused && !heldForVideo), label = playing ? 'Pause' : 'Play', t = tileOf(e)
+  const name = e.music?.artist || t?.artist || 'Unknown artist', album = t?.album || albumName(e.title)
+  const albumLink = t ? musicHref('album', t.key) : '#listen', artistLink = musicHref('artist', t?.artist || name)
   const status = heldForVideo ? 'Paused for a video' : npState === 'loading' ? (npSlow ? 'Still looking for this file on the network…' : 'Loading…') : npState === 'error' ? npError : npState === 'done' ? 'Finished' : ''
-  const last = queueIndex + 1 === queue.length
+  const last = queueIndex + 1 === queue.length, few = queue.length - queueIndex < 3
   for (const prefix of ['np', 'fp']) {
     const play = $(prefix + 'Play')
-    play.classList.toggle('on', playing)
-    play.setAttribute('aria-label', label)
-    play.title = label
+    play.classList.toggle('on', playing); play.setAttribute('aria-label', label); play.title = label
     $(prefix + 'Repeat').setAttribute('aria-pressed', String(repeatList))
-    const few = queue.length - queueIndex < 3
-    $(prefix + 'Shuffle').disabled = few
-    $(prefix + 'Shuffle').title = few ? 'Needs three tracks after this one.' : 'Shuffle the coming tracks.'
-    $(prefix + 'Next').disabled = last && !repeatList
-    $(prefix + 'Next').title = last && !repeatList ? 'Nothing after this track.' : 'Next track.'
+    $(prefix + 'Shuffle').disabled = few; $(prefix + 'Shuffle').title = few ? 'Needs three tracks after this one.' : 'Shuffle the coming tracks.'
+    $(prefix + 'Next').disabled = last && !repeatList; $(prefix + 'Next').title = last && !repeatList ? 'Nothing after this track.' : 'Next track.'
     $(prefix + 'Vol').value = String(Math.round((audioEl?.volume ?? 1) * 100))
   }
-  musicArt('npArt', t, e)
-  musicText($('npTitle'), trackName(e))
-  musicText($('npQText'), (queueIndex + 1) + ' of ' + queue.length)
+  musicArt('npArt', t, e); musicText($('npTitle'), trackName(e)); musicText($('npQText'), (queueIndex + 1) + ' of ' + queue.length)
   const meta = $('npMeta')
   if (status) { musicText(meta, status); delete meta.dataset.track }
-  else if (meta.dataset.track !== e.key) {
-    meta.replaceChildren(h('a', { href: artistLink }, t?.artist || name), ' · ', h('a', { href: albumLink }, album))
-    meta.dataset.track = e.key
-  }
+  else if (meta.dataset.track !== e.key) { meta.replaceChildren(h('a', { href: artistLink }, t?.artist || name), ' · ', h('a', { href: albumLink }, album)); meta.dataset.track = e.key }
   meta.classList.toggle('bad', npState === 'error')
   if (full) {
-    musicArt('fpArt', t, e)
-    musicText($('fpName'), trackName(e))
-    musicText($('fpArtist'), name)
-    $('fpArtist').href = artistLink
-    musicText($('fpQuality'), copyQuality(e, infoData.get(e.key)))
-    musicText($('fpStatus'), status)
+    musicArt('fpArt', t, e); musicText($('fpName'), trackName(e)); musicText($('fpArtist'), name); $('fpArtist').href = artistLink
+    musicText($('fpQuality'), copyQuality(e, infoData.get(e.key))); musicText($('fpStatus'), status)
     const first = tileOf(queue[0])
     musicText($('fpFrom'), albumName(queueTitle))
     $('fpFrom').href = first && queueTitle === first.title ? musicHref('album', first.key) : musicHref('artist', first?.artist || name)
-    $('npClear').disabled = last
-    $('npClear').title = last ? 'Nothing after this track.' : 'Remove the tracks after this one.'
+    $('npClear').disabled = last; $('npClear').title = last ? 'Nothing after this track.' : 'Remove the tracks after this one.'
   }
   document.title = trackName(e) + ' · ' + album
   paintTime()
@@ -8432,71 +6795,46 @@ function musicBufferedFraction (dur) {
 }
 function paintTime () {
   if (!queue.length) return
-  const dur = musicLength() || 0
-  const at = seekDragging ? Number(seekDragging.value) : musicPosition()
-  const here = clock(at)
-  const end = dur ? clock(dur) : '–:––'
-  musicText($('npAt'), here)
-  musicText($('npLeft'), end)
+  const dur = musicLength() || 0, at = seekDragging ? Number(seekDragging.value) : musicPosition()
+  const here = clock(at), end = dur ? clock(dur) : '–:––'
+  musicText($('npAt'), here); musicText($('npLeft'), end)
   if (tab === 'playing') { musicText($('fpAt'), here); musicText($('fpDur'), end) }
   for (const id of ['npSeek', 'fpSeek']) {
     const s = $(id)
-    s.disabled = !dur
-    s.title = dur ? '' : 'Nothing is playing.'
+    s.disabled = !dur; s.title = dur ? '' : 'Nothing is playing.'
     if (s !== seekDragging) { s.max = String(dur); s.value = String(at) }
     s.setAttribute('aria-valuetext', dur ? here + ' of ' + end : here)
   }
-  const played = String(dur ? Math.min(1, Math.max(0, at / dur)) : 0)
-  const buffered = String(musicBufferedFraction(dur))
+  const played = String(dur ? Math.min(1, Math.max(0, at / dur)) : 0), buffered = String(musicBufferedFraction(dur))
   $('np').style.setProperty('--played', played)
   for (const pid of ['npProgress', 'fpProgress']) {
     const wrap = $(pid)
-    if (!wrap) continue
-    wrap.style.setProperty('--played', played)
-    wrap.style.setProperty('--buffered', buffered)
+    if (wrap) { wrap.style.setProperty('--played', played); wrap.style.setProperty('--buffered', buffered) }
   }
 }
-
-// Every row and album button that names a track says whether it is the one playing, wherever it is drawn, without
-// redrawing anything under the pointer: rows carry data-track, album buttons data-album with the tile key.
 function paintRows () {
-  const cur = queue[queueIndex]
-  const playing = Boolean(cur && audioEl && !audioEl.paused)
+  const cur = queue[queueIndex], playing = Boolean(cur && audioEl && !audioEl.paused)
   for (const row of document.querySelectorAll('[data-track]')) {
     const now = matchesCurrentSong(row.dataset.track)
     row.classList.toggle('now', now)
     const btn = row.querySelector('.track-play')
-    if (btn) {
-      btn.classList.toggle('on', now && playing)
-      btn.setAttribute('aria-label', (now && playing ? 'Pause ' : 'Play ') + row.dataset.name)
-    }
+    if (btn) { btn.classList.toggle('on', now && playing); btn.setAttribute('aria-label', (now && playing ? 'Pause ' : 'Play ') + row.dataset.name) }
     const tag = row.querySelector('.tag.now')
-    if (tag) {
-      tag.hidden = !now
-      tag.textContent = npState === 'loading' ? 'Loading' : playing ? 'Playing' : 'Paused'
-    }
+    if (tag) { tag.hidden = !now; tag.textContent = npState === 'loading' ? 'Loading' : playing ? 'Playing' : 'Paused' }
   }
   const buttons = document.querySelectorAll('[data-album]')
   if (!buttons.length) return
-  const curTile = cur && canToggleMusic() ? (tileOf(cur) || {}).key : null
+  const curTile = cur && canToggleMusic() ? tileOf(cur)?.key : null
   for (const btn of buttons) {
-    const mine = Boolean(curTile) && btn.dataset.album === curTile
-    const icons = btn.querySelector('.btn-ic')
+    const mine = Boolean(curTile) && btn.dataset.album === curTile, icons = btn.querySelector('.btn-ic'), action = !mine ? 'Play' : playing ? 'Pause' : 'Resume'
     if (icons) icons.classList.toggle('on', mine && playing)
-    const action = !mine ? 'Play' : playing ? 'Pause' : 'Resume'
     if (btn.lastChild !== icons) musicText(btn.lastChild, action)
     else {
-      const card = btn.closest('.album-card')
-      const nameEl = card ? card.querySelector('.album-name') : null
-      if (nameEl) {
-        const label = action + ' ' + nameEl.textContent
-        if (btn.title !== label) { btn.title = label; btn.setAttribute('aria-label', label) }
-      }
+      const nameEl = btn.closest('.album-card')?.querySelector('.album-name')
+      if (nameEl) { const label = action + ' ' + nameEl.textContent; if (btn.title !== label) { btn.title = label; btn.setAttribute('aria-label', label) } }
     }
   }
 }
-// Use the same commands and the same labels for the dock, full player and media keys. Only fixed icon paths go
-// through innerHTML. Names from files and channels always go through textContent or h().
 const transportIcon = {
   Play: ICON_PLAY + ICON_PAUSE,
   Prev: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h3v14H5zm14 0v14l-10-7z"/></svg>',
@@ -8545,114 +6883,87 @@ $('npClear').onclick = () => removeUpcoming(queueIndex + 1, true)
 $('npStop').onclick = musicStop
 const seekUndo = { from: 0, trackKey: '', timer: 0 }
 function hideSeekUndo () {
-  clearTimeout(seekUndo.timer)
-  seekUndo.timer = 0
-  seekUndo.trackKey = ''
-  for (const id of ['npSeekUndo', 'fpSeekUndo']) {
-    const b = $(id)
-    if (b) b.hidden = true
-  }
+  clearTimeout(seekUndo.timer); seekUndo.timer = 0; seekUndo.trackKey = ''
+  for (const id of ['npSeekUndo', 'fpSeekUndo']) { const b = $(id); if (b) b.hidden = true }
 }
 function showSeekUndo (fromSecs, prefix) {
   const cur = queue[queueIndex]
   if (!cur) return
-  clearTimeout(seekUndo.timer)
-  seekUndo.from = Math.max(0, fromSecs)
-  seekUndo.trackKey = cur.key
+  clearTimeout(seekUndo.timer); seekUndo.from = Math.max(0, fromSecs); seekUndo.trackKey = cur.key
   const label = 'Jump back to ' + clock(seekUndo.from)
   for (const p of ['np', 'fp']) {
     const b = $(p + 'SeekUndo')
-    if (!b) continue
-    b.textContent = label
-    b.setAttribute('aria-label', label)
-    b.hidden = p !== prefix
+    if (b) { b.textContent = label; b.setAttribute('aria-label', label); b.hidden = p !== prefix }
   }
   seekUndo.timer = setTimeout(hideSeekUndo, 4500)
 }
 function commitUserSeek (prefix, targetSecs, prevSecs) {
   const from = Number.isFinite(prevSecs) ? prevSecs : musicPosition()
   musicSeek(targetSecs)
-  if (Math.abs(targetSecs - from) >= 15) showSeekUndo(from, prefix)
-  else hideSeekUndo()
+  if (Math.abs(targetSecs - from) >= 15) showSeekUndo(from, prefix); else hideSeekUndo()
 }
 for (const id of ['npSeekUndo', 'fpSeekUndo']) {
   const b = $(id)
-  if (!b) continue
-  b.onclick = ev => {
+  if (b) b.onclick = ev => {
     ev.stopPropagation()
-    const backTo = seekUndo.from
-    const expectedKey = seekUndo.trackKey
+    const backTo = seekUndo.from, expectedKey = seekUndo.trackKey
     hideSeekUndo()
-    if (queue[queueIndex] && queue[queueIndex].key === expectedKey) musicSeek(backTo)
+    if (queue[queueIndex]?.key === expectedKey) musicSeek(backTo)
   }
 }
 const loupeTimers = { np: 0, fp: 0 }
 function showScrubLoupe (prefix, secs, dur, fineLabel, autoHideMs) {
-  const wrap = $(prefix + 'Progress')
-  const loupe = $(prefix + 'Loupe')
+  const wrap = $(prefix + 'Progress'), loupe = $(prefix + 'Loupe')
   if (!wrap || !loupe || !(dur > 0)) return
   clearTimeout(loupeTimers[prefix])
-  const rect = wrap.getBoundingClientRect()
-  const pct = Math.min(1, Math.max(0, secs / dur))
-  const pad = 34
+  const rect = wrap.getBoundingClientRect(), pct = Math.min(1, Math.max(0, secs / dur)), pad = 34
   const px = rect.width > pad * 2 ? Math.min(rect.width - pad, Math.max(pad, pct * rect.width)) : rect.width * pct
   loupe.style.setProperty('--loupe-x', Math.round(px) + 'px')
   loupe.textContent = fineLabel ? clock(secs) + ' · ' + fineLabel : clock(secs)
-  loupe.classList.toggle('fine', Boolean(fineLabel))
-  loupe.hidden = false
-  wrap.classList.add('scrubbing')
-  if (autoHideMs) {
-    loupeTimers[prefix] = setTimeout(() => hideScrubLoupe(prefix), autoHideMs)
-  }
+  loupe.classList.toggle('fine', Boolean(fineLabel)); loupe.hidden = false; wrap.classList.add('scrubbing')
+  if (autoHideMs) loupeTimers[prefix] = setTimeout(() => hideScrubLoupe(prefix), autoHideMs)
 }
 function hideScrubLoupe (prefix) {
   clearTimeout(loupeTimers[prefix])
-  const wrap = $(prefix + 'Progress')
-  const loupe = $(prefix + 'Loupe')
+  const wrap = $(prefix + 'Progress'), loupe = $(prefix + 'Loupe')
   if (loupe) loupe.hidden = true
   if (wrap) wrap.classList.remove('scrubbing')
 }
 function wireSignalScrubber (prefix) {
-  const seek = $(prefix + 'Seek')
-  const wrap = $(prefix + 'Progress')
+  const seek = $(prefix + 'Seek'), wrap = $(prefix + 'Progress')
   const scrub = { active: false, pointerId: -1, startY: 0, lastX: 0, val: 0, prevPos: 0, inputPrevPos: null, rect: null }
+  const endScrub = (commit) => {
+    scrub.active = false; scrub.inputPrevPos = null; seekDragging = false; hideScrubLoupe(prefix)
+    if (commit) commitUserSeek(prefix, scrub.val, scrub.prevPos)
+    else paintTime()
+  }
+  const nudgeStep = (delta, fineLabel) => {
+    const dur = musicLength() || 0
+    if (!(dur > 0)) return false
+    const next = Math.min(dur, Math.max(0, musicPosition() + delta))
+    musicSeek(next); showScrubLoupe(prefix, next, dur, fineLabel, 900)
+    return true
+  }
   seek.oninput = () => {
     if (scrub.active) return
     if (scrub.inputPrevPos === null) scrub.inputPrevPos = musicPosition()
-    hideSeekUndo()
-    seekDragging = seek
+    hideSeekUndo(); seekDragging = seek; paintTime()
     const dur = musicLength() || 0
-    paintTime()
     if (dur > 0) showScrubLoupe(prefix, Number(seek.value), dur, '', 0)
   }
   seek.onchange = () => {
     if (scrub.active) return
-    const prev = scrub.inputPrevPos !== null ? scrub.inputPrevPos : musicPosition()
-    scrub.inputPrevPos = null
-    seekDragging = false
-    hideScrubLoupe(prefix)
-    commitUserSeek(prefix, Number(seek.value), prev)
+    const prev = scrub.inputPrevPos ?? musicPosition()
+    scrub.inputPrevPos = null; seekDragging = false; hideScrubLoupe(prefix); commitUserSeek(prefix, Number(seek.value), prev)
   }
   seek.addEventListener('pointerdown', ev => {
     const dur = musicLength() || 0
     if (!(dur > 0) || (ev.pointerType === 'mouse' && ev.button !== 0)) return
-    ev.preventDefault()
-    hideSeekUndo()
-    const rect = (wrap || seek).getBoundingClientRect()
-    const pct = Math.min(1, Math.max(0, (ev.clientX - rect.left) / Math.max(1, rect.width)))
-    const prevPos = musicPosition()
-    scrub.active = true
-    scrub.pointerId = ev.pointerId
-    scrub.startY = ev.clientY
-    scrub.lastX = ev.clientX
-    scrub.rect = rect
-    scrub.prevPos = prevPos
-    scrub.val = ev.shiftKey ? prevPos : pct * dur
-    try { seek.setPointerCapture(ev.pointerId) } catch (err) { /* ignore pointer capture errors */ }
-    seekDragging = seek
-    seek.max = String(dur)
-    seek.value = String(scrub.val)
-    paintTime()
+    ev.preventDefault(); hideSeekUndo()
+    const rect = (wrap || seek).getBoundingClientRect(), pct = Math.min(1, Math.max(0, (ev.clientX - rect.left) / Math.max(1, rect.width))), prevPos = musicPosition()
+    Object.assign(scrub, { active: true, pointerId: ev.pointerId, startY: ev.clientY, lastX: ev.clientX, rect, prevPos, val: ev.shiftKey ? prevPos : pct * dur })
+    try { seek.setPointerCapture(ev.pointerId) } catch {}
+    seekDragging = seek; seek.max = String(dur); seek.value = String(scrub.val); paintTime()
     showScrubLoupe(prefix, scrub.val, dur, ev.shiftKey ? '0.25×' : '', 0)
   })
   seek.addEventListener('pointermove', ev => {
@@ -8660,60 +6971,21 @@ function wireSignalScrubber (prefix) {
     const dur = musicLength() || 0
     if (!(dur > 0)) return
     const lift = scrub.startY - ev.clientY
-    let factor = 1
-    let fineLabel = ''
-    if (ev.shiftKey) { factor = 0.25; fineLabel = '0.25×' }
-    else if (lift > 36) { factor = 0.25; fineLabel = '0.25×' }
-    else if (lift > 18) { factor = 0.5; fineLabel = '0.5×' }
-    if (factor < 1) {
-      const dx = ev.clientX - scrub.lastX
-      scrub.val = Math.min(dur, Math.max(0, scrub.val + (dx / Math.max(1, scrub.rect.width)) * dur * factor))
-    } else {
-      const pct = Math.min(1, Math.max(0, (ev.clientX - scrub.rect.left) / Math.max(1, scrub.rect.width)))
-      scrub.val = pct * dur
-    }
-    scrub.lastX = ev.clientX
-    seek.value = String(scrub.val)
-    paintTime()
+    const [factor, fineLabel] = ev.shiftKey || lift > 36 ? [0.25, '0.25×'] : lift > 18 ? [0.5, '0.5×'] : [1, '']
+    scrub.val = factor < 1
+      ? Math.min(dur, Math.max(0, scrub.val + ((ev.clientX - scrub.lastX) / Math.max(1, scrub.rect.width)) * dur * factor))
+      : Math.min(1, Math.max(0, (ev.clientX - scrub.rect.left) / Math.max(1, scrub.rect.width))) * dur
+    scrub.lastX = ev.clientX; seek.value = String(scrub.val); paintTime()
     showScrubLoupe(prefix, scrub.val, dur, fineLabel, 0)
   })
-  seek.addEventListener('pointerup', ev => {
-    if (!scrub.active || ev.pointerId !== scrub.pointerId) return
-    scrub.active = false
-    const target = scrub.val
-    const prev = scrub.prevPos
-    seekDragging = false
-    hideScrubLoupe(prefix)
-    commitUserSeek(prefix, target, prev)
-  })
-  seek.addEventListener('pointercancel', ev => {
-    if (scrub.active && ev.pointerId === scrub.pointerId) scrub.active = false
-    scrub.inputPrevPos = null
-    seekDragging = false
-    hideScrubLoupe(prefix)
-    paintTime()
-  })
+  seek.addEventListener('pointerup', ev => { if (scrub.active && ev.pointerId === scrub.pointerId) endScrub(true) })
+  seek.addEventListener('pointercancel', ev => { if (scrub.active && ev.pointerId === scrub.pointerId) endScrub(false); else { scrub.inputPrevPos = null; seekDragging = false; hideScrubLoupe(prefix); paintTime() } })
   seek.addEventListener('keydown', ev => {
-    if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight' && ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return
-    const dur = musicLength() || 0
-    if (!(dur > 0)) return
-    ev.preventDefault()
+    if (!['ArrowLeft', 'ArrowRight', 'ArrowDown', 'ArrowUp'].includes(ev.key)) return
     const back = ev.key === 'ArrowLeft' || ev.key === 'ArrowDown'
-    const step = ev.shiftKey ? 1 : 5
-    const next = Math.min(dur, Math.max(0, musicPosition() + (back ? -step : step)))
-    musicSeek(next)
-    showScrubLoupe(prefix, next, dur, ev.shiftKey ? '1s' : '', 900)
+    if (nudgeStep((back ? -1 : 1) * (ev.shiftKey ? 1 : 5), ev.shiftKey ? '1s' : '')) ev.preventDefault()
   })
-  seek.addEventListener('wheel', ev => {
-    if (!ev.shiftKey) return
-    const dur = musicLength() || 0
-    if (!(dur > 0)) return
-    ev.preventDefault()
-    const step = ev.deltaY > 0 ? -1 : 1
-    const next = Math.min(dur, Math.max(0, musicPosition() + step))
-    musicSeek(next)
-    showScrubLoupe(prefix, next, dur, '1s', 900)
-  }, { passive: false })
+  seek.addEventListener('wheel', ev => { if (ev.shiftKey && nudgeStep(ev.deltaY > 0 ? -1 : 1, '1s')) ev.preventDefault() }, { passive: false })
 }
 for (const prefix of ['np', 'fp']) {
   wireSignalScrubber(prefix)
@@ -8735,10 +7007,6 @@ addEventListener('keydown', ev => {
 // arrived, or its song had left) holds nothing, and must not erase the queue that a reload still has to bring back.
 addEventListener('pagehide', () => { if (queue.length) saveMusic(true) })
 
-// ---- Library: what a file holds and how well it streams here now (GET /v1/entries/info), redrawn every 3 s while
-// a page is open. Episodes and versions open theirs with File info; a single file shows it at once, and each
-// version of a film carries its verdict on its row. The relay reads a header only for files it holds or has open;
-// for any other, Check sources asks the network on purpose, which tells peers the title is wanted, as Play does.
 const infoData = new Map() // entry key -> last reply, or { error }
 const infoEntries = new Map() // entry key -> the entry it describes
 const infoBusy = new Set()
@@ -8746,16 +7014,13 @@ const infoShown = new Set()
 const infoWatched = new Set() // entry keys polled while a page is open: open panels and a film's versions
 let infoTimer = 0
 const CHANNELS = { 1: 'Mono', 2: 'Stereo', 6: '5.1', 8: '7.1' }
-function langName (code) {
-  if (!code) return ''
-  try { return new Intl.DisplayNames([navigator.language || 'en'], { type: 'language' }).of(code) || code } catch { return code }
-}
-const trackLine = t => [t.codec, t.channels ? CHANNELS[t.channels] || t.channels + ' channels' : '', langName(t.language), t.name].filter(Boolean).join(' · ')
+const channelLayout = n => CHANNELS[n] || (n ? n + ' channels' : '')
+const langName = ${languageName}
+const trackLine = t => [t.codec, channelLayout(t.channels), langName(t.language), t.name].filter(Boolean).join(' · ')
 function bitrate (bytes, secs) {
   const kbps = secs > 0 ? bytes * 8 / secs / 1000 : 0
   return !kbps ? '' : kbps >= 1000 ? (kbps / 1000).toFixed(1) + ' Mbps' : Math.round(kbps) + ' kbps'
 }
-// Download speed over the file's own bitrate: 1.5 or more keeps ahead of playback.
 function headroom (e, d) {
   const secs = d.media && d.media.duration
   return d.health && d.health.rateBps > 0 && secs > 0 ? d.health.rateBps / (e.size / secs) : 0
@@ -8863,14 +7128,9 @@ function pollInfo () {
   if (document.hidden) return
   for (const key of infoWatched) loadInfo(key)
 }
-// ---- A title, an album and an artist are places of their own (#title/…, #album/…, #artist/…), drawn into one
-// region under the top bar. Leaving one returns to the room it came from, so Back lands on the same grid in the
-// same place.
-// What a page says when what it was about has gone. It carries the region's label, so the page keeps a name.
 const goneNote = what => h('div', { class: 'empty', id: 'detailTitle' }, !S.loaded && !needsToken ? 'Loading the library…' : 'This ' + what + ' is no longer in the library.')
 const playIcons = () => { const ic = h('span', { class: 'btn-ic' }); ic.innerHTML = ICON_PLAY + ICON_PAUSE; return ic }
 const playIcon = () => { const ic = h('span', { class: 'btn-ic' }); ic.innerHTML = ICON_PLAY; return ic }
-// What a page can do beyond its two main actions, in a menu. Real actions only: with none, there is no button.
 function moreMenu (label, items) {
   const real = items.flat().filter(Boolean)
   if (!real.length) return null
@@ -8950,113 +7210,55 @@ function renderDetail (force = false) {
   }
 }
 
-// ---- Calm Provenance Truth Line (Wave 1 #1): zero background probes; reads local metadata and already-cached infoData only.
 function provenanceData (t, selected) {
-  const items = t.items || []
-  // Albums describe the whole release. Video details describe the file
-  // behind Play, with availability still counted across the entire title.
-  const bytes = selected ? selected.size : items.reduce((sum, i) => sum + (i.e.size || 0), 0)
-  const sizeText = bytes ? size(bytes) : ''
+  const items = t.items || [], bytes = selected ? selected.size : items.reduce((sum, i) => sum + (i.e.size || 0), 0), sizeText = bytes ? size(bytes) : ''
   const from = sourceName(selected ? selected.source : items[0]?.e.source)
-  const ytAll = t.kind === 'album' && items.length > 0 && allYt(t)
-  const ytMix = t.kind === 'album' && !ytAll && hasYt(t)
+  const ytAll = t.kind === 'album' && items.length > 0 && allYt(t), ytMix = t.kind === 'album' && !ytAll && hasYt(t)
   const scAll = selected ? isSc(selected) : items.length > 0 && items.every(i => isSc(i.e))
   const allLocal = selected ? selected.local : items.length > 0 && items.every(i => i.e.local)
-  let summary = ''
-  let originRow = ''
-  if (ytAll) {
-    summary = ['YouTube · AAC 128', sizeText].filter(Boolean).join(' · ')
-    originRow = 'YouTube copy'
-  } else if (scAll) {
-    summary = ['SoundCloud · 128 kbps', sizeText].filter(Boolean).join(' · ')
-    originRow = 'SoundCloud copy'
-  } else if (ytMix) {
-    const ytCount = items.filter(i => isYt(i.e)).length
-    summary = [t.saved + ' saved', ytCount + ' YouTube', sizeText].filter(Boolean).join(' · ')
-    originRow = from ? from + ' · mixed with YouTube' : 'At Home · mixed with YouTube'
-  } else if (selected) {
+  const join = (...xs) => xs.filter(Boolean).join(' · ')
+  let summary = '', originRow = ''
+  if (ytAll) { summary = join('YouTube · AAC 128', sizeText); originRow = 'YouTube copy' }
+  else if (scAll) { summary = join('SoundCloud · 128 kbps', sizeText); originRow = 'SoundCloud copy' }
+  else if (ytMix) { summary = join(t.saved + ' saved', items.filter(i => isYt(i.e)).length + ' YouTube', sizeText); originRow = (from || 'At Home') + ' · mixed with YouTube' }
+  else if (selected) {
     const here = saved(selected)
-    const location = allLocal ? 'At Home' : here ? 'On device' : heldBytes(selected) > 0 ? 'Partly saved' : 'On the network'
-    summary = [from, location, sizeText].filter(Boolean).join(' · ')
+    summary = join(from, allLocal ? 'At Home' : here ? 'On device' : heldBytes(selected) > 0 ? 'Partly saved' : 'On the network', sizeText)
     originRow = from ? from + ' (followed channel)' : allLocal ? 'This relay (At Home)' : here ? 'Cached on this relay' : heldBytes(selected) > 0 ? 'This relay and peers' : 'Peer network'
   } else if (t.saved === items.length) {
-    if (from) {
-      summary = [from, 'On device', sizeText].filter(Boolean).join(' · ')
-      originRow = from + ' (followed channel)'
-    } else if (allLocal) {
-      summary = ['At Home', sizeText].filter(Boolean).join(' · ')
-      originRow = 'This relay (At Home)'
-    } else {
-      summary = ['On device', sizeText].filter(Boolean).join(' · ')
-      originRow = 'Cached on this relay'
-    }
+    summary = from ? join(from, 'On device', sizeText) : join(allLocal ? 'At Home' : 'On device', sizeText)
+    originRow = from ? from + ' (followed channel)' : allLocal ? 'This relay (At Home)' : 'Cached on this relay'
   } else if (t.saved > 0 || t.partial) {
-    summary = [from || 'At Home', t.saved + ' of ' + items.length + ' saved', sizeText].filter(Boolean).join(' · ')
+    summary = join(from || 'At Home', t.saved + ' of ' + items.length + ' saved', sizeText)
     originRow = from ? from + ' (followed channel)' : 'This relay and peers'
   } else {
-    summary = [from || 'On the network', sizeText].filter(Boolean).join(' · ')
+    summary = join(from || 'On the network', sizeText)
     originRow = from ? from + ' (followed channel)' : 'Peer network'
   }
-  let availRow = ''
-  if (t.saved === items.length) availRow = items.length === 1 ? 'Saved here · ready to play' : 'All ' + items.length + ' files saved here'
-  else if (t.saved > 0 || t.partial) availRow = t.saved + ' of ' + items.length + ' saved · streams rest on demand'
-  else availRow = 'Streams on demand · no background probes'
+  const availRow = t.saved === items.length ? (items.length === 1 ? 'Saved here · ready to play' : 'All ' + items.length + ' files saved here')
+    : (t.saved > 0 || t.partial) ? t.saved + ' of ' + items.length + ' saved · streams rest on demand' : 'Streams on demand · no background probes'
   let formatRow = ''
-  if (ytAll) {
-    formatRow = ['AAC 128 kbps', sizeText].filter(Boolean).join(' · ')
-  } else if (scAll) {
-    formatRow = ['128 kbps', sizeText].filter(Boolean).join(' · ')
-  } else if (t.kind === 'album') {
-    const common = commonQuality(t)
-    formatRow = [common || 'Audio file', sizeText].filter(Boolean).join(' · ')
-  } else if (selected) {
-    const cached = infoData.get(selected.key)
-    const m = cached && cached.media
-    const v = m && m.video && m.video[0]
-    const a = m && m.audio && m.audio[0]
-    const mediaDesc = [resLabel(v), v && v.codec, a && a.codec].filter(Boolean).join(' · ')
-    formatRow = [mediaDesc || (m && m.container ? m.container.toUpperCase() : 'Read on Play'), sizeText].filter(Boolean).join(' · ')
+  if (ytAll) formatRow = join('AAC 128 kbps', sizeText)
+  else if (scAll) formatRow = join('128 kbps', sizeText)
+  else if (t.kind === 'album') formatRow = join(commonQuality(t) || 'Audio file', sizeText)
+  else if (selected) {
+    const m = infoData.get(selected.key)?.media, v = m?.video?.[0], a = m?.audio?.[0]
+    formatRow = join(join(resLabel(v), v?.codec, a?.codec) || (m?.container ? m.container.toUpperCase() : 'Read on Play'), sizeText)
   }
-  return {
-    summary: summary || 'On device',
-    rows: [
-      ['Origin', originRow || 'This relay'],
-      ['Availability', availRow],
-      ['Format', formatRow || 'Read on Play']
-    ]
-  }
+  return { summary: summary || 'On device', rows: [['Origin', originRow || 'This relay'], ['Availability', availRow], ['Format', formatRow || 'Read on Play']] }
 }
+const provRowEls = rows => rows.map(([k, v]) => h('div', { class: 'prov-row' }, h('span', { class: 'pk' }, k), h('span', { class: 'pv' }, v)))
 function paintProvenanceBlock (wrap, t, selected) {
-  const data = provenanceData(t, selected)
-  const label = wrap.querySelector('.prov-text')
+  const data = provenanceData(t, selected), label = wrap.querySelector('.prov-text'), panel = wrap.querySelector('.prov-panel')
   if (label) label.textContent = data.summary
-  const panel = wrap.querySelector('.prov-panel')
-  if (panel) {
-    panel.replaceChildren(...data.rows.map(([k, v]) => h('div', { class: 'prov-row' },
-      h('span', { class: 'pk' }, k),
-      h('span', { class: 'pv' }, v))))
-  }
+  if (panel) panel.replaceChildren(...provRowEls(data.rows))
 }
 function provenanceBlock (t, selected) {
-  const data = provenanceData(t, selected)
-  const panel = h('div', { class: 'prov-panel', hidden: true },
-    ...data.rows.map(([k, v]) => h('div', { class: 'prov-row' },
-      h('span', { class: 'pk' }, k),
-      h('span', { class: 'pv' }, v))))
-  const btn = h('button', {
-    class: 'prov-trigger',
-    type: 'button',
-    'aria-expanded': 'false',
-    onclick: () => {
-      const next = panel.hidden
-      panel.hidden = !next
-      btn.setAttribute('aria-expanded', String(next))
-    }
-  }, h('span', { class: 'prov-text' }, data.summary), h('span', { class: 'prov-chev', 'aria-hidden': 'true' }, '▾'))
+  const data = provenanceData(t, selected), panel = h('div', { class: 'prov-panel', hidden: true }, ...provRowEls(data.rows))
+  const btn = h('button', { class: 'prov-trigger', type: 'button', 'aria-expanded': 'false', onclick: () => { const next = panel.hidden; panel.hidden = !next; btn.setAttribute('aria-expanded', String(next)) } },
+    h('span', { class: 'prov-text' }, data.summary), h('span', { class: 'prov-chev', 'aria-hidden': 'true' }, '▾'))
   return h('div', { class: 'prov-wrap', 'data-prov': t.key, 'data-entry': selected?.key }, btn, panel)
 }
-// ---- An album: its cover stays in view beside the tracks, and what the album is sits above them. What it holds
-// is one line of facts; how it sounds and where it is sit under it, quieter.
 const albumTracks = t => t.items.map(i => i.e).filter(canQueue)
 function albumFacts (t) {
   const secs = albumSecs(t)
@@ -9104,8 +7306,6 @@ function renderAlbumPage (box, t) {
       more.length ? h('div', { class: 'album-grid' }, more.sort((a, b) => a.album.localeCompare(b.album)).map(albumCard)) : null)))
 }
 
-// ---- An artist: their albums, then their tracks. Nothing in the system holds a picture of a person, so the work
-// itself is the page.
 const ARTIST_TRACKS = 8
 let artistAll = false
 function renderArtistPage (box, name) {
@@ -9136,8 +7336,6 @@ function renderArtistPage (box, name) {
         ? h('div', { class: 'more' }, h('button', { class: 'btn', onclick: () => { artistAll = true; renderDetail(true) } }, 'Show all ' + pairs.length))
         : null)))
 }
-// One track away from its album: its name, who plays it and which album it is on. No length and no file header,
-// because a list of every track would read a header for each one.
 function songRow (t, i) {
   const e = i.e
   const by = (e.music && e.music.artist) || t.artist || ''
@@ -9154,8 +7352,6 @@ function songRow (t, i) {
     moreMenu('More', queueOptions([e], t.title)))
 }
 
-// ---- A title: what it is, how to start it, and the files under it. A film lists its versions, a series its
-// episodes a season at a time, a clip just itself.
 const pad2 = n => String(n).padStart(2, '0')
 const epCode = i => 'S' + pad2(i.season) + 'E' + pad2(i.episode)
 const epWords = i => 'S' + i.season + ' E' + i.episode
@@ -9165,8 +7361,6 @@ function resLabel (v) {
   for (const tier of RES_TIERS) if (v.width >= tier[0]) return tier[1]
   return v.height ? v.height + 'p' : ''
 }
-// A version is chosen by its picture and its sound, not by a number. The number stands in until a header is read;
-// nothing here asks for one, the row's own health check is what reads it.
 function versionLabel (e, n) {
   const m = (infoData.get(e.key) || {}).media || {}
   const v = (m.video || [])[0]
@@ -9174,7 +7368,6 @@ function versionLabel (e, n) {
   const sound = a ? [langName(a.language), CHANNELS[a.channels] || '', a.codec].filter(Boolean).join(' ') : ''
   return [resLabel(v), v && v.hdr ? v.hdr : '', sound].filter(Boolean).join(' · ') || 'Version ' + n
 }
-// Where a title is: the file left part way, else the one after the last finished, else the first.
 function nextUp (t) {
   let part = null
   let done = -1
@@ -9213,7 +7406,8 @@ async function playOrCascade (e, t, btn, at, fromQueue = false, savedOnly = save
   }
   if (e.local || (e.size > 0 && e.cachedBytes >= e.size)) return play(e, at, fromQueue, false)
   const target = entrySourcesTarget(e, t)
-  if (target && extCfg && extCfg.capabilities && extCfg.capabilities.ready) {
+  const curExtCfg = getExtCfg()
+  if (target && curExtCfg && curExtCfg.capabilities && curExtCfg.capabilities.ready) {
     return playExternalTitle(target, btn, fromQueue)
   }
   return play(e, at, fromQueue, false)
@@ -9248,74 +7442,48 @@ function cinemaBackdropEl (imdb, pageEl) {
 }
 function renderTitlePage (box, t) {
   $('placeName').textContent = t.title
-  const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip'
-  const candidates = watchCandidates(t)
-  if (!candidates.items.length) {
-    box.replaceChildren(h('div', { class: 'empty', id: 'detailTitle' }, t.title + ' is no longer saved here.'))
-    return
-  }
-  const up = nextUp(candidates)
-  const e = up.i.e
-  prewarmEntry(e)
-  const from = sourceName(e.source)
+  const kindWord = t.kind === 'movie' ? 'Movie' : t.kind === 'show' ? 'Series' : 'Clip', candidates = watchCandidates(t)
+  if (!candidates.items.length) return box.replaceChildren(h('div', { class: 'empty', id: 'detailTitle' }, t.title + ' is no longer saved here.'))
+  const up = nextUp(candidates), e = up.i.e, from = sourceName(e.source), srcTarget = entrySourcesTarget(e, t)
   const accessNote = e.locked ? 'Subscriber pass needed' : (e.private ? 'Subscribers only' : '')
-  const srcTarget = entrySourcesTarget(e, t)
+  prewarmEntry(e)
   const pageEl = h('div', { class: 'page title-page' + (t.imdb ? ' has-backdrop' : '') })
   const hero = cinemaBackdropEl(t.imdb, pageEl)
   if (hero) pageEl.append(hero)
   pageEl.append(
     h('div', { class: 'page-art' }, posterBox(t.imdb ? '/v1/poster/' + t.imdb : null, t.title, '', t.kind)),
     h('div', { class: 'page-head' },
-      h('div', { class: 'eyebrow' }, kindWord),
-      detailTitleEl(t.imdb, t.title),
+      h('div', { class: 'eyebrow' }, kindWord), detailTitleEl(t.imdb, t.title),
       h('div', { class: 'facts' }, [tileLine(t), tileState(t)[0], accessNote, from && 'from ' + from].filter(Boolean).join(' · '))),
     h('div', { class: 'page-acts' },
       !playable(e)
         ? h('span', { class: 'tag warn' }, e.locked ? 'Subscriber pass needed' : 'No playable file')
-        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(candidates, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(),
-          h('span', null, up.verb + (t.kind === 'show' ? ' ' + epWords(up.i) : ''))),
-      t.kind === 'show' && candidates.items.filter(i => playable(i.e)).length > 1
-        ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(candidates, null, true) }, heroIcon('shuffle'), 'Shuffle')
-        : null,
-      playable(e) && t.kind !== 'show'
-        ? h('button', { class: 'btn', onclick: () => enqueueVideo(videoEntry(e, t.title, kindWord)) }, 'Add to queue')
-        : null,
-      srcTarget
-        ? h('button', { class: 'btn', onclick: ev => openExternalSources(srcTarget, ev.currentTarget) }, 'Sources')
-        : null,
+        : h('button', { class: 'btn primary', 'data-play': true, onpointerenter: () => prewarmEntry(e), onpointerdown: () => prewarmEntry(e), onclick: ev => (t.kind === 'show' ? startShowQueue(candidates, up.i, false) : playOrCascade(e, t, ev.currentTarget)) }, playIcon(), h('span', null, up.verb + (t.kind === 'show' ? ' ' + epWords(up.i) : ''))),
+      t.kind === 'show' && candidates.items.filter(i => playable(i.e)).length > 1 ? h('button', { class: 'btn', 'data-shuffle': true, onclick: () => startShowQueue(candidates, null, true) }, heroIcon('shuffle'), 'Shuffle') : null,
+      playable(e) && t.kind !== 'show' ? h('button', { class: 'btn', onclick: () => enqueueVideo(videoEntry(e, t.title, kindWord)) }, 'Add to queue') : null,
+      srcTarget ? h('button', { class: 'btn', onclick: ev => openExternalSources(srcTarget, ev.currentTarget) }, 'Sources') : null,
       up.w ? h('span', { class: 'facts quiet' }, timeLeft(up.w.dur - up.w.at)) : null,
-      e.locked ? null : castButton(e),
-      e.locked ? null : downloadBtn(e),
+      e.locked ? null : castButton(e), e.locked ? null : downloadBtn(e),
       moreMenu('More actions', [copyBtn('Copy link', e.magnetUrl), deleteBtn(e, false)])),
     provenanceBlock(t, e),
     h('div', { class: 'page-body' }, titleBody(candidates)))
   let simHost = null
   if ((t.kind === 'movie' || t.kind === 'show') && !(S.status && S.status.privateRouting)) {
     const mediaType = t.kind === 'show' ? 'series' : 'movie'
-    const baseTarget = { imdbId: t.imdb || '', title: t.title, type: mediaType, year: t.year || null, genres: [] }
-    const simKey = similarCacheKey(baseTarget)
+    const baseTarget = { imdbId: t.imdb || '', title: t.title, type: mediaType, year: t.year || null, genres: [] }, simKey = similarCacheKey(baseTarget)
     const existingSim = box.querySelector('.page-similar')
-    if (existingSim && existingSim.dataset.simKey === simKey && existingSim.childElementCount > 0) {
-      simHost = existingSim
-    } else {
+    if (existingSim && existingSim.dataset.simKey === simKey && existingSim.childElementCount > 0) simHost = existingSim
+    else {
       simHost = h('div', { class: 'page-similar', 'data-sim-key': simKey })
+      const paintSim = (items, tgt) => { const sec = renderSimilarSection(items, mediaType, 'h3', tgt); if (sec) simHost.replaceChildren(sec) }
       const cachedSim = similarTitlesCache.get(simKey)
-      if (cachedSim && cachedSim.length) {
-        const sec = renderSimilarSection(cachedSim, mediaType, 'h3', baseTarget)
-        if (sec) simHost.replaceChildren(sec)
-      } else {
-        ;(async () => {
-          let target = baseTarget
-          if (t.imdb) {
-            const det = await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?optional=1&type=' + encodeURIComponent(mediaType)).catch(() => null)
-            if (det) target = { ...baseTarget, ...det, type: mediaType }
-          }
-          const sim = await loadSimilarTitles(target).catch(() => [])
-          if (!simHost.isConnected || !sim.length) return
-          const sec = renderSimilarSection(sim, mediaType, 'h3', target)
-          if (sec) simHost.replaceChildren(sec)
-        })()
-      }
+      if (cachedSim?.length) paintSim(cachedSim, baseTarget)
+      else (async () => {
+        const det = t.imdb ? await api('/v1/catalog/title/' + encodeURIComponent(t.imdb) + '?optional=1&type=' + encodeURIComponent(mediaType)).catch(() => null) : null
+        const target = det ? { ...baseTarget, ...det, type: mediaType } : baseTarget
+        const sim = await loadSimilarTitles(target).catch(() => [])
+        if (simHost.isConnected && sim.length) paintSim(sim, target)
+      })()
     }
   }
   box.replaceChildren(...(simHost ? [pageEl, simHost] : [pageEl]))
@@ -9324,55 +7492,28 @@ function titleBody (t) {
   if (t.kind === 'show') {
     const seasons = [...new Set(t.items.map(i => i.season))]
     if (detailSeason == null || !seasons.includes(detailSeason)) detailSeason = seasons[0]
-    const seasonItems = t.items.filter(i => i.season === detailSeason)
-    const multiEp = t.items.length > 1
-    const spoilerToggle = multiEp
-      ? h('button', {
-        class: 'chip',
-        id: 'spoilerBlurBtn',
-        type: 'button',
-        'aria-pressed': String(blurSpoilers),
-        onclick: () => {
-          blurSpoilers = !blurSpoilers
-          try { localStorage.setItem(SPOILER_KEY, blurSpoilers ? '1' : '0') } catch (err) { /* ignore storage errors */ }
-          renderDetail(true)
-        }
-      }, 'Blur unwatched spoilers')
-      : null
+    const seasonItems = t.items.filter(i => i.season === detailSeason), multiEp = t.items.length > 1
+    const spoilerToggle = multiEp ? h('button', { class: 'chip', id: 'spoilerBlurBtn', type: 'button', 'aria-pressed': String(blurSpoilers), onclick: () => { blurSpoilers = !blurSpoilers; try { localStorage.setItem(SPOILER_KEY, blurSpoilers ? '1' : '0') } catch {} renderDetail(true) } }, 'Blur unwatched spoilers') : null
     const epRows = seasonItems.map(i => {
       const row = fileRow(epLabel(i, t), i.e, false, epCode(i), () => startShowQueue(t, i, false))
       if (multiEp && blurSpoilers && !isEpisodeWatched(i.e)) {
-        row.classList.add('spoiler-row')
-        row.dataset.spoiler = '1'
-        row.addEventListener('click', ev => {
-          if (ev.target.closest('button, a')) return
-          row.classList.toggle('revealed')
-        })
+        row.classList.add('spoiler-row'); row.dataset.spoiler = '1'
+        row.addEventListener('click', ev => { if (!ev.target.closest('button, a')) row.classList.toggle('revealed') })
       }
       return row
     })
     return [
-      seasons.length > 1
-        ? h('div', { class: 'seasons', role: 'group', 'aria-label': 'Season' }, seasons.map(s => h('button', {
-          class: 'chip',
-          'aria-pressed': String(s === detailSeason),
-          onclick: () => { detailSeason = s; renderDetail(true) }
-        }, 'Season ' + s)))
-        : null,
-      h('div', { class: 'sec-bar' },
-        h('h3', { class: 'sec-head' }, plural(seasonItems.length, 'episode', 'episodes')),
-        spoilerToggle),
-      h('div', { class: 'rows' }, epRows)]
+      seasons.length > 1 ? h('div', { class: 'seasons', role: 'group', 'aria-label': 'Season' }, seasons.map(s => h('button', { class: 'chip', 'aria-pressed': String(s === detailSeason), onclick: () => { detailSeason = s; renderDetail(true) } }, 'Season ' + s))) : null,
+      h('div', { class: 'sec-bar' }, h('h3', { class: 'sec-head' }, plural(seasonItems.length, 'episode', 'episodes')), spoilerToggle),
+      h('div', { class: 'rows' }, epRows)
+    ]
   }
   if (t.items.length > 1) {
-    // A film's versions are few, so each row shows its verdict; a show's episodes check only under File info.
     return [h('h3', { class: 'sec-head' }, plural(t.items.length, 'version', 'versions')),
-      h('div', { class: 'rows' }, t.items.map((i, n) => fileRow(
-        h('span', { 'data-vlabel': i.e.key, 'data-vnum': String(n + 1) }, versionLabel(i.e, n + 1)), i.e, n < 8, 'Version ' + (n + 1))))]
+      h('div', { class: 'rows' }, t.items.map((i, n) => fileRow(h('span', { 'data-vlabel': i.e.key, 'data-vnum': String(n + 1) }, versionLabel(i.e, n + 1)), i.e, n < 8, 'Version ' + (n + 1))))]
   }
   return [infoPanel(t.items[0].e)]
 }
-// An episode row names the number and then the file, unless the file only repeats the series.
 function epLabel (i, t) {
   const title = i.e.title || ''
   const extra = title && fold(title) !== fold(t.title) && fold(title) !== fold(epCode(i)) ? title : ''
@@ -9395,7 +7536,6 @@ addEventListener('keydown', ev => {
   }
 })
 
-// ---- Channels
 $('followForm').onsubmit = async ev => {
   ev.preventDefault()
   const val = $('followInput').value.trim()
@@ -9458,116 +7598,77 @@ function b64UrlToBytes (s) {
   for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i)
   return out
 }
+function infoItem (name, meta, acts, { cls = 'item', metaCls = 'meta', extra = null } = {}) {
+  return h('div', { class: cls },
+    h('div', { class: 'info' }, h('div', { class: 'name' }, name), meta != null ? h('div', { class: metaCls }, meta) : null, extra),
+    acts ? h('div', { class: 'acts' }, acts) : null)
+}
+
+function readPasskeyPrf (cred, errMsg) {
+  const first = cred?.getClientExtensionResults?.()?.prf?.results?.first
+  if (!first) throw new Error(errMsg)
+  return bytesToHex(first)
+}
+const requirePasskeys = () => { if (!window.PublicKeyCredential || !navigator.credentials) throw new Error('Passkeys require a secure context (HTTPS or localhost).') }
+
 $('vaultPasskeyBtn').onclick = ev => act(ev.currentTarget, async () => {
-  if (!window.PublicKeyCredential || !navigator.credentials) throw new Error('Passkeys require a secure context (HTTPS or localhost).')
-  const { challengeHex, saltHex } = await api('/v1/vault/passkey/challenge', { body: {} })
-  const saltBytes = hexToBytes(saltHex)
-  const rpId = location.hostname
-  const cred = await navigator.credentials.create({
-    publicKey: {
-      rp: { name: 'PearTube Vault', id: rpId },
-      user: { id: hexToBytes(challengeHex.slice(0, 32)), name: 'peartube-owner', displayName: 'PearTube Owner' },
-      challenge: hexToBytes(challengeHex),
-      pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
-      authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
-      extensions: { prf: { eval: { first: saltBytes } } }
-    }
-  })
-  const ext = cred && cred.getClientExtensionResults ? cred.getClientExtensionResults() : {}
-  const first = ext && ext.prf && ext.prf.results && ext.prf.results.first
-  if (!first) throw new Error('This browser or authenticator does not support Passkey PRF encryption.')
-  const prfOutputHex = bytesToHex(first)
-  const credentialId = bytesToB64Url(cred.rawId)
-  const payload = { kind: 'passkey', label: 'Passkey (' + rpId + ')', credentialId, rpId, saltHex, prfOutputHex }
-  if (S.vault && S.vault.configured) {
-    await askVault('/v1/vault/slots', { body: payload }, 'vault')
-  } else {
-    await askVault('/v1/vault/setup', { body: payload }, 'status')
-  }
-  say('vaultMsg', 'Passkey added to vault.')
-  refresh()
+  requirePasskeys()
+  const { challengeHex, saltHex } = await api('/v1/vault/passkey/challenge', { body: {} }), rpId = location.hostname
+  const cred = await navigator.credentials.create({ publicKey: {
+    rp: { name: 'PearTube Vault', id: rpId }, user: { id: hexToBytes(challengeHex.slice(0, 32)), name: 'peartube-owner', displayName: 'PearTube Owner' },
+    challenge: hexToBytes(challengeHex), pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+    authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' }, extensions: { prf: { eval: { first: hexToBytes(saltHex) } } }
+  } })
+  const cfg = Boolean(S.vault?.configured)
+  await askVault(cfg ? '/v1/vault/slots' : '/v1/vault/setup', { body: { kind: 'passkey', label: 'Passkey (' + rpId + ')', credentialId: bytesToB64Url(cred.rawId), rpId, saltHex, prfOutputHex: readPasskeyPrf(cred, 'This browser or authenticator does not support Passkey PRF encryption.') } }, cfg ? 'vault' : 'status')
+  say('vaultMsg', 'Passkey added to vault.'); refresh()
 }, 'vaultMsg')
 $('vaultPassBtn').onclick = ev => act(ev.currentTarget, async () => {
   const passphrase = $('vaultPassInput').value
   if (!passphrase || passphrase.length < 4) throw new Error('Enter a passphrase of at least 4 characters.')
-  if (S.vault && S.vault.configured) {
-    await askVault('/v1/vault/slots', { body: { kind: 'passphrase', label: 'Passphrase', passphrase } }, 'vault')
-    say('vaultMsg', 'Passphrase slot added.')
-  } else {
-    await askVault('/v1/vault/setup', { body: { passphrase, slotLabel: 'Passphrase' } }, 'status')
-    say('vaultMsg', 'Vault encrypted with passphrase.')
-  }
-  $('vaultPassInput').value = ''
-  refresh()
+  const cfg = Boolean(S.vault?.configured)
+  await askVault(cfg ? '/v1/vault/slots' : '/v1/vault/setup', { body: cfg ? { kind: 'passphrase', label: 'Passphrase', passphrase } : { passphrase, slotLabel: 'Passphrase' } }, cfg ? 'vault' : 'status')
+  say('vaultMsg', cfg ? 'Passphrase slot added.' : 'Vault encrypted with passphrase.'); $('vaultPassInput').value = ''; refresh()
 }, 'vaultMsg')
 $('vaultUnlockPasskeyBtn').onclick = ev => act(ev.currentTarget, async () => {
-  if (!window.PublicKeyCredential || !navigator.credentials) throw new Error('Passkeys require a secure context (HTTPS or localhost).')
-  const slots = ((S.vault && S.vault.slots) || []).filter(s => s.kind === 'passkey' && s.credentialId && s.salt)
-  if (!slots.length) throw new Error('No Passkey slot enrolled on this vault.')
-  const slot = slots[0]
+  requirePasskeys()
+  const slot = (S.vault?.slots || []).find(s => s.kind === 'passkey' && s.credentialId && s.salt)
+  if (!slot) throw new Error('No Passkey slot enrolled on this vault.')
   const { challengeHex } = await api('/v1/vault/passkey/challenge', { body: {} })
-  const assertion = await navigator.credentials.get({
-    publicKey: {
-      challenge: hexToBytes(challengeHex),
-      rpId: slot.rpId || location.hostname,
-      allowCredentials: [{ type: 'public-key', id: b64UrlToBytes(slot.credentialId) }],
-      userVerification: 'required',
-      extensions: { prf: { eval: { first: hexToBytes(slot.salt) } } }
-    }
-  })
-  const ext = assertion && assertion.getClientExtensionResults ? assertion.getClientExtensionResults() : {}
-  const first = ext && ext.prf && ext.prf.results && ext.prf.results.first
-  if (!first) throw new Error('Passkey did not return PRF output.')
-  await askVault('/v1/vault/unlock', { body: { slotId: slot.id, prfOutputHex: bytesToHex(first) } }, 'status')
-  say('vaultMsg', 'Vault unlocked with Passkey.')
-  refresh()
+  const assertion = await navigator.credentials.get({ publicKey: {
+    challenge: hexToBytes(challengeHex), rpId: slot.rpId || location.hostname,
+    allowCredentials: [{ type: 'public-key', id: b64UrlToBytes(slot.credentialId) }], userVerification: 'required',
+    extensions: { prf: { eval: { first: hexToBytes(slot.salt) } } }
+  } })
+  await askVault('/v1/vault/unlock', { body: { slotId: slot.id, prfOutputHex: readPasskeyPrf(assertion, 'Passkey did not return PRF output.') } }, 'status')
+  say('vaultMsg', 'Vault unlocked with Passkey.'); refresh()
 }, 'vaultMsg')
 $('vaultUnlockPassBtn').onclick = ev => act(ev.currentTarget, async () => {
   const passphrase = $('vaultPassInput').value
   if (!passphrase) throw new Error('Enter your vault passphrase.')
   await askVault('/v1/vault/unlock', { body: { passphrase } }, 'status')
-  $('vaultPassInput').value = ''
-  say('vaultMsg', 'Vault unlocked.')
-  refresh()
+  $('vaultPassInput').value = ''; say('vaultMsg', 'Vault unlocked.'); refresh()
 }, 'vaultMsg')
 $('vaultLockBtn').onclick = ev => act(ev.currentTarget, async () => {
-  await askVault('/v1/vault/lock', { body: {} })
-  say('vaultMsg', 'Vault locked and keys cleared from memory.')
-  refresh()
+  await askVault('/v1/vault/lock', { body: {} }); say('vaultMsg', 'Vault locked and keys cleared from memory.'); refresh()
 }, 'vaultMsg')
-$('pairStartBtn').onclick = ev => act(ev.currentTarget, async () => {
-  S.pair = await api('/v1/pair/start', { body: { deviceName: 'PearTube Relay' } })
-  say('pairMsg', 'Scan this QR code or enter the invite code on your new device within 5 minutes.')
-  render()
+const pairAction = (path, body, msg) => ev => act(ev.currentTarget, async () => { S.pair = await api(path, { body }); say('pairMsg', msg); render() }, 'pairMsg')
+const pairDecision = (path, doRefresh, msgFn) => ev => act(ev.currentTarget, async () => {
+  const r = await api(path, { body: { requestId: S.pair?.pendingRequest?.requestId || '' } })
+  S.pair = r.pair; say('pairMsg', msgFn(r)); if (doRefresh) refresh(); else render()
 }, 'pairMsg')
-$('pairCancelBtn').onclick = ev => act(ev.currentTarget, async () => {
-  S.pair = await api('/v1/pair/cancel', { body: {} })
-  say('pairMsg', 'Pairing session cancelled.')
-  render()
-}, 'pairMsg')
-$('pairCopyCodeBtn').onclick = () => { if (S.pair && S.pair.code) copyText(S.pair.code) }
-$('pairCopyUriBtn').onclick = () => { if (S.pair && S.pair.uri) copyText(S.pair.uri) }
-$('pairApproveBtn').onclick = ev => act(ev.currentTarget, async () => {
-  const reqId = S.pair && S.pair.pendingRequest ? S.pair.pendingRequest.requestId : ''
-  const r = await api('/v1/pair/approve', { body: { requestId: reqId } })
-  S.pair = r.pair
-  say('pairMsg', 'Approved ' + (r.deviceName || 'new device') + '. Everything will sync automatically.')
-  refresh()
-}, 'pairMsg')
-$('pairDenyBtn').onclick = ev => act(ev.currentTarget, async () => {
-  const reqId = S.pair && S.pair.pendingRequest ? S.pair.pendingRequest.requestId : ''
-  const r = await api('/v1/pair/deny', { body: { requestId: reqId } })
-  S.pair = r.pair
-  say('pairMsg', 'Denied pairing request.')
-  render()
-}, 'pairMsg')
+$('pairStartBtn').onclick = pairAction('/v1/pair/start', { deviceName: 'PearTube Relay' }, 'Scan this QR code or enter the invite code on your new device within 5 minutes.')
+$('pairCancelBtn').onclick = pairAction('/v1/pair/cancel', {}, 'Pairing session cancelled.')
+$('pairCopyCodeBtn').onclick = () => { if (S.pair?.code) copyText(S.pair.code) }
+$('pairCopyUriBtn').onclick = () => { if (S.pair?.uri) copyText(S.pair.uri) }
+$('pairApproveBtn').onclick = pairDecision('/v1/pair/approve', true, r => 'Approved ' + (r.deviceName || 'new device') + '. Everything will sync automatically.')
+$('pairDenyBtn').onclick = pairDecision('/v1/pair/deny', false, () => 'Denied pairing request.')
 
 function copying (key) {
   if (!sval('replicate')) return false
   const only = sval('replicateSources') || []
   return !only.length || only.includes(key)
 }
-// Keeping a copy of one source: replicate everything, or only the listed sources.
 async function keepCopy (key, on) {
   const followed = (S.sources.sources || []).filter(s => !s.writable).map(s => s.key)
   const only = sval('replicateSources') || []
@@ -9583,8 +7684,6 @@ function envNote (key) {
   const s = setting(key)
   return s && s.source === 'env' ? 'From ' + s.env : ''
 }
-// A switch sends its change and stays in reach: the redraw that follows gives focus back (its data-fk names it), and a
-// press while the change is in flight waits for it instead of racing it.
 function switchRow (label, checked, onchange, { disabled = false, note = '', fk = '' } = {}) {
   const input = h('input', { id: fk ? 'sw-' + fk : null, 'data-fk': fk || null, type: 'checkbox', role: 'switch', checked: Boolean(checked), 'aria-busy': 'false', title: disabled ? 'Off with private routing.' : null })
   let busy = false
@@ -9596,7 +7695,6 @@ function switchRow (label, checked, onchange, { disabled = false, note = '', fk 
       busy = false
       input.setAttribute('aria-busy', 'false')
       render()
-      // The row is drawn again around its switch: a keyboard or pointer user keeps the same switch under their hands.
       const twin = fk && document.querySelector('[data-fk="' + fk + '"]')
       if (twin && (!document.activeElement || document.activeElement === document.body)) twin.focus({ preventScroll: true })
     }
@@ -9605,25 +7703,16 @@ function switchRow (label, checked, onchange, { disabled = false, note = '', fk 
 }
 
 function renderChannels () {
-  const st = S.status
-  const src = S.sources
-  const ident = S.identity
-  const canEdit = Boolean(S.settings)
+  const st = S.status, src = S.sources, ident = S.identity, canEdit = Boolean(S.settings)
   const published = new Set((src.published || []).map(p => p.key))
   const mineRows = [
-    h('div', { class: 'item' }, h('div', { class: 'info' }, h('div', { class: 'name' }, 'Channel'), h('div', { class: 'meta' }, 'Share publicly · ' + short(st.channel))),
-      h('div', { class: 'acts' }, copyBtn('Copy link', st.channel ? 'peartube://channel/' + st.channel : '')))
-  ]
-  if (canEdit && st.writer) {
-    mineRows.push(h('div', { class: 'item' }, h('div', { class: 'info' }, h('div', { class: 'name' }, 'This device'), h('div', { class: 'meta' }, 'Device writer key · ' + short(st.writer))),
-      h('div', { class: 'acts' }, copyBtn('Copy key', st.writer))))
-  }
-  if (canEdit && ident && ident.accessUri) {
-    mineRows.push(h('div', { class: 'item' }, h('div', { class: 'info' }, h('div', { class: 'name' }, 'Subscriber pass'), h('div', { class: 'meta' }, 'Epoch ' + ident.epoch + ' · unlocks subscriber videos')),
-      h('div', { class: 'acts' },
-        copyBtn('Copy pass', ident.accessUri),
-        h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/epoch', { body: {} }); toast('Rotated to epoch ' + S.identity.epoch); render() }) }, 'Rotate pass'))))
-  }
+    infoItem('Channel', 'Share publicly · ' + short(st.channel), copyBtn('Copy link', st.channel ? 'peartube://channel/' + st.channel : '')),
+    canEdit && st.writer ? infoItem('This device', 'Device writer key · ' + short(st.writer), copyBtn('Copy key', st.writer)) : null,
+    canEdit && ident && ident.accessUri ? infoItem('Subscriber pass', 'Epoch ' + ident.epoch + ' · unlocks subscriber videos', [
+      copyBtn('Copy pass', ident.accessUri),
+      h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/epoch', { body: {} }); toast('Rotated to epoch ' + S.identity.epoch); render() }) }, 'Rotate pass')
+    ]) : null
+  ].filter(Boolean)
   $('mine').replaceChildren(...mineRows)
   $('devicesWrap').hidden = !canEdit
   if (canEdit) {
@@ -9633,46 +7722,31 @@ function renderChannels () {
     $('devices').replaceChildren(...(writers.length ? writers.map(w => {
       const customAlias = w.alias && w.alias.toLowerCase() !== 'primary' ? w.alias : ''
       const label = (customAlias || short(w.key)) + (w.self ? ' (this relay)' : '')
-      const isOwner = !w.role || w.role === 'owner'
-      const canRemove = !w.self && (!isOwner || ownerCount > 1 || hasAccountAdmin)
-      return h('div', { class: 'item' },
-        h('div', { class: 'info' },
-          h('div', { class: 'name' }, label),
-          h('div', { class: 'meta' }, (w.role || 'owner') + ' · ' + short(w.key))),
-        h('div', { class: 'acts' },
-          h('button', { class: 'btn quiet', onclick: e => {
-            const next = window.prompt('Device name', customAlias)
-            if (next === null) return
-            const clean = next.trim()
-            if (!clean) return
-            act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'PATCH', body: { name: clean } }); render() })
-          } }, 'Rename'),
-          canRemove ? h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'DELETE' }); render() }) }, 'Remove') : null))
-    })
-      : [h('div', { class: 'empty' }, 'Only this relay writes to your channel.')]))
+      const canRemove = !w.self && ((w.role && w.role !== 'owner') || ownerCount > 1 || hasAccountAdmin)
+      return infoItem(label, (w.role || 'owner') + ' · ' + short(w.key), [
+        h('button', { class: 'btn quiet', onclick: e => {
+          const clean = (window.prompt('Device name', customAlias) || '').trim()
+          if (clean) act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'PATCH', body: { name: clean } }); render() })
+        } }, 'Rename'),
+        canRemove ? h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { S.identity = await api('/v1/identity/writers/' + w.key, { method: 'DELETE' }); render() }) }, 'Remove') : null
+      ])
+    }) : [h('div', { class: 'empty' }, 'Only this relay writes to your channel.')]))
     const vlt = S.vault
     if (vlt) {
-      const hasPasskey = (vlt.slots || []).some(s => s.kind === 'passkey')
-      const hasPass = (vlt.slots || []).some(s => s.kind === 'passphrase')
+      const slots = vlt.slots || []
       $('vaultSummary').textContent = !vlt.configured
         ? 'Vault encryption is off. Add a Passkey or passphrase to encrypt.'
         : vlt.locked
           ? 'Locked · secret keys are cleared from RAM.' + (vlt.pendingCount ? ' ' + vlt.pendingCount + ' sealed updates waiting.' : '')
-          : 'Unlocked · ' + (vlt.slots || []).length + ' unlock method' + ((vlt.slots || []).length === 1 ? '' : 's') + ' enrolled.'
+          : 'Unlocked · ' + slots.length + ' unlock method' + (slots.length === 1 ? '' : 's') + ' enrolled.'
       $('vaultPasskeyBtn').hidden = Boolean(vlt.locked)
       $('vaultPassBtn').hidden = Boolean(vlt.locked)
       $('vaultPassBtn').textContent = vlt.configured ? 'Add Passphrase' : 'Lock with Passphrase'
-      $('vaultUnlockPasskeyBtn').hidden = !(vlt.locked && hasPasskey)
-      $('vaultUnlockPassBtn').hidden = !(vlt.locked && hasPass)
+      $('vaultUnlockPasskeyBtn').hidden = !(vlt.locked && slots.some(s => s.kind === 'passkey'))
+      $('vaultUnlockPassBtn').hidden = !(vlt.locked && slots.some(s => s.kind === 'passphrase'))
       $('vaultLockBtn').hidden = !(vlt.configured && !vlt.locked)
-      $('vaultSlots').replaceChildren(...((vlt.slots || []).map(sl => h('div', { class: 'item' },
-        h('div', { class: 'info' },
-          h('div', { class: 'name' }, sl.label || sl.kind),
-          h('div', { class: 'meta' }, sl.kind + ' · ' + sl.kdf)),
-        h('div', { class: 'acts' },
-          vlt.locked || (vlt.slots || []).length <= 1
-            ? null
-            : h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { await askVault('/v1/vault/slots/' + encodeURIComponent(sl.id), { method: 'DELETE' }, 'vault'); render() }) }, 'Remove'))))))
+      $('vaultSlots').replaceChildren(...slots.map(sl => infoItem(sl.label || sl.kind, sl.kind + ' · ' + sl.kdf,
+        vlt.locked || slots.length <= 1 ? null : h('button', { class: 'btn quiet', onclick: e => act(e.currentTarget, async () => { await askVault('/v1/vault/slots/' + encodeURIComponent(sl.id), { method: 'DELETE' }, 'vault'); render() }) }, 'Remove'))))
     }
     const pr = S.pair
     if (pr) {
@@ -9681,10 +7755,7 @@ function renderChannels () {
       if (pr.active) {
         const mins = Math.max(0, Math.ceil(((pr.expiresAt || 0) - Date.now()) / 60000))
         $('pairSummary').textContent = 'Pairing active · expires in about ' + mins + ' min.'
-        if (pr.qrSvg && $('pairQr').dataset.uri !== pr.uri) {
-          $('pairQr').dataset.uri = pr.uri || ''
-          $('pairQr').innerHTML = pr.qrSvg
-        }
+        if (pr.qrSvg && $('pairQr').dataset.uri !== pr.uri) { $('pairQr').dataset.uri = pr.uri || ''; $('pairQr').innerHTML = pr.qrSvg }
         $('pairCodeText').textContent = pr.code || ''
       } else {
         $('pairSummary').textContent = 'Start a 5-minute QR or code to link another device.'
@@ -9701,576 +7772,64 @@ function renderChannels () {
   $('followCount').textContent = following.length ? String(following.length) : ''
   redrawKeepingFocus($('following'), following.length ? following.map(s => {
     const listed = published.has(s.key)
-    return h('div', { class: 'item' },
-      h('div', { class: 'info' },
-        h('div', { class: 'name' }, s.alias || 'Channel ' + short(s.key)),
-        h('div', { class: 'meta' }, 'Channel' + (listed ? ' · In your directory' : '')),
-        canEdit ? switchRow('Keep a copy here', copying(s.key), on => keepCopy(s.key, on), { fk: 'keep-' + s.key }) : null),
-      h('div', { class: 'acts' },
-        copyBtn('Copy link', 'peartube://channel/' + s.key, 'link-' + s.key),
-        listed
-          ? h('button', { class: 'btn quiet', 'data-fk': 'dir-' + s.key, onclick: e => act(e.currentTarget, async () => { await api('/v1/channel/sources/' + s.key, { method: 'DELETE' }); refresh() }) }, 'Remove from directory')
-          : h('button', { class: 'btn quiet', 'data-fk': 'dir-' + s.key, onclick: e => act(e.currentTarget, async () => { await api('/v1/channel/publish', { body: { type: 'source', sourceKey: s.key, kind: 'channel', title: s.alias || short(s.key) } }); refresh() }) }, 'Add to directory'),
-        h('button', { class: 'btn quiet', 'data-fk': 'unfollow-' + s.key, onclick: e => act(e.currentTarget, async () => { await api('/v1/sources/' + s.key, { method: 'DELETE' }); refresh() }) }, 'Unfollow')))
+    return infoItem(s.alias || 'Channel ' + short(s.key), 'Channel' + (listed ? ' · In your directory' : ''), [
+      copyBtn('Copy link', 'peartube://channel/' + s.key, 'link-' + s.key),
+      h('button', { class: 'btn quiet', 'data-fk': 'dir-' + s.key, onclick: e => act(e.currentTarget, async () => {
+        await (listed ? api('/v1/channel/sources/' + s.key, { method: 'DELETE' }) : api('/v1/channel/publish', { body: { type: 'source', sourceKey: s.key, kind: 'channel', title: s.alias || short(s.key) } }))
+        refresh()
+      }) }, listed ? 'Remove from directory' : 'Add to directory'),
+      h('button', { class: 'btn quiet', 'data-fk': 'unfollow-' + s.key, onclick: e => act(e.currentTarget, async () => { await api('/v1/sources/' + s.key, { method: 'DELETE' }); refresh() }) }, 'Unfollow')
+    ], { extra: canEdit ? switchRow('Keep a copy here', copying(s.key), on => keepCopy(s.key, on), { fk: 'keep-' + s.key }) : null })
   }) : [h('div', { class: 'empty' }, 'You are not following anything yet.')])
   const found = (src.discovered || []).filter(d => !(src.sources || []).some(s => s.key === d.key))
   $('foundWrap').hidden = !found.length
-  $('found').replaceChildren(...found.map(d => h('div', { class: 'item' },
-    h('div', { class: 'info' }, h('div', { class: 'name' }, d.title), h('div', { class: 'meta' }, 'Channel')),
-    h('div', { class: 'acts' }, h('button', { class: 'btn', onclick: e => act(e.currentTarget, async () => { await api('/v1/sources', { body: { key: d.key, kind: 'channel', alias: d.title } }); refresh() }) }, 'Follow')))))
+  $('found').replaceChildren(...found.map(d => infoItem(d.title, 'Channel',
+    h('button', { class: 'btn', onclick: e => act(e.currentTarget, async () => { await api('/v1/sources', { body: { key: d.key, kind: 'channel', alias: d.title } }); refresh() }) }, 'Follow'))))
 }
 
-// ---- Network visualizations (Globe, Swarm, Flow) & P2P statistics v1 ("Connections, not locations")
-const NET_ROUTES = [
-  ['lan', 'Home network', '--ok', 'LAN'],
-  ['public', 'Internet', '--brand-hover', 'Public'],
-  ['private', 'Private route', '--warn', 'Private']
-]
-const NET_VIEWS = [['globe', 'Globe'], ['swarm', 'Swarm'], ['flow', 'Flow']]
-const P2P_HIST_MAX = 75
-const P2P_GAP_MS = 15_000
-const netHist = { down: [], up: [] }
-const p2pHist = { down: [], up: [], ts: [] }
-let netMode = 'globe'
-let netActive = null
-function normRoutes (st) {
-  const r = (st && st.routes) || {}
-  const pick = k => {
-    const v = r[k] || {}
-    return {
-      peers: Number(v.peers) || 0,
-      downBps: Number(v.downBps) || 0,
-      upBps: Number(v.upBps) || 0,
-      rxBytes: Number(v.rxBytes) || 0,
-      txBytes: Number(v.txBytes) || 0
-    }
-  }
-  const lan = pick('lan')
-  if (!lan.peers && st && st.lanPeers) lan.peers = Number(st.lanPeers) || 0
-  return { lan, public: pick('public'), private: pick('private') }
-}
-function totalPeerCount (st, routes) {
-  const routeSum = routes.lan.peers + routes.public.peers + routes.private.peers
-  const rawPeers = Number(st && st.peers) || 0
-  return Math.max(rawPeers, routeSum)
-}
-function p2pHistSpanLabel () {
-  const n = p2pHist.ts.length
-  if (n < 2) return 'Live'
-  for (let i = 1; i < n; i++) {
-    if (p2pHist.ts[i] - p2pHist.ts[i - 1] > P2P_GAP_MS) return plural(n, 'sample', 'samples')
-  }
-  const spanMs = Math.max(0, p2pHist.ts[n - 1] - p2pHist.ts[0])
-  if (spanMs < 5000) return plural(n, 'sample', 'samples')
-  if (spanMs < 90_000) return 'Last ' + Math.round(spanMs / 1000) + ' s'
-  return 'Last ' + Math.max(1, Math.round(spanMs / 60_000)) + ' min'
-}
-function recordNetSample (st) {
-  if (!st) return
-  const down = Number(st.downBps) || 0
-  const up = Number(st.upBps) || 0
-  netHist.down.push(down)
-  netHist.up.push(up)
-  if (netHist.down.length > 40) { netHist.down.shift(); netHist.up.shift() }
-  p2pHist.down.push(down)
-  p2pHist.up.push(up)
-  p2pHist.ts.push(Date.now())
-  if (p2pHist.down.length > P2P_HIST_MAX) { p2pHist.down.shift(); p2pHist.up.shift(); p2pHist.ts.shift() }
-  renderNetPill()
-}
-function renderNetPill () {
-  const pill = $('netPill')
-  if (!pill) return
-  const st = S.status || {}
-  const routes = normRoutes(st)
-  const peers = totalPeerCount(st, routes)
-  pill.dataset.peers = String(peers)
-  $('netPillPeers').textContent = plural(peers, 'peer', 'peers')
-  const down = Number(st.downBps) || 0
-  const up = Number(st.upBps) || 0
-  let rateLabel = ''
-  if (down >= up && down > 0) rateLabel = '↓ ' + rate(down)
-  else if (up > 0) rateLabel = '↑ ' + rate(up)
-  $('netPillRate').textContent = rateLabel
-  const pts = netHist.down.slice(-20).map((v, i) => v + (netHist.up.slice(-20)[i] || 0))
-  const list = pts.length >= 2 ? pts : [0, 0]
-  const top = Math.max(1, ...list)
-  const d = list.map((v, i) => (i ? 'L' : 'M') + (i * (54 / Math.max(1, list.length - 1))).toFixed(1) + ' ' + (16 - (v / top) * 14).toFixed(1)).join('')
-  $('netPillPath').setAttribute('d', d)
-}
-function stopNetScene () {
-  if (netActive) { netActive.stop(); netActive = null }
-}
-function netCss (name) {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim()
-}
-function netSvg (tag, attrs, ...kids) {
-  const el = document.createElementNS('http://www.w3.org/2000/svg', tag)
-  for (const [k, v] of Object.entries(attrs || {})) if (v != null) el.setAttribute(k, String(v))
-  for (const k of kids.flat()) {
-    if (k == null || k === false) continue
-    el.append(typeof k === 'string' ? document.createTextNode(k) : k)
-  }
-  return el
-}
-function sparkPath (list) {
-  const pts = list.length ? list : [0, 0]
-  const top = Math.max(1, ...pts)
-  return pts.map((v, i) => (i ? 'L' : 'M') + (i * (200 / Math.max(1, pts.length - 1))).toFixed(1) + ' ' + (32 - (v / top) * 30).toFixed(1)).join('')
-}
-function speedPaths (list, top) {
-  let pts = list
-  if (pts.length === 0) pts = [0, 0]
-  else if (pts.length === 1) pts = [pts[0], pts[0]]
-  const cap = Math.max(1, top)
-  const step = 320 / Math.max(1, pts.length - 1)
-  const coords = pts.map((v, i) => [+(i * step).toFixed(1), +(56 - (v / cap) * 48).toFixed(1)])
-  const line = coords.map(([x, y], i) => (i ? 'L' : 'M') + x + ' ' + y).join('')
-  const area = line + 'L320 58L0 58Z'
-  return { line, area }
-}
-function balanceCopy (rx, tx, ratio) {
-  if (rx + tx <= 0) return 'Nothing moved yet.'
-  if (ratio >= 1) return 'You gave more than you took. Thank you.'
-  if (ratio >= 0.1) return 'You shared ' + Math.round(ratio * 10) + ' GB for every 10 GB you got.'
-  if (tx > 0) return 'You mostly receive now. Peers take when they ask.'
-  return 'You only received so far.'
-}
-function peersSummaryNote (routes, totalPeers) {
-  if (totalPeers === 0) return 'No peers now. Library plays from this relay.'
-  const parts = []
-  if (routes.lan.peers) parts.push(routes.lan.peers + ' LAN')
-  if (routes.public.peers) parts.push(routes.public.peers + ' public')
-  if (routes.private.peers) parts.push(routes.private.peers + ' private')
-  return parts.length ? parts.join(' · ') : plural(totalPeers, 'connection', 'connections')
-}
-function mountNetCanvas (kind, getStatus) {
-  const canvas = h('canvas', { class: 'net-canvas', role: 'img' })
-  const c = canvas.getContext('2d')
-  let W = 0, H = 0, raf = 0, then = 0, spin = 0.6
-  const turn = [0.3, 1.9, 4.1]
-  const pts = Array.from({ length: 380 }, (_, i) => {
-    const y = 1 - (i + 0.5) / 190
-    const r = Math.sqrt(Math.max(0, 1 - y * y))
-    const a = i * 2.399963
-    return [Math.cos(a) * r, y, Math.sin(a) * r]
-  })
-  const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches
-  const speedOf = r => 0.07 + 0.85 * Math.min(1, (r.downBps + r.upBps) / 4.2e6)
-  const fit = () => {
-    const box = canvas.getBoundingClientRect()
-    const dpr = Math.min(2, devicePixelRatio || 1)
-    W = Math.max(10, Math.round(box.width))
-    H = Math.max(10, Math.round(box.height))
-    canvas.width = W * dpr
-    canvas.height = H * dpr
-    if (c) c.setTransform(dpr, 0, 0, dpr, 0, 0)
-  }
-  const dot = (x, y, r, color, alpha) => { c.globalAlpha = alpha; c.fillStyle = color; c.beginPath(); c.arc(x, y, r, 0, 6.2832); c.fill() }
-  const paint = () => {
-    if (!c || !W) return
-    const routes = normRoutes(getStatus())
-    const col = { text: netCss('--text'), line: netCss('--line'), surface: netCss('--surface'), brand: netCss('--brand'), r: NET_ROUTES.map(x => netCss(x[2])) }
-    c.clearRect(0, 0, W, H)
-    if (kind === 'globe') {
-      const cx = W / 2, cy = H * 0.48, R = Math.min(W, H * 1.2) * 0.22
-      const squash = 0.36, roll = [-0.2, 0.13, -0.34], reach = [1.42, 1.86, 2.3]
-      const at = (k, a) => {
-        const x = Math.cos(a) * R * reach[k]
-        const y = Math.sin(a) * R * reach[k] * squash
-        const s = Math.sin(roll[k]), q = Math.cos(roll[k])
-        return [cx + x * q - y * s, cy + x * s + y * q, Math.sin(a) > 0]
-      }
-      const band = (k, front) => {
-        const rv = routes[NET_ROUTES[k][0]]
-        c.globalAlpha = front ? 0.5 : 0.22
-        c.strokeStyle = rv.peers ? col.r[k] : col.line
-        c.lineWidth = 1.2
-        c.beginPath()
-        for (let i = 0; i <= 40; i++) {
-          const [x, y] = at(k, (front ? 0 : Math.PI) + (i / 40) * Math.PI)
-          if (i) c.lineTo(x, y); else c.moveTo(x, y)
-        }
-        c.stroke()
-        const n = Math.min(rv.peers, 36)
-        const tail = speedOf(rv) * 0.55
-        for (let i = 0; i < n; i++) {
-          const a = turn[k] + (i / n) * 6.2832
-          const [x, y, near] = at(k, a)
-          if (near !== front) continue
-          for (let j = 1; j <= 6; j++) {
-            const [tx, ty, tn] = at(k, a - (tail * j) / 6)
-            if (tn === front) dot(tx, ty, (front ? 4.4 : 3.2) * (1 - j / 8), col.r[k], (front ? 0.5 : 0.22) * (1 - j / 7))
-          }
-          dot(x, y, front ? 5.4 : 3.8, col.r[k], front ? 1 : 0.45)
-        }
-      }
-      for (let k = 2; k >= 0; k--) band(k, false)
-      const g = c.createRadialGradient(cx - R * 0.35, cy - R * 0.4, R * 0.1, cx, cy, R * 1.05)
-      g.addColorStop(0, col.brand); g.addColorStop(1, col.surface)
-      c.globalAlpha = 0.94; c.fillStyle = col.surface; c.beginPath(); c.arc(cx, cy, R, 0, 6.2832); c.fill()
-      c.globalAlpha = 0.34; c.fillStyle = g; c.beginPath(); c.arc(cx, cy, R, 0, 6.2832); c.fill()
-      const s = Math.sin(spin), q = Math.cos(spin), tilt = 0.38, ts = Math.sin(tilt), tq = Math.cos(tilt)
-      for (const [px, py, pz] of pts) {
-        const x = px * q + pz * s
-        const z0 = -px * s + pz * q
-        const y = py * tq - z0 * ts
-        const z = py * ts + z0 * tq
-        if (z < -0.05) continue
-        dot(cx + x * R, cy - y * R, 0.7 + z * 0.9, col.text, 0.16 + z * 0.5)
-      }
-      for (let k = 0; k < 3; k++) band(k, true)
-    } else {
-      const cx = W / 2, cy = H * 0.5, top = Math.min(W, H) * 0.42
-      const rings = [0.42, 0.7, 0.98]
-      for (let k = 2; k >= 0; k--) {
-        const rv = routes[NET_ROUTES[k][0]]
-        const rad = top * rings[k]
-        c.globalAlpha = rv.peers ? 0.55 : 0.3
-        c.strokeStyle = rv.peers ? col.r[k] : col.line
-        c.lineWidth = rv.peers ? 1 + 5 * Math.min(1, (rv.downBps + rv.upBps) / 4.2e6) : 1
-        c.setLineDash(rv.peers ? [] : [4, 7])
-        c.beginPath(); c.arc(cx, cy, rad, 0, 6.2832); c.stroke(); c.setLineDash([])
-        const n = Math.min(rv.peers, 36)
-        for (let i = 0; i < n; i++) {
-          const a = turn[k] * 0.35 + (i / n) * 6.2832 + k
-          const x = cx + Math.cos(a) * rad, y = cy + Math.sin(a) * rad
-          c.globalAlpha = 0.22; c.strokeStyle = col.r[k]; c.lineWidth = 1; c.beginPath(); c.moveTo(cx, cy); c.lineTo(x, y); c.stroke()
-          const f = ((turn[k] * 0.9 + i * 0.37) % 1 + 1) % 1
-          if (rv.downBps + rv.upBps > 0) dot(x + (cx - x) * f, y + (cy - y) * f, 2.2, col.r[k], 0.75)
-          dot(x, y, 6.5, col.r[k], 1)
-        }
-      }
-      dot(cx, cy, 24, col.surface, 1); dot(cx, cy, 24, col.brand, 0.3); dot(cx, cy, 13, col.brand, 1); dot(cx, cy, 5, '#fff', 0.95)
-    }
-    c.globalAlpha = 1
-  }
-  const frame = now => {
-    raf = requestAnimationFrame(frame)
-    const dt = Math.min(0.1, (now - then) / 1000)
-    then = now
-    if (document.hidden) return
-    const routes = normRoutes(getStatus())
-    spin += dt * 0.11
-    for (let k = 0; k < 3; k++) turn[k] += dt * speedOf(routes[NET_ROUTES[k][0]])
-    paint()
-  }
-  const motion = matchMedia('(prefers-reduced-motion: reduce)')
-  const go = () => {
-    cancelAnimationFrame(raf); raf = 0
-    if (calm()) paint()
-    else { then = performance.now(); raf = requestAnimationFrame(frame) }
-  }
-  const ro = new ResizeObserver(() => { fit(); paint() })
-  return {
-    el: canvas,
-    start () { fit(); ro.observe(canvas); motion.addEventListener('change', go); paint(); go() },
-    update () { if (calm()) paint() },
-    stop () { cancelAnimationFrame(raf); raf = 0; motion.removeEventListener('change', go); ro.disconnect() }
-  }
-}
-function renderNetFlow (st) {
-  const routes = normRoutes(st)
-  const wide = v => v > 0 ? Math.max(3, Math.min(64, (v / 4.2e6) * 64)) : 0
-  const ys = [170, 300, 430]
-  const inW = NET_ROUTES.map(r => wide(routes[r[0]].downBps))
-  const outW = NET_ROUTES.map(r => wide(routes[r[0]].upBps))
-  const stack = ws => {
-    const total = ws.reduce((a, b) => a + b, 0) + 6 * (ws.length - 1)
-    let y = 300 - total / 2
-    return ws.map(w => { const mid = y + w / 2; y += w + 6; return mid })
-  }
-  const inY = stack(inW), outY = stack(outW)
-  const kids = [
-    netSvg('text', { class: 'lbl', x: 24, y: 70 }, 'Received'),
-    netSvg('text', { class: 'lbl', x: 776, y: 70, 'text-anchor': 'end' }, 'Shared')
-  ]
-  NET_ROUTES.forEach((r, k) => {
-    const v = routes[r[0]]
-    const color = 'var(' + r[2] + ')'
-    kids.push(
-      netSvg('text', { x: 24, y: ys[k] - 6, opacity: v.peers ? 1 : 0.5 }, r[1]),
-      netSvg('text', { class: 'lbl', x: 24, y: ys[k] + 14 }, v.peers ? rate(v.downBps) : 'no peers'),
-      netSvg('text', { x: 776, y: ys[k] - 6, 'text-anchor': 'end', opacity: v.peers ? 1 : 0.5 }, r[1]),
-      netSvg('text', { class: 'lbl', x: 776, y: ys[k] + 14, 'text-anchor': 'end' }, v.peers ? rate(v.upBps) : 'no peers'))
-    if (inW[k]) {
-      const d = 'M190 ' + ys[k] + ' C 270 ' + ys[k] + ', 270 ' + inY[k] + ', 340 ' + inY[k]
-      kids.push(netSvg('path', { class: 'rib', d, stroke: color, 'stroke-width': inW[k].toFixed(1) }), netSvg('path', { class: 'dash', d }))
-    }
-    if (outW[k]) {
-      const d = 'M460 ' + outY[k] + ' C 530 ' + outY[k] + ', 530 ' + ys[k] + ', 610 ' + ys[k]
-      kids.push(netSvg('path', { class: 'rib', d, stroke: color, 'stroke-width': outW[k].toFixed(1) }), netSvg('path', { class: 'dash', d }))
-    }
-  })
-  const cached = Number(st.cachedBytes) || 0
-  const maxB = Number(st.cacheMaxBytes) || 0
-  const full = maxB > 0 ? Math.min(1, cached / maxB) : (cached > 0 ? 0.45 : 0.08)
-  kids.push(
-    netSvg('rect', { x: 340, y: 210, width: 120, height: 180, rx: 18, fill: 'var(--raised)' }),
-    netSvg('rect', { x: 352, y: 222 + 156 * (1 - full), width: 96, height: 156 * full, rx: 10, fill: 'var(--brand)', opacity: 0.55 }),
-    netSvg('text', { x: 400, y: 296, 'text-anchor': 'middle', 'font-weight': 800 }, 'This relay'),
-    netSvg('text', { class: 'lbl', x: 400, y: 318, 'text-anchor': 'middle' }, size(keptBytes(st, S.entries).total) + ' kept'))
-  return netSvg('svg', { class: 'net-flow', viewBox: '0 0 800 600', role: 'img', 'aria-label': 'Network traffic flow' }, ...kids)
-}
-function createP2pStatsPanel () {
-  const peersCountEl = h('div', { class: 'p2p-v', id: 'p2pPeersCount' }, '0')
-  const peersNoteEl = h('div', { class: 'p2p-note', id: 'p2pPeersNote' })
-  const downRateEl = h('div', { class: 'p2p-v c-down', id: 'p2pDownRate' }, '0 B/s')
-  const rxTotalEl = h('div', { class: 'p2p-note', id: 'p2pRxTotal' }, '0 B total')
-  const upRateEl = h('div', { class: 'p2p-v c-up', id: 'p2pUpRate' }, '0 B/s')
-  const txTotalEl = h('div', { class: 'p2p-note', id: 'p2pTxTotal' }, '0 B total')
-
-  const kpis = h('div', { class: 'p2p-kpis' },
-    h('div', { class: 'p2p-kpi' }, h('div', { class: 'p2p-k' }, 'Peers connected'), peersCountEl, peersNoteEl),
-    h('div', { class: 'p2p-kpi' }, h('div', { class: 'p2p-k' }, 'Receiving'), downRateEl, rxTotalEl),
-    h('div', { class: 'p2p-kpi' }, h('div', { class: 'p2p-k' }, 'Sharing'), upRateEl, txTotalEl))
-
-  const downArea = netSvg('path', { class: 'area', fill: 'var(--brand-hover)' })
-  const downLine = netSvg('path', { class: 'line', stroke: 'var(--brand-hover)' })
-  const upArea = netSvg('path', { class: 'area', fill: 'var(--ok)' })
-  const upLine = netSvg('path', { class: 'line', stroke: 'var(--ok)' })
-  const sparkSvg = netSvg('svg', { class: 'p2p-spark', id: 'p2pSpark', viewBox: '0 0 320 60', preserveAspectRatio: 'none', role: 'img', 'aria-label': 'Speed line over recent minutes' },
-    netSvg('line', { class: 'grid mid', x1: 0, y1: 30, x2: 320, y2: 30 }),
-    netSvg('line', { class: 'grid', x1: 0, y1: 58, x2: 320, y2: 58 }),
-    downArea, upArea, downLine, upLine)
-  const spanEl = h('span', { id: 'p2pSpan' }, 'Live')
-  const peakEl = h('span', { id: 'p2pPeak' }, 'Peak 0 B/s')
-  const speedBlock = h('div', { class: 'p2p-block', id: 'p2pSpeed' },
-    h('div', { class: 'p2p-row-head' },
-      h('span', null, 'Speed'),
-      h('span', { class: 'p2p-legends' },
-        h('span', { class: 'p2p-leg' }, h('i', { style: 'background:var(--brand-hover)' }), 'Receiving'),
-        h('span', { class: 'p2p-leg' }, h('i', { style: 'background:var(--ok)' }), 'Sharing'))),
-    sparkSvg,
-    h('div', { class: 'p2p-foot' }, spanEl, peakEl))
-
-  const ratioEl = h('span', { class: 'p2p-ratio', id: 'p2pRatio' }, '—')
-  const sayEl = h('div', { class: 'net-say', id: 'p2pSay' })
-  const giveEl = h('i', { class: 'give' })
-  const takeEl = h('i', { class: 'take' })
-  const meterKey = h('div', { class: 'net-meter-key', id: 'p2pMeterKey' })
-  const balanceBlock = h('div', { class: 'p2p-block', id: 'p2pBalance' },
-    h('div', { class: 'p2p-row-head' }, h('span', null, 'Give and take'), ratioEl),
-    sayEl,
-    h('div', { class: 'net-meter', id: 'p2pMeter', role: 'img', 'aria-label': 'Send against receive' }, giveEl, takeEl),
-    meterKey)
-
-  const keptEl = h('span', { class: 'meta', id: 'p2pKept' })
-  const bandListEl = h('div', { class: 'p2p-band-list', id: 'p2pBandList' })
-  const bandsBlock = h('div', { class: 'p2p-bands', id: 'p2pBands' },
-    h('div', { class: 'p2p-row-head' }, h('span', null, 'Routes'), keptEl),
-    bandListEl)
-
-  const el = h('div', { class: 'p2p-panel', id: 'p2pStats', role: 'region', 'aria-label': 'P2P statistics' },
-    kpis,
-    h('div', { class: 'p2p-mid' }, speedBlock, balanceBlock),
-    bandsBlock)
-
-  return {
-    el,
-    update: (curSt, routes, totalPeers, sayText, share, rx, tx, ratio) => {
-      const down = Number(curSt.downBps) || 0
-      const up = Number(curSt.upBps) || 0
-      peersCountEl.textContent = String(totalPeers)
-      peersNoteEl.textContent = peersSummaryNote(routes, totalPeers)
-      downRateEl.textContent = rate(down)
-      rxTotalEl.textContent = size(rx) + ' total'
-      upRateEl.textContent = rate(up)
-      txTotalEl.textContent = size(tx) + ' total'
-
-      const peakBps = Math.max(0, down, up, ...p2pHist.down, ...p2pHist.up)
-      const dp = speedPaths(p2pHist.down, peakBps)
-      const upP = speedPaths(p2pHist.up, peakBps)
-      downLine.setAttribute('d', dp.line)
-      downArea.setAttribute('d', dp.area)
-      upLine.setAttribute('d', upP.line)
-      upArea.setAttribute('d', upP.area)
-      spanEl.textContent = p2pHistSpanLabel()
-      peakEl.textContent = 'Peak ' + rate(peakBps)
-
-      ratioEl.textContent = rx + tx > 0 ? ratio.toFixed(2) + 'x' : '—'
-      sayEl.textContent = sayText
-      giveEl.style.width = (share * 100).toFixed(1) + '%'
-      takeEl.style.width = ((rx + tx > 0 ? 1 - share : 0) * 100).toFixed(1) + '%'
-      meterKey.replaceChildren(
-        h('span', { class: 'c-up' }, 'Shared ' + size(tx)),
-        h('span', { class: 'c-down' }, 'Received ' + size(rx)))
-
-      const denom = Math.max(1, totalPeers)
-      bandListEl.replaceChildren(...NET_ROUTES.map(([key, label, token, shortTag]) => {
-        const v = routes[key]
-        const pct = v.peers > 0 ? Math.max(8, Math.round((v.peers / denom) * 100)) : 0
-        const rateTxt = '↓ ' + rate(v.downBps) + ' · ↑ ' + rate(v.upBps)
-        const bytesTxt = '↓ ' + size(v.rxBytes) + ' · ↑ ' + size(v.txBytes)
-        return h('div', { class: 'p2p-band' + (v.peers ? '' : ' off'), 'data-route': key },
-          h('i', { class: 'dot', style: 'background:var(' + token + ')' }),
-          h('span', { class: 'p2p-band-name' }, label, h('span', { class: 'p2p-tag' }, shortTag)),
-          h('span', { class: 'p2p-band-bar', 'aria-hidden': 'true' }, h('i', { style: 'width:' + pct + '%;background:var(' + token + ')' })),
-          h('span', { class: 'p2p-band-peers' }, plural(v.peers, 'peer', 'peers')),
-          h('span', { class: 'p2p-band-rate' }, rateTxt),
-          h('span', { class: 'p2p-band-bytes' }, bytesTxt))
-      }))
-
-      keptEl.textContent = keptText(curSt, S.entries)
-    }
-  }
-}
-function renderNetworkViz () {
-  if (placeArg === 'swarm' || placeArg === 'flow' || placeArg === 'globe') netMode = placeArg
-  const st = S.status || {}
-  const routes = normRoutes(st)
-  const totalPeers = totalPeerCount(st, routes)
-  const rx = Number(st.rxBytes) || 0
-  const tx = Number(st.txBytes) || 0
-  const share = rx + tx > 0 ? tx / (rx + tx) : 0
-  const ratio = st.reciprocity && typeof st.reciprocity.ratio === 'number' ? st.reciprocity.ratio : (rx > 0 ? tx / rx : 0)
-  const sayText = balanceCopy(rx, tx, ratio)
-  const box = $('netSection')
-  if (!box) return
-  if (!netActive || netActive.mode !== netMode || !box.firstChild) {
-    stopNetScene()
-    const peersBadge = h('span', { class: 'net-peers-badge', id: 'p2pPeersBadge', 'data-peers': '0' },
-      h('span', { class: 'state-dot', 'aria-hidden': 'true' }),
-      h('span', { id: 'p2pPeersText' }, '0 peers connected'))
-    const head = h('div', { class: 'net-head' },
-      h('div', null,
-        h('h2', { style: 'margin:0' }, 'Network'),
-        h('div', { class: 'net-sub' }, 'Connections, not locations')),
-      h('div', { class: 'net-head-right' },
-        peersBadge,
-        h('div', { class: 'seg', role: 'group', 'aria-label': 'Network view' }, NET_VIEWS.map(([id, label]) => h('button', {
-          type: 'button',
-          class: 'seg-btn',
-          'aria-pressed': String(netMode === id),
-          onclick: () => { netMode = id; renderNetworkViz() }
-        }, label)))))
-    const statsPanel = createP2pStatsPanel()
-    const sceneHost = h('div', { class: 'net-scene' })
-    const keyEl = h('div', { class: 'net-scene-key' })
-    const capEl = h('div', { class: 'net-scene-cap' })
-    let canvasCtrl = null
-    let flowSlot = null
-    if (netMode === 'flow') {
-      flowSlot = h('div', null, renderNetFlow(st))
-      sceneHost.append(flowSlot, keyEl, capEl)
-    } else {
-      canvasCtrl = mountNetCanvas(netMode, () => S.status || {})
-      sceneHost.append(canvasCtrl.el, keyEl, capEl)
-    }
-    const downSpark = netSvg('path', { stroke: 'currentColor' })
-    const upSpark = netSvg('path', { stroke: 'currentColor' })
-    const downNum = h('div', { class: 'net-big' })
-    const upNum = h('div', { class: 'net-big' })
-    const sayEl = h('div', { class: 'net-say' })
-    const giveEl = h('i', { class: 'give' })
-    const takeEl = h('i', { class: 'take' })
-    const meterKey = h('div', { class: 'net-meter-key' })
-    const routesEl = h('div')
-    const keptEl = h('div', { class: 'meta', style: 'margin-top:8px' })
-    const cards = h('div', { class: 'net-cards' },
-      h('div', { class: 'card' }, h('div', { class: 'net-nowpair' },
-        h('div', { class: 'c-down' }, h('div', { class: 'meta' }, 'Receiving'), downNum, netSvg('svg', { class: 'net-spark', viewBox: '0 0 200 34', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, downSpark)),
-        h('div', { class: 'c-up' }, h('div', { class: 'meta' }, 'Sharing'), upNum, netSvg('svg', { class: 'net-spark', viewBox: '0 0 200 34', preserveAspectRatio: 'none', 'aria-hidden': 'true' }, upSpark)))),
-      h('div', { class: 'card' }, sayEl, h('div', { class: 'net-meter', 'aria-hidden': 'true' }, giveEl, takeEl), meterKey),
-      h('div', { class: 'card' }, h('div', { class: 'meta', style: 'margin-bottom:6px;font-weight:700' }, 'Routes'), routesEl, keptEl))
-    box.replaceChildren(head, statsPanel.el, h('div', { class: 'net-grid' }, sceneHost, cards))
-    if (canvasCtrl) canvasCtrl.start()
-    netActive = {
-      mode: netMode,
-      stop: () => { if (canvasCtrl) canvasCtrl.stop() },
-      update: (curSt, curRoutes, peers, curSay, curShare, curRx, curTx, curRatio) => {
-        peersBadge.dataset.peers = String(peers)
-        $('p2pPeersText').textContent = plural(peers, 'peer', 'peers') + ' connected'
-        statsPanel.update(curSt, curRoutes, peers, curSay, curShare, curRx, curTx, curRatio)
-        if (flowSlot) flowSlot.replaceChildren(renderNetFlow(curSt))
-        if (canvasCtrl) canvasCtrl.update()
-        keyEl.replaceChildren(...NET_ROUTES.map(r => h('span', { class: curRoutes[r[0]].peers ? '' : 'meta' }, h('i', { style: 'background:var(' + r[2] + ')' }), r[1] + ' · ' + curRoutes[r[0]].peers)))
-        let cap = 'Connections, not locations'
-        if (peers === 0) cap = 'No peers now. Your library still plays from this relay.'
-        else if (netMode === 'flow') cap = 'Width is speed.'
-        capEl.textContent = cap
-        downNum.textContent = rate(curSt.downBps)
-        upNum.textContent = rate(curSt.upBps)
-        downSpark.setAttribute('d', sparkPath(netHist.down))
-        upSpark.setAttribute('d', sparkPath(netHist.up))
-        sayEl.textContent = curSay
-        giveEl.style.width = (curShare * 100).toFixed(1) + '%'
-        takeEl.style.width = ((curRx + curTx > 0 ? 1 - curShare : 0) * 100).toFixed(1) + '%'
-        meterKey.replaceChildren(h('span', { class: 'c-up' }, 'Shared ' + size(curTx)), h('span', { class: 'c-down' }, 'Received ' + size(curRx)))
-        routesEl.replaceChildren(...NET_ROUTES.map(r => {
-          const v = curRoutes[r[0]]
-          return h('div', { class: 'net-route' + (v.peers ? '' : ' off') },
-            h('i', { style: 'background:var(' + r[2] + ')' }),
-            h('span', null, r[1]),
-            h('strong', null, String(v.peers)),
-            h('span', { class: 'rate' }, v.peers ? '↓ ' + rate(v.downBps) + '  ↑ ' + rate(v.upBps) : ''))
-        }))
-        keptEl.textContent = keptText(curSt, S.entries)
-      }
-    }
-  }
-  netActive.update(st, routes, totalPeers, sayText, share, rx, tx, ratio)
-}
+const { recordNetSample, renderNetPill, renderNetworkViz, stopNetScene, netSvg } = (${createNetworkViz})({
+  $, h, getStatus: () => S.status || {}, getEntries: () => S.entries, getPlaceArg: () => placeArg,
+  plural, rate, size, keptBytes, keptText
+})
 const stat = (v, k) => h('div', { class: 'stat' }, h('div', { class: 'v' }, v), h('div', { class: 'k' }, k))
 function renderSharing () {
   renderNetworkViz()
-  const st = S.status
-  const lan = st.lan
-  const details = []
-  if (lan && lan.host) details.push(stat(lan.host, 'LAN address'))
-  if (st.privateGuard) details.push(stat(String(st.privateGuard.activeCircuits || 0), 'guard circuits'))
+  const st = S.status, lan = st.lan, signInHint = h('div', { class: 'hint' }, 'Sign in to change sharing.')
+  const details = [lan?.host ? stat(lan.host, 'LAN address') : null, st.privateGuard ? stat(String(st.privateGuard.activeCircuits || 0), 'guard circuits') : null].filter(Boolean)
   const localRows = [
     details.length ? h('div', { class: 'stats' }, ...details) : null,
     S.settings ? h('div', { style: details.length ? 'margin-top:12px' : '' }, switchRow('Find peers on this network', sval('lan'), on => saveSettings({ lan: on }), { note: envNote('lan'), fk: 'lan' })) : null
   ].filter(Boolean)
-  $('localDiscoveryHead').hidden = !localRows.length
-  $('netCard').hidden = !localRows.length
+  $('localDiscoveryHead').hidden = $('netCard').hidden = !localRows.length
   redrawKeepingFocus($('netCard'), localRows)
 
-  const rep = plugin('p2p-replicate')
-  const only = sval('replicateSources') || []
-  const copyLines = []
-  if (rep.enabled) {
-    copyLines.push(h('div', { class: 'stats' },
-      stat(String(rep.replicatedEntries || 0) + ' / ' + (rep.totalEntries || 0), 'videos copied'),
-      stat(size(rep.replicatedBytes || 0), 'of ' + size(rep.targetBytes || 0)),
-      stat(size(rep.freeDiskBytes), 'disk free')))
-    if (rep.waitingForViewers) copyLines.push(h('div', { class: 'msg' }, h('span', { class: 'tag warn' }, 'Paused while viewers watch')))
-    else if (rep.activeTitles && rep.activeTitles.length) copyLines.push(h('div', { class: 'meta', style: 'margin-top:10px' }, 'Copying ' + rep.activeTitles.map(t => t.split(' · ').slice(1).join(' · ')).join(', ')))
-    if (rep.skippedDiskFull) copyLines.push(h('div', { class: 'meta' }, plural(rep.skippedDiskFull, 'video', 'videos') + ' skipped to keep disk space free'))
-  }
+  const rep = plugin('p2p-replicate'), only = sval('replicateSources') || []
+  const copyLines = rep.enabled ? [
+    h('div', { class: 'stats' }, stat((rep.replicatedEntries || 0) + ' / ' + (rep.totalEntries || 0), 'videos copied'), stat(size(rep.replicatedBytes || 0), 'of ' + size(rep.targetBytes || 0)), stat(size(rep.freeDiskBytes), 'disk free')),
+    rep.waitingForViewers ? h('div', { class: 'msg' }, h('span', { class: 'tag warn' }, 'Paused while viewers watch'))
+      : rep.activeTitles?.length ? h('div', { class: 'meta', style: 'margin-top:10px' }, 'Copying ' + rep.activeTitles.map(t => t.split(' · ').slice(1).join(' · ')).join(', ')) : null,
+    rep.skippedDiskFull ? h('div', { class: 'meta' }, plural(rep.skippedDiskFull, 'video', 'videos') + ' skipped to keep disk space free') : null
+  ] : []
   redrawKeepingFocus($('copiesCard'), [
-    S.settings
-      ? switchRow(only.length ? 'Keep copies of ' + plural(only.length, 'followed source', 'followed sources') : 'Keep copies of everything I follow', sval('replicate'), on => saveSettings({ replicate: on, replicateSources: on ? only : [] }), { note: envNote('replicate'), fk: 'replicate' })
-      : h('div', { class: 'hint' }, 'Sign in to change sharing.'),
-    ...copyLines,
-    h('div', { class: 'hint', style: 'margin-top:8px' }, 'Disk and speed limits are in ', h('a', { href: '#settings' }, 'Settings'), '.')])
+    S.settings ? switchRow(only.length ? 'Keep copies of ' + plural(only.length, 'followed source', 'followed sources') : 'Keep copies of everything I follow', sval('replicate'), on => saveSettings({ replicate: on, replicateSources: on ? only : [] }), { note: envNote('replicate'), fk: 'replicate' }) : signInHint.cloneNode(true),
+    ...copyLines, h('div', { class: 'hint', style: 'margin-top:8px' }, 'Disk and speed limits are in ', h('a', { href: '#settings' }, 'Settings'), '.')])
 
   const mc = plugin('media-check')
   redrawKeepingFocus($('globalCard'), [
-    S.settings
-      ? switchRow('Answer searches from other nodes', sval('globalSearch'), on => saveSettings({ globalSearch: on }), { note: envNote('globalSearch'), disabled: Boolean(st.privateRouting), fk: 'globalSearch' })
-      : h('div', { class: 'hint' }, 'Sign in to change sharing.'),
-    mc.enabled && !st.privateRouting
-      ? h('div', { class: 'stats' }, stat(String(mc.mediaFiles || 0), 'files offered'), stat(String(mc.checkedFiles || 0), 'files checked'))
-      : null,
+    S.settings ? switchRow('Answer searches from other nodes', sval('globalSearch'), on => saveSettings({ globalSearch: on }), { note: envNote('globalSearch'), disabled: Boolean(st.privateRouting), fk: 'globalSearch' }) : signInHint.cloneNode(true),
+    mc.enabled && !st.privateRouting ? h('div', { class: 'stats' }, stat(String(mc.mediaFiles || 0), 'files offered'), stat(String(mc.checkedFiles || 0), 'files checked')) : null,
     st.privateRouting ? h('div', { class: 'hint' }, 'Off while private routing is on.') : null,
     h('div', { class: 'hint', style: 'margin-top:8px' }, 'Offers media this relay holds; each file is checked once.')])
 
-  const hr = plugin('hiverelay-seed')
-  const relays = sval('hiverelays') || []
-  const lines = []
+  const hr = plugin('hiverelay-seed'), relays = sval('hiverelays') || [], lines = []
   if (S.settings) lines.push(switchRow('Find HiveRelays automatically', sval('hiverelayDiscover'), on => saveSettings({ hiverelayDiscover: on }), { note: envNote('hiverelayDiscover'), fk: 'hiverelayDiscover' }))
   if (hr.enabled) {
     lines.push(h('div', { class: 'stats' },
       stat(String((hr.p2pAcceptedRelays || []).length + (hr.configuredRelays || []).filter(r => r.pubkey && !r.refused).length), 'HiveRelays seeding'),
-      stat(String(hr.httpPinnedCores || 0), 'videos pinned'),
-      stat(String(hr.bulkPeers || 0), 'relays copying from you')))
-    if (hr.servingViewers) lines.push(h('div', { class: 'msg' }, h('span', { class: 'tag ok' }, 'Serving viewers first')))
-    if (hr.bulkPaused) lines.push(h('div', { class: 'msg' }, h('span', { class: 'tag warn' }, 'Seeding paused at the upload limit')))
-  } else if (st.privateRouting) {
-    lines.push(h('div', { class: 'hint' }, 'Off while private routing is on.'))
-  }
+      stat(String(hr.httpPinnedCores || 0), 'videos pinned'), stat(String(hr.bulkPeers || 0), 'relays copying from you')),
+      hr.servingViewers ? h('div', { class: 'msg' }, h('span', { class: 'tag ok' }, 'Serving viewers first')) : null,
+      hr.bulkPaused ? h('div', { class: 'msg' }, h('span', { class: 'tag warn' }, 'Seeding paused at the upload limit')) : null)
+  } else if (st.privateRouting) lines.push(h('div', { class: 'hint' }, 'Off while private routing is on.'))
   if (relays.length) {
     const running = new Map((hr.configuredRelays || []).map(r => [r.url.replace(/^https?:[/][/]/, '').replace(/[/]+$/, ''), r]))
     const later = S.settings.restartNeeded.includes('hiverelays')
@@ -10282,11 +7841,10 @@ function renderSharing () {
   }
   redrawKeepingFocus($('hiveStatus'), lines)
   $('hiveForm').hidden = !S.settings
-
-  const origin = location.origin
   redrawKeepingFocus($('appsCard'), [
-    h('div', { class: 'setting' }, h('div', { class: 'what' }, h('span', { class: 'label' }, 'Stremio add-on'), h('span', { class: 'hint' }, 'Install this address in Stremio.')), copyBtn('Copy address', origin + '/manifest.json', 'stremio')),
-    h('div', { class: 'setting' }, h('div', { class: 'what' }, h('span', { class: 'label' }, 'M3U playlist'), h('span', { class: 'hint' }, 'For VLC, Kodi and IPTV players.')), copyBtn('Copy address', origin + '/v1/playlist.m3u', 'm3u'))])
+    ['Stremio add-on', 'Install this address in Stremio.', '/manifest.json', 'stremio'],
+    ['M3U playlist', 'For VLC, Kodi and IPTV players.', '/v1/playlist.m3u', 'm3u']
+  ].map(([lbl, hint, path, fk]) => h('div', { class: 'setting' }, h('div', { class: 'what' }, h('span', { class: 'label' }, lbl), h('span', { class: 'hint' }, hint)), copyBtn('Copy address', location.origin + path, fk))))
 }
 $('hiveForm').onsubmit = async ev => {
   ev.preventDefault()
@@ -10301,335 +7859,23 @@ $('hiveForm').onsubmit = async ev => {
   }, 'hiveMsg')
 }
 
-// ---- TVs: one dialog from the TV icon in the top bar (and #tv). It names a TV, never its network address.
-const tvList = () => (S.cast && S.cast.receivers) || []
-const ccList = () => (S.chromecast && S.chromecast.devices) || []
-const tvsOpen = () => Boolean(overlay && overlay.el === $('tvsDlg'))
-let tvsShown = ''
-let ccShown = ''
-function fmtEndsAtClock (remainSec) {
-  const d = new Date(Date.now() + Math.max(0, remainSec) * 1000)
-  return d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
-}
-// What a TV can do now, in the words of the dialog and of the Play on a TV menu.
-function tvState (tv) {
-  const s = S.cast && S.cast.session
-  if (s && s.receiverId === tv.id) return { word: 'Playing', dot: 'playing', ok: true }
-  if (tv.current === false) return { word: 'Needs an update', why: 'This TV runs an older PearTube. Update it to play here.' }
-  if (!tv.paired) return { word: 'Needs its code', why: 'Pair it first: type the code that the TV shows.' }
-  return { word: 'Ready', dot: 'ready', ok: true }
-}
-function openTvs (opener) {
-  say('tvPairMsg', '')
-  say('ccMsg', '')
-  tvsShown = ''
-  ccShown = ''
-  return openOverlay($('tvsDlg'), { opener }).then(() => { renderCast(); renderChromecast(); loadCast(); loadChromecast() })
-}
-$('tvBtn').onclick = ev => openTvs(ev.currentTarget)
-$('pairForm').onsubmit = async ev => {
-  ev.preventDefault()
-  const val = $('pairInput').value.trim()
-  await act(ev.submitter, async () => {
-    const body = /^peartube:/i.test(val) ? { uri: val } : { code: val.toUpperCase() }
-    const r = await api('/v1/cast/pair', { body })
-    $('pairInput').value = ''
-    $('tvsDlg')._dirty = false
-    say('tvPairMsg', 'Paired with ' + ((r && r.name) || 'the TV') + '.')
-    loadCast()
-  }, 'tvPairMsg')
-}
-function castControl (body) {
-  return api('/v1/cast/control', { body }).then(s => { S.cast = s; renderCast() }, err => toast(err.message))
-}
-// The remote's buttons, in the TVs dialog and in the bar at the bottom. They are drawn again with every answer from
-// the TV, so each keeps its data-fk and the focus stays on it.
-function castButtons () {
-  const state = (S.cast && S.cast.session && S.cast.session.state) || {}
-  const paused = state.paused === true || state.playing === false
-  return [
-    h('button', { class: 'btn', 'data-fk': 'cast-back', 'aria-label': 'Back 10 seconds', onclick: () => castControl({ action: 'skip', deltaMs: -10000 }) }, '-10s'),
-    h('button', { class: 'btn primary', 'data-fk': 'cast-play', onclick: () => castControl({ action: 'togglePlay' }) }, paused ? 'Play' : 'Pause'),
-    h('button', { class: 'btn', 'data-fk': 'cast-fwd', 'aria-label': 'Forward 10 seconds', onclick: () => castControl({ action: 'skip', deltaMs: 10000 }) }, '+10s'),
-    h('button', { class: 'btn', 'data-fk': 'cast-stop', onclick: e => act(e.currentTarget, async () => { S.cast = await api('/v1/cast/stop', { body: {} }); renderCast() }) }, 'Stop')
-  ]
-}
-// An empty slot in the list is left out: replaceChildren would print it as the word "null".
 function redrawKeepingFocus (box, kids) {
   const fk = box.contains(document.activeElement) ? document.activeElement.dataset.fk : ''
   box.replaceChildren(...kids.filter(k => k != null && k !== false))
   const again = fk && [...box.querySelectorAll('[data-fk]')].find(b => b.dataset.fk === fk)
   if (again) again.focus({ preventScroll: true })
 }
-function renderCastBar () {
-  const session = S.cast && S.cast.session
-  const cc = S.chromecast && S.chromecast.status
-  const bar = $('castBar')
-  if (session) {
-    bar.hidden = false
-    const state = session.state || {}
-    const title = (state.entry && state.entry.title) || state.title || 'A film'
-    redrawKeepingFocus(bar, [h('div', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'name' }, title), h('div', { class: 'meta' }, 'on ' + session.receiverName)), ...castButtons()])
-    return
-  }
-  if (cc && cc.active && cc.device) {
-    bar.hidden = false
-    const clock = cc.duration ? fmtClock(cc.currentTime || 0) + ' / ' + fmtClock(cc.duration) : fmtClock(cc.currentTime || 0)
-    redrawKeepingFocus(bar, [h('div', { class: 'grow', style: 'min-width:0' }, h('div', { class: 'name' }, cc.title || 'Casting'), h('div', { class: 'meta' }, 'on ' + (cc.device.name || cc.device.host) + ' · ' + clock)), ...ccButtons(cc)])
-    return
-  }
-  bar.hidden = true
-}
-function ccControl (body) {
-  return api('/v1/chromecast/control', { body }).then(r => { if (r && r.status) S.chromecast.status = r.status; renderChromecast(); renderCastBar() }, err => toast(err.message))
-}
-function ccButtons (st) {
-  const paused = st && st.playerState === 'PAUSED'
-  return [
-    h('button', { class: 'btn', 'data-fk': 'cc-back', 'aria-label': 'Back 10 seconds', onclick: () => ccControl({ action: 'seek', deltaSec: -10 }) }, '-10s'),
-    h('button', { class: 'btn primary', 'data-fk': 'cc-play', onclick: () => ccControl({ action: 'togglePlay' }) }, paused ? 'Play' : 'Pause'),
-    h('button', { class: 'btn', 'data-fk': 'cc-fwd', 'aria-label': 'Forward 10 seconds', onclick: () => ccControl({ action: 'seek', deltaSec: 10 }) }, '+10s'),
-    h('button', { class: 'btn', 'data-fk': 'cc-stop', onclick: e => act(e.currentTarget, async () => { await api('/v1/chromecast/stop', { body: {} }); await loadChromecast() }) }, 'Stop')
-  ]
-}
-function fmtSummaryLine (f) {
-  const parts = []
-  if (f.container) parts.push(String(f.container).toUpperCase())
-  const codecs = [f.video && f.video !== 'none' ? f.video : '', f.audio && f.audio !== 'none' ? f.audio : ''].filter(Boolean).join('+')
-  if (codecs) parts.push(codecs)
-  if (f.height) parts.push(f.height + 'p')
-  if (f.protocol) parts.push(f.protocol)
-  return parts.join(' · ') || 'unknown format'
-}
-function renderChromecast () {
-  const st = S.chromecast && S.chromecast.status
-  const active = Boolean(st && st.active && st.device)
-  const p2pSession = S.cast && S.cast.session
-  if (!p2pSession) {
-    $('tvDot').hidden = !active
-    const label = active ? 'TVs: casting to ' + (st.device.name || st.device.host) : 'TVs'
-    $('tvBtn').setAttribute('aria-label', label)
-    $('tvBtn').title = label
-  }
-  if (!tvsOpen()) return
-  $('ccNow').hidden = !active
-  if (active) {
-    const pct = st.duration > 0 ? Math.max(0, Math.min(100, ((st.currentTime || 0) / st.duration) * 100)) : 0
-    const clock = st.duration ? fmtClock(st.currentTime || 0) + ' / ' + fmtClock(st.duration) : fmtClock(st.currentTime || 0)
-    const pName = (st.device.profile && st.device.profile.name) || st.device.model || 'Chromecast'
-    redrawKeepingFocus($('ccNow'), [
-      h('div', { class: 'label' }, 'Casting on ' + (st.device.name || st.device.host), h('span', { class: 'cc-badge' }, pName)),
-      h('strong', null, st.title || 'PearTube Stream'),
-      h('div', { class: 'meta' }, (st.playerState || 'PLAYING') + ' · ' + clock),
-      st.duration > 0 ? h('div', { class: 'cc-bar' }, h('i', { style: 'width:' + pct.toFixed(1) + '%' })) : null,
-      h('div', { class: 'row', style: 'margin-top:10px' }, ccButtons(st))
-    ])
-  } else $('ccNow').replaceChildren()
 
-  const fc = S.chromecast && S.chromecast.failClosed
-  const showErr = fc || (st && st.error ? { error: st.error, formats: st.formats || [], deviceName: st.device ? st.device.name : '' } : null)
-  $('ccErr').hidden = !showErr
-  if (showErr) {
-    const title = showErr.deviceName ? (showErr.deviceName + ': ' + showErr.error) : showErr.error
-    const kids = [h('strong', null, title)]
-    if (showErr.profile && showErr.profile.name) kids.push(h('span', { class: 'cc-badge' }, showErr.profile.name))
-    if (showErr.formats && showErr.formats.length) {
-      kids.push(h('div', { class: 'meta', style: 'margin-top:4px' }, 'Available formats on this source:'))
-      kids.push(h('ul', null, showErr.formats.slice(0, 8).map(f => h('li', null, fmtSummaryLine(f)))))
-    }
-    $('ccErr').replaceChildren(...kids)
-  } else $('ccErr').replaceChildren()
+const tvsOpen = () => Boolean(overlay && overlay.el === $('tvsDlg'))
+const {
+  tvList, ccList, fmtEndsAtClock, tvState, openTvs, wireCastControls,
+  renderCastBar, renderChromecast, renderCast
+} = (${createCastRemote})({
+  $, h, api, act, toast, say, fmtClock: s => fmtClock(s), netSvg, openOverlay, armDelete,
+  loadCast, loadChromecast, getState: () => S, isTvsOpen: tvsOpen, redrawKeepingFocus
+})
+wireCastControls()
 
-  const devs = ccList()
-  const sig = JSON.stringify([active && st.device ? st.device.id : '', devs.map(d => [d.id, d.name, d.model, d.profile && d.profile.id])])
-  if (sig === ccShown) return
-  ccShown = sig
-  redrawKeepingFocus($('ccDevices'), devs.length ? devs.map(dev => {
-    const isPlaying = active && st.device && st.device.id === dev.id
-    const pName = (dev.profile && dev.profile.name) || 'Chromecast'
-    return h('div', { class: 'tv-row' },
-      h('span', { class: 'tv-state ' + (isPlaying ? 'playing' : 'ready'), 'aria-hidden': 'true' }),
-      h('div', { class: 'text' },
-        h('strong', null, dev.name || dev.host, h('span', { class: 'cc-badge' }, pName)),
-        h('small', null, (dev.model || 'Chromecast') + ' · ' + dev.host)))
-  }) : [h('p', { class: 'empty' }, 'No Chromecasts discovered yet. Click Scan TVs or add an IP.')])
-}
-$('ccDiscoverBtn').onclick = ev => act(ev.currentTarget, async () => {
-  say('ccMsg', 'Scanning LAN for Chromecasts…')
-  const r = await api('/v1/chromecast/discover', { body: {} })
-  S.chromecast.devices = (r && r.devices) || []
-  ccShown = ''
-  renderChromecast()
-  say('ccMsg', S.chromecast.devices.length ? ('Found ' + S.chromecast.devices.length + ' Chromecast(s).') : 'No Chromecasts answered on this LAN.')
-}, 'ccMsg')
-$('ccHostForm').onsubmit = async ev => {
-  ev.preventDefault()
-  const host = $('ccHostInput').value.trim()
-  await act(ev.submitter, async () => {
-    const r = await api('/v1/chromecast/discover', { body: { host } })
-    S.chromecast.devices = (r && r.devices) || []
-    $('ccHostInput').value = ''
-    ccShown = ''
-    renderChromecast()
-    say('ccMsg', 'Added Chromecast at ' + host + '.')
-  }, 'ccMsg')
-}
-const CAST_SVG_PATHS = {
-  rew: 'M12 5a7 7 0 1 1-6.7 9M12 5L9 2M12 5l-3 3',
-  fwd: 'M12 5a7 7 0 1 0 6.7 9M12 5l3-3M12 5l3 3',
-  play: 'M8 5.5v13l11-6.5z',
-  pause: 'M7 5h3.5v14H7zM13.5 5H17v14h-3.5z',
-  stop: 'M6 6h12v12H6z',
-  audio: 'M11 5L6 9H3v6h3l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12',
-  subs: 'M4 6h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1zM7 13h4M13 13h4M7 10h2M11 10h6'
-}
-function castSvg (name, filled = false) {
-  const ns = 'http://www.w3.org/2000/svg'
-  const s = document.createElementNS(ns, 'svg')
-  s.setAttribute('viewBox', '0 0 24 24')
-  s.setAttribute('aria-hidden', 'true')
-  const p = document.createElementNS(ns, 'path')
-  p.setAttribute('d', CAST_SVG_PATHS[name] || '')
-  if (filled) {
-    p.setAttribute('fill', 'currentColor')
-    p.setAttribute('stroke', 'none')
-  } else {
-    p.setAttribute('fill', 'none')
-    p.setAttribute('stroke', 'currentColor')
-    p.setAttribute('stroke-width', '1.65')
-    p.setAttribute('stroke-linecap', 'round')
-    p.setAttribute('stroke-linejoin', 'round')
-  }
-  s.appendChild(p)
-  return s
-}
-function castTrackShort (t, idx) {
-  if (!t) return 'Off'
-  if (t.language) return t.language.slice(0, 10)
-  if (t.title) return t.title.slice(0, 10)
-  return 'Track ' + (idx + 1)
-}
-function cycleCastAudio (state, audioTracks) {
-  if (!audioTracks.length) return
-  const curIdx = audioTracks.findIndex(t => t.stream === state.audio)
-  const next = audioTracks[(curIdx + 1) % audioTracks.length]
-  castControl({ action: 'selectAudio', stream: next.stream })
-}
-function cycleCastSub (state, subTracks) {
-  if (!subTracks.length) return
-  const curIdx = subTracks.findIndex(t => t.stream === state.subtitle)
-  if (curIdx === -1) castControl({ action: 'selectSubtitle', stream: subTracks[0].stream })
-  else if (curIdx + 1 < subTracks.length) castControl({ action: 'selectSubtitle', stream: subTracks[curIdx + 1].stream })
-  else castControl({ action: 'selectSubtitle', stream: -1 })
-}
-function castStatusBadge (state) {
-  if (state.buffering) return 'Buffering'
-  if (state.playing) return 'Playing on TV'
-  return 'Paused on TV'
-}
-function renderCast () {
-  const c = S.cast
-  const session = c && c.session
-  const label = session ? 'TVs: playing on ' + session.receiverName : 'TVs'
-  $('tvDot').hidden = !session
-  $('tvBtn').setAttribute('aria-label', label)
-  $('tvBtn').title = label
-  renderCastBar()
-  if (!tvsOpen()) return
-  $('castNow').hidden = !session
-  if (session) {
-    const state = session.state || {}
-    const paused = state.paused === true || state.playing === false
-    const posSec = Math.max(0, (Number(state.positionMs) || 0) / 1000)
-    const durSec = Math.max(0, (Number(state.durationMs) || 0) / 1000)
-    const title = (state.entry && state.entry.title) || state.title || 'A film'
-    const stopBtn = h('button', {
-      class: 'cast-stop-ic',
-      'data-fk': 'cast-stop',
-      'aria-label': 'Stop TV playback',
-      title: 'Stop',
-      onclick: e => act(e.currentTarget, async () => { S.cast = await api('/v1/cast/stop', { body: {} }); renderCast() })
-    }, castSvg('stop', true))
-    const kids = [
-      h('div', { class: 'cast-head' },
-        h('div', { class: 'cast-head-meta' },
-          h('span', { class: paused ? 'cast-dot paused' : 'cast-dot', 'aria-hidden': 'true' }),
-          h('span', { class: 'cast-where' }, (session.receiverName || 'TV') + ' · ' + castStatusBadge(state))),
-        stopBtn),
-      h('div', { class: 'cast-now-title' }, title)
-    ]
-    if (durSec > 0) {
-      const remainSec = Math.max(0, durSec - posSec)
-      const scrub = h('input', {
-        type: 'range',
-        min: '0',
-        max: String(Math.round(durSec)),
-        value: String(Math.min(Math.round(durSec), Math.round(posSec))),
-        'data-fk': 'cast-seek',
-        'aria-label': 'TV playback position',
-        onchange: ev => castControl({ action: 'seek', positionMs: Math.round(Number(ev.currentTarget.value) * 1000) })
-      })
-      kids.push(h('div', { class: 'cast-scrub' },
-        scrub,
-        h('div', { class: 'cast-times' },
-          h('span', null, fmtClock(posSec)),
-          h('strong', null, 'Ends at ' + fmtEndsAtClock(remainSec)),
-          h('span', null, fmtClock(durSec)))))
-    } else if (posSec > 0) {
-      kids.push(h('div', { class: 'meta' }, fmtClock(posSec)))
-    }
-    const tracks = Array.isArray(state.tracks) ? state.tracks : []
-    const audioTracks = tracks.filter(t => t.kind === 'audio')
-    const subTracks = tracks.filter(t => t.kind === 'subtitle')
-    const curAudioIdx = audioTracks.findIndex(t => t.stream === state.audio)
-    const curSubIdx = subTracks.findIndex(t => t.stream === state.subtitle)
-    const audioBtn = audioTracks.length
-      ? h('button', {
-        class: 'cast-ic',
-        'data-fk': 'cast-audio',
-        'aria-label': 'Switch audio track',
-        onclick: () => cycleCastAudio(state, audioTracks)
-      }, castSvg('audio'), h('span', null, curAudioIdx >= 0 ? castTrackShort(audioTracks[curAudioIdx], curAudioIdx) : 'Audio'))
-      : h('span', { style: 'min-width:44px', 'aria-hidden': 'true' })
-    const subBtn = subTracks.length
-      ? h('button', {
-        class: 'cast-ic',
-        'data-fk': 'cast-sub',
-        'aria-label': 'Switch subtitles',
-        onclick: () => cycleCastSub(state, subTracks)
-      }, castSvg('subs'), h('span', null, curSubIdx >= 0 ? castTrackShort(subTracks[curSubIdx], curSubIdx) : 'Off'))
-      : h('span', { style: 'min-width:44px', 'aria-hidden': 'true' })
-    kids.push(h('div', { class: 'cast-transport' },
-      audioBtn,
-      h('button', { class: 'cast-ic', 'data-fk': 'cast-back', 'aria-label': 'Back 15 seconds', onclick: () => castControl({ action: 'skip', deltaMs: -15000 }) }, castSvg('rew'), h('span', null, '15s')),
-      h('button', { class: 'cast-play-disc', 'data-fk': 'cast-play', 'aria-label': paused ? 'Play' : 'Pause', onclick: () => castControl({ action: 'togglePlay' }) }, castSvg(paused ? 'play' : 'pause', true)),
-      h('button', { class: 'cast-ic', 'data-fk': 'cast-fwd', 'aria-label': 'Forward 15 seconds', onclick: () => castControl({ action: 'skip', deltaMs: 15000 }) }, castSvg('fwd'), h('span', null, '15s')),
-      subBtn))
-    redrawKeepingFocus($('castNow'), kids)
-  } else $('castNow').replaceChildren()
-  // The list is drawn again only when a TV or its state changes, so a Forget that waits for its second press stays.
-  const tvs = tvList()
-  const sig = JSON.stringify([Boolean(c), tvs.map(tv => [tv.id, tv.name, tvState(tv).word])])
-  if (sig === tvsShown) return
-  tvsShown = sig
-  $('pairForm').hidden = !c
-  redrawKeepingFocus($('tvs'), tvs.length ? tvs.map(tvRow) : [h('p', { class: 'empty' }, c ? 'No TVs yet.' : 'TVs are not available on this relay.')])
-}
-function tvRow (tv) {
-  const st = tvState(tv)
-  const ask = h('small', { class: 'del-ask', role: 'status', hidden: true }, 'Pairing again needs its code.')
-  const b = h('button', { class: 'btn quiet', 'data-fk': 'forget-' + tv.id })
-  armDelete(b, () => { b.textContent = 'Forget' }, ask, async () => {
-    await api('/v1/cast/receivers/' + encodeURIComponent(tv.id), { method: 'DELETE' })
-    await loadCast()
-  })
-  return h('div', { class: 'tv-row' },
-    h('span', { class: 'tv-state' + (st.dot ? ' ' + st.dot : ''), 'aria-hidden': 'true' }),
-    h('div', { class: 'text' }, h('strong', null, tv.name || 'TV'), h('small', null, st.word), ask),
-    b)
-}
-
-// ---- Settings
 const GROUPS = [
   { title: 'Network', hint: 'How this relay is reached and who it talks to.', items: [
     { key: 'lan', label: 'Find peers on this network', hint: 'mDNS discovery on the LAN; needs both on the same Wi-Fi.' },
@@ -10648,7 +7894,6 @@ const GROUPS = [
     { key: 'acquireConcurrency', label: 'Concurrent downloads', hint: 'Each page download runs a ubit process; higher costs CPU.', ph: '4' },
     { key: 'cinemetaUrl', label: 'Title lookup service', hint: 'Matches titles to IMDb ids; supplies posters and backdrops.', ph: 'https://v3-cinemeta.strem.io' },
     { key: 'feeds', label: 'Mirrored catalogs (feeds)', hint: 'JSON list of titles and sources; another relay’s /v1/entries works.', ph: 'https://example.org/catalog.json' },
-    // Only on relays with videos in the old format (or with the switch already on), like the Storage card.
     { key: 'rechunk', label: 'Convert old-format videos at every start', hint: 'Moves videos from the old shared storage into their own files.', when: () => plugin('blob-rechunk').running || plugin('blob-rechunk').remaining > 0 || sval('rechunk') }
   ] },
   { title: 'Sharing', hint: 'What it keeps for others.', items: [
@@ -10702,7 +7947,6 @@ async function saveSettings (patch, card = null) {
   return r
 }
 
-// Reopens the node, jobs, plugins and cast stack in the relay's process; the page stays connected.
 async function restartRelay () {
   toast('Restarting…')
   try {
@@ -10720,82 +7964,40 @@ function settingRow (item, draft) {
   const s = setting(item.key)
   if (!s) return null
   const id = 'set-' + item.key
-  const changed = el => {
-    const card = el.closest('.card')
-    dirtyCards.add(card.dataset.group)
-    const save = card.querySelector('.save')
-    save.disabled = false
-    save.removeAttribute('title')
-  }
+  const changed = el => { const card = el.closest('.card'); dirtyCards.add(card.dataset.group); const save = card.querySelector('.save'); save.disabled = false; save.removeAttribute('title') }
   const tags = [h('span', { class: 'tag ok' }, s.live ? 'Applies on save' : 'Applies on save, reconnects peers')]
-  // A pending "Use PEARTUBE_…" is undone by any later edit of the same setting: the newest edit is what Save sends.
   let cancelReset = () => {}
   if (s.source === 'env') tags.push(h('span', { class: 'tag' }, 'From ' + s.env))
   else if (s.envSet) {
     tags.push(h('span', { class: 'tag' }, 'Overrides ' + s.env))
-    const reset = h('button', { class: 'btn quiet' }, 'Use ' + s.env)
-    const pending = h('span', { class: 'tag warn' }, 'Uses ' + s.env + ' after saving')
-    reset.onclick = () => {
-      draft.set(item.key, null)
-      reset.replaceWith(pending)
-      changed(what)
-    }
-    cancelReset = () => {
-      if (draft.get(item.key) !== null) return
-      draft.delete(item.key)
-      pending.replaceWith(reset)
-    }
+    const reset = h('button', { class: 'btn quiet' }, 'Use ' + s.env), pending = h('span', { class: 'tag warn' }, 'Uses ' + s.env + ' after saving')
+    reset.onclick = () => { draft.set(item.key, null); reset.replaceWith(pending); changed(what) }
+    cancelReset = () => { if (draft.get(item.key) === null) { draft.delete(item.key); pending.replaceWith(reset) } }
     tags.push(reset)
   }
   if (item.key === 'privateGuard' && S.status.privateGuard) tags.push(h('span', { class: 'tag ok' }, 'Guarding on port ' + S.status.privateGuard.port))
   const what = h('div', { class: 'what' }, h('label', { for: id }, item.label), item.hint ? h('div', { class: 'hint' }, item.hint) : null, h('div', { class: 'row' }, tags))
   if (s.type === 'bool') {
-    const input = h('input', { id, type: 'checkbox', role: 'switch', checked: Boolean(s.value) })
-    input.onchange = () => {
-      cancelReset()
-      if (input.checked === Boolean(s.value)) draft.delete(item.key)
-      else draft.set(item.key, input.checked)
-      changed(input)
-    }
+    const input = h('input', { id, type: 'checkbox', role: 'switch', checked: Boolean(s.value), onchange: () => { cancelReset(); if (input.checked === Boolean(s.value)) draft.delete(item.key); else draft.set(item.key, input.checked); changed(input) } })
     return h('div', { class: 'setting' }, what, h('div', { class: 'control narrow' }, h('label', { class: 'switch' }, input)))
   }
   if (s.type === 'keys' || s.type === 'hosts' || s.type === 'urls') {
-    const shown = v => s.type === 'urls' ? v.label : v
-    const kept = v => s.type === 'urls' ? v.ref : v
+    const isUrls = s.type === 'urls'
     let working = [...(s.value || [])]
     const entries = h('div')
-    const draw = () => entries.replaceChildren(...working.map(v => h('div', { class: 'entry' }, h('span', null, shown(v)),
+    const draw = () => entries.replaceChildren(...working.map(v => h('div', { class: 'entry' }, h('span', null, isUrls ? v.label : v),
       h('button', { class: 'btn quiet', onclick: e => { working = working.filter(x => x !== v); edited(e.currentTarget) } }, 'Remove'))))
-    const edited = el => {
-      cancelReset()
-      draft.set(item.key, working.map(kept))
-      changed(el)
-      draw()
-    }
+    const edited = el => { cancelReset(); draft.set(item.key, working.map(v => isUrls ? v.ref : v)); changed(el); draw() }
     draw()
-    const input = h('input', { id, type: s.type === 'urls' ? 'url' : 'text', spellcheck: 'false', placeholder: item.ph })
-    const add = h('button', { class: 'btn' }, 'Add')
-    add.onclick = () => {
-      const v = input.value.trim()
-      if (!v) return
-      working.push(s.type === 'urls' ? { ref: v, label: v } : v)
-      input.value = ''
-      edited(add)
-    }
-    // Enter adds the entry and saves the card, since a card is a form and Enter in it saves.
+    const input = h('input', { id, type: isUrls ? 'url' : 'text', spellcheck: 'false', placeholder: item.ph })
+    const add = h('button', { class: 'btn', onclick: () => { const v = input.value.trim(); if (!v) return; working.push(isUrls ? { ref: v, label: v } : v); input.value = ''; edited(add) } }, 'Add')
     input.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); add.click(); input.closest('form')?.requestSubmit() } }
-    return h('div', { class: 'setting' }, what, h('div', { class: 'control listedit' }, entries,
-      h('div', { class: 'row' }, h('span', { class: 'grow' }, input), add)))
+    return h('div', { class: 'setting' }, what, h('div', { class: 'control listedit' }, entries, h('div', { class: 'row' }, h('span', { class: 'grow' }, input), add)))
   }
   const detected = item.key === 'lanHost' && S.status.lan ? S.status.lan.host : ''
-  const input = h('input', { id, type: INPUT_TYPE[s.type] || 'text', placeholder: detected || item.ph, spellcheck: 'false', value: s.type === 'secret' ? '' : String(s.value ?? '') })
+  const input = h('input', { id, type: INPUT_TYPE[s.type] || 'text', placeholder: s.type === 'secret' && s.set ? 'Saved. Type to replace.' : (detected || item.ph), spellcheck: 'false', value: s.type === 'secret' ? '' : String(s.value ?? ''), oninput: () => { cancelReset(); changed(input) } })
   if (s.type === 'port' || s.type === 'number') { input.min = '0'; input.step = 'any'; input.inputMode = 'numeric' }
-  if (s.type === 'secret' && s.set) input.placeholder = 'Saved. Type to replace.'
   input.dataset.key = item.key
-  input.oninput = () => {
-    cancelReset()
-    changed(input)
-  }
   return h('div', { class: 'setting' }, what, h('div', { class: 'control' }, input))
 }
 
@@ -10805,7 +8007,6 @@ function readField (input) {
   return input.value.trim()
 }
 
-// A card is a form: Enter in any of its fields saves it, as Save changes does.
 function settingsCard (g) {
   const draft = new Map()
   const card = h('form', { class: 'card', novalidate: true }, h('h3', null, g.title), g.hint ? h('div', { class: 'hint', style: 'margin:-2px 0 6px' }, g.hint) : null, g.items.filter(item => !item.when || item.when()).map(item => settingRow(item, draft)))
@@ -10854,42 +8055,29 @@ function metaSourceLabel (src) {
 }
 
 function fillMetaCard (box) {
-  const st = S.status || {}
-  const ms = S.metaSources
-  const pm = ms && ms.peerMesh
-  const peers = Number(pm && (pm.peers ?? pm.connectedPeers)) || 0
-  const peerHits = Number(pm && (pm.peerHits ?? pm.hits)) || 0
-  const priv = Boolean(st.privateRouting)
-  const p2pOnly = Boolean(setting('p2pOnlyMetadata') ? sval('p2pOnlyMetadata') : (ms && ms.p2pOnlyMetadata))
-  const seedFull = Boolean(setting('seedFullMetadata') ? sval('seedFullMetadata') : (ms && ms.seedFullMetadata))
-  const autoMirror = Boolean(sval('autoMirrorMetadata'))
-  const list = (ms && ms.sources) || []
-  const p2pNote = envNote('p2pOnlyMetadata') || (priv ? 'Independent of private routing; enable to block clearnet metadata and IntroDB lookups' : '')
-  let mirrorNote = envNote('autoMirrorMetadata')
-  if (priv) mirrorNote = 'Off with private routing'
-  else if (p2pOnly) mirrorNote = 'Off in P2P-only mode'
-  const rows = [
+  const st = S.status || {}, ms = S.metaSources, pm = ms?.peerMesh, priv = Boolean(st.privateRouting)
+  const peers = Number(pm && (pm.peers ?? pm.connectedPeers)) || 0, peerHits = Number(pm && (pm.peerHits ?? pm.hits)) || 0
+  const p2pOnly = Boolean(setting('p2pOnlyMetadata') ? sval('p2pOnlyMetadata') : ms?.p2pOnlyMetadata)
+  const seedFull = Boolean(setting('seedFullMetadata') ? sval('seedFullMetadata') : ms?.seedFullMetadata)
+  const list = ms?.sources || []
+  const metaToggle = (lbl, key, val, reload, opts) => h('div', { style: 'margin-top:8px' }, switchRow(lbl, val, on => saveSettings({ [key]: on }).then(() => {
+    if (reload) { if (S.metaSources) S.metaSources[key] = on; return loadMetaSources(true) }
+  }).catch(err => { renderMetaCard(); throw err }), { ...opts, fk: key }))
+  redrawKeepingFocus(box, [
     h('div', { class: 'meta wrap', style: 'margin:8px 0 10px' }, 'Peer metadata mesh: ' + peers + ' connected peers · ' + peerHits + ' peer hits'),
-    h('div', { style: 'margin-top:8px' }, switchRow('P2P-only metadata', p2pOnly, on => saveSettings({ p2pOnlyMetadata: on }).then(() => { if (S.metaSources) S.metaSources.p2pOnlyMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { note: p2pNote, fk: 'p2pOnlyMetadata' })),
-    h('div', { style: 'margin-top:8px' }, switchRow('Seed full metadata catalog', seedFull, on => saveSettings({ seedFullMetadata: on }).then(() => { if (S.metaSources) S.metaSources.seedFullMetadata = on; return loadMetaSources(true) }).catch(err => { renderMetaCard(); throw err }), { note: envNote('seedFullMetadata'), fk: 'seedFullMetadata' })),
-    h('div', { style: 'margin-top:8px' }, switchRow('Auto-mirror library metadata', autoMirror, on => saveSettings({ autoMirrorMetadata: on }).catch(err => { renderMetaCard(); throw err }), { disabled: priv || p2pOnly, note: mirrorNote, fk: 'autoMirrorMetadata' })),
+    metaToggle('P2P-only metadata', 'p2pOnlyMetadata', p2pOnly, true, { note: envNote('p2pOnlyMetadata') || (priv ? 'Independent of private routing; enable to block clearnet metadata and IntroDB lookups' : '') }),
+    metaToggle('Seed full metadata catalog', 'seedFullMetadata', seedFull, true, { note: envNote('seedFullMetadata') }),
+    metaToggle('Auto-mirror library metadata', 'autoMirrorMetadata', Boolean(sval('autoMirrorMetadata')), false, { disabled: priv || p2pOnly, note: priv ? 'Off with private routing' : p2pOnly ? 'Off in P2P-only mode' : envNote('autoMirrorMetadata') }),
     list.length
       ? h('div', { class: 'listedit', style: 'margin-top:12px' }, list.map(src => h('div', { class: 'entry' },
         h('span', null, metaSourceLabel(src), src.writable ? [' ', h('span', { class: 'tag ok' }, 'Yours')] : null),
-        h('button', {
-          class: 'btn quiet',
-          'data-fk': 'meta-rm-' + src.key,
-          onclick: e => act(e.currentTarget, async () => {
-            const r = await api('/v1/meta/sources/' + encodeURIComponent(src.key), { method: 'DELETE' })
-            S.metaSources = { ...(S.metaSources || {}), ...r, sources: r.sources || [] }
-            renderMetaCard()
-            toast('Removed metadata channel')
-            refresh()
-          })
-        }, 'Remove'))))
+        h('button', { class: 'btn quiet', 'data-fk': 'meta-rm-' + src.key, onclick: e => act(e.currentTarget, async () => {
+          const r = await api('/v1/meta/sources/' + encodeURIComponent(src.key), { method: 'DELETE' })
+          S.metaSources = { ...(S.metaSources || {}), ...r, sources: r.sources || [] }
+          renderMetaCard(); toast('Removed metadata channel'); refresh()
+        }) }, 'Remove'))))
       : h('div', { class: 'hint', style: 'margin-top:10px' }, ms ? 'No metadata channels yet. Add a link or use connected peers.' : 'Loading metadata sources…')
-  ]
-  redrawKeepingFocus(box, rows)
+  ])
 }
 
 function renderMetaCard () {
@@ -10927,300 +8115,19 @@ function metaSettingsCard () {
     addMsg)
 }
 
-// ==== External Streaming Providers, Indexers & Unified Play Cascade ====
-let extCfg = null
-let extCfgLoaded = false
-let extCfgPromise = null
-const DEBRID_LABELS = {
-  realdebrid: 'Real-Debrid',
-  torbox: 'TorBox',
-  alldebrid: 'AllDebrid',
-  premiumize: 'Premiumize',
-  debridlink: 'Debrid-Link',
-  torrin: 'Torrin'
-}
-const INDEXER_LABELS = {
-  stremio: 'Stremio addon (Torrentio / Comet / AIOStreams)',
-  torznab: 'Torznab (Prowlarr / Jackett)',
-  newznab: 'Newznab (Usenet indexer)',
-  zilean: 'Zilean',
-  nyaa: 'Nyaa'
-}
+const {
+  getExtCfg, setExtCfg, runAction, loadExternalConfig, playExternalTitle,
+  openExternalSources, searchExternalCatalog, paintExternalSettings,
+  externalSettingsCard, wireExternalButtons
+} = (${createExternalStreaming})({
+  $, h, api, act, toast, say, infoItem, size, plural, fold, openOverlay, closeOverlay,
+  primeAudioGesture, clearVideoQueue, updateVideoQueueControls, prewarmNextVideo,
+  setVideoQueue: (list, idx, shuf, label) => { videoQueue = list; videoQueueIdx = idx; videoQueueShuffle = shuf; videoQueueLabel = label },
+  enqueueVideo, startCatalogSeriesQueue, openPlayer, play, playRelayEntry,
+  publicFileId, isEpisodeWatched, shuffleForSession, catalogRanked, rememberEntrySource,
+  refresh, getState: () => S, isNeedsToken: () => needsToken, getTab: () => tab, getPlayerEntry: () => playerEntry
+})
 
-function normalizePlayReply (r) {
-  const isPeartube = Boolean(r && (r.mode === 'peartube' || r.kind === 'peartube') && r.entry)
-  const token = (r && (r.token || r.streamToken)) || ''
-  let canSave = false
-  if (r && typeof r.canSaveToPearTube === 'boolean') canSave = r.canSaveToPearTube
-  else if (r && typeof r.canSave === 'boolean') canSave = r.canSave
-  return { isPeartube, token, canSave }
-}
-
-async function loadExternalConfig () {
-  if (!S.settings || needsToken || S.status.settingsOpen === false) return extCfg
-  if (extCfgPromise) return extCfgPromise
-  extCfgPromise = api('/v1/external/config').then(cfg => {
-    extCfg = cfg
-    extCfgLoaded = true
-    const card = $('externalSettingsCard')
-    if (card && !card.contains(document.activeElement)) paintExternalSettings()
-    return extCfg
-  }).catch(err => {
-    void err
-    return extCfg
-  }).finally(() => {
-    extCfgPromise = null
-  })
-  return extCfgPromise
-}
-
-async function ensureExternalConfig () {
-  if (extCfgLoaded || needsToken || S.status.settingsOpen === false) return extCfg
-  if (!S.settings) {
-    try { S.settings = await api('/v1/settings') } catch (err) { void err; return extCfg }
-  }
-  return loadExternalConfig()
-}
-
-async function playExternalTitle (item, btn, fromQueue = false) {
-  if (!fromQueue) primeAudioGesture()
-  const run = async () => {
-    if (!fromQueue) {
-      clearVideoQueue()
-      const isMovie = (item.type === 'movie') || (!item.type && item.season == null && item.episode == null)
-      if (!isMovie && Array.isArray(item.related) && item.related.length) {
-        const nextItems = []
-        const seen = new Set([item.id || item.imdbId || item.title])
-        for (const rel of item.related) {
-          if (!rel) continue
-          const rk = rel.id || rel.imdbId || rel.title
-          if (!rk || seen.has(rk)) continue
-          seen.add(rk)
-          if (isEpisodeWatched(rel)) continue
-          nextItems.push({ kind: 'external', item: rel, title: rel.title || rel.id || 'Next video', sub: rel.sub || 'Related', id: rel.id || rk })
-          if (nextItems.length >= 25) break
-        }
-        if (nextItems.length) {
-          const curItem = { kind: 'external', item, title: item.title || item.id || 'Video', sub: item.sub || '', id: item.id || '' }
-          videoQueue = [curItem, ...nextItems]
-          videoQueueIdx = 0
-          videoQueueShuffle = false
-          videoQueueLabel = item.feedTitle || item.title || 'Up next'
-          updateVideoQueueControls()
-          prewarmNextVideo()
-        }
-      }
-    }
-    toast('Finding best stream…')
-    const r = await api('/v1/external/play', {
-      body: {
-        id: item.id,
-        imdbId: item.imdbId,
-        type: item.type || 'movie',
-        title: item.title,
-        year: item.year || null,
-        season: item.season ?? null,
-        episode: item.episode ?? null
-      }
-    })
-    const norm = normalizePlayReply(r)
-    if (norm.isPeartube) {
-      openPlayer(r.entry, 0)
-      return
-    }
-    const extEntry = {
-      key: 'ext:' + norm.token,
-      id: item.id || ('imdb:' + (item.imdbId || '')),
-      title: item.title + (r.provider ? ' · ' + r.provider : ''),
-      streamUrl: r.streamUrl,
-      externalToken: norm.token,
-      canSaveToPearTube: norm.canSave,
-      homeRelayConfigured: Boolean(r.homeRelayConfigured),
-      year: item.year || null,
-      season: item.season ?? null,
-      episode: item.episode ?? null
-    }
-    openPlayer(extEntry, 0)
-  }
-  if (btn) return act(btn, run)
-  return run().catch(err => toast(err.message))
-}
-
-async function saveExternalStream (payload, btn) {
-  const run = async () => {
-    const r = await api('/v1/external/save', { body: payload })
-    toast(r.target === 'relay' ? 'Queued on Home Relay: ' + r.title : 'Saving to PearTube: ' + r.title)
-    refresh()
-  }
-  if (btn) return act(btn, run)
-  return run().catch(err => toast(err.message))
-}
-
-function collectPearTubeSourceRows (r) {
-  const seen = new Set()
-  const out = []
-  const rawList = Array.isArray(r.peartubeHits) && r.peartubeHits.length
-    ? r.peartubeHits
-    : [
-        ...((r.peartube && r.peartube.library) || []).map(e => ({ ...e, sourceKind: 'peartube-library' })),
-        ...((r.peartube && r.peartube.global) || []).map(e => ({ ...e, sourceKind: 'peartube-global' }))
-      ]
-  for (const e of rawList) {
-    const isGlobal = e.sourceKind === 'peartube-global' || (!e.streamUrl && Boolean(e.magnetUrl))
-    const k = (isGlobal ? 'g:' : 'l:') + (e.key || e.id || e.magnetUrl || '')
-    if (seen.has(k)) continue
-    seen.add(k)
-    out.push({ entry: e, isGlobal })
-  }
-  return out
-}
-
-function externalCandidateRow (c, meta, homeRelayConfigured, msgId, onPlayResolve) {
-  let kindLabel = 'Magnet'
-  if (c.cached) kindLabel = 'Cached'
-  else if (c.kind === 'nzb') kindLabel = 'Usenet'
-  else if (c.sourceKind === 'p2p-magnet') kindLabel = 'P2P Magnet'
-  const metaBits = [
-    kindLabel,
-    ...(c.badges || []),
-    size(c.sizeBytes),
-    c.seeders ? c.seeders + ' peers' : '',
-    c.relays ? plural(c.relays, 'relay', 'relays') : '',
-    (c.indexers || []).join(', ')
-  ].filter(Boolean)
-  const itemTitle = meta.title || c.title || 'Stream'
-  const itemId = meta.id || (c.imdbId ? ('imdb:' + c.imdbId) : '')
-  return h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, c.title),
-      h('div', { class: 'meta' }, metaBits.join(' · ') + (c.rejectedReason ? ' (' + c.rejectedReason + ')' : ''))),
-    h('div', { class: 'acts' },
-      h('button', { class: 'btn primary', onclick: ev => { primeAudioGesture(); return act(ev.currentTarget, async () => {
-        const res = await api('/v1/external/resolve', { body: { candidateId: c.id } })
-        const norm = normalizePlayReply(res)
-        if (onPlayResolve) await onPlayResolve()
-        if (!(meta && meta.season != null && meta.episode != null)) clearVideoQueue()
-        openPlayer({
-          key: 'ext:' + norm.token,
-          id: itemId,
-          title: itemTitle + (res.provider ? ' · ' + res.provider : ''),
-          streamUrl: res.streamUrl,
-          externalToken: norm.token,
-          canSaveToPearTube: norm.canSave,
-          homeRelayConfigured: Boolean(res.homeRelayConfigured),
-          year: meta.year || null,
-          season: meta.season ?? null,
-          episode: meta.episode ?? null
-        }, 0)
-      }, msgId) } }, 'Play'),
-      h('button', { class: 'btn', onclick: ev => saveExternalStream({
-        candidateId: c.id,
-        id: itemId,
-        title: itemTitle,
-        year: meta.year || null,
-        season: meta.season ?? null,
-        episode: meta.episode ?? null
-      }, ev.currentTarget) }, homeRelayConfigured ? 'Save to Relay' : 'Save to PearTube')))
-}
-
-function pearTubeSourceRow ({ entry: e, isGlobal }, msgId, onPlayResolve) {
-  const meta = isGlobal
-    ? ['PearTube P2P', e.relays ? plural(e.relays, 'relay', 'relays') : ''].filter(Boolean).join(' · ')
-    : 'PearTube Library' + ((e.local || (e.size > 0 && e.cachedBytes >= e.size)) ? ' · Saved here' : ' · P2P')
-  return h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, e.title || e.id),
-      h('div', { class: 'meta' }, meta)),
-    h('div', { class: 'acts' },
-      h('button', { class: 'btn primary', onclick: ev => {
-        return act(ev.currentTarget, async () => {
-          const entry = e.streamUrl ? e : (await api('/v1/open', { body: { uri: e.magnetUrl } })).entry
-          if (!e.streamUrl) refresh()
-          if (onPlayResolve) await onPlayResolve()
-          if (isGlobal || publicFileId(entry)) playRelayEntry(entry)
-          else play(entry, 0)
-        }, msgId)
-      } }, 'Play')))
-}
-
-// Release search that shows each source's results as it answers: onUpdate(r) for every merged
-// answer until every source is done or isCurrent() turns false. Resolves with the last answer.
-async function streamExternalSearch (body, onUpdate, isCurrent) {
-  let r = await api('/v1/external/search', { body: { ...body, partial: true } })
-  for (;;) {
-    if (!isCurrent()) return null
-    onUpdate(r)
-    if (!r || !r.searchId || r.complete !== false) return r
-    r = await api('/v1/external/search', { body: { ...body, partial: true, searchId: r.searchId, version: r.version } })
-  }
-}
-
-let extSourcesSeq = 0
-async function openExternalSources (item, trigger) {
-  const dlg = $('extSourcesDlg')
-  if (!dlg) return
-  const seq = ++extSourcesSeq
-  $('extSourcesTitle').textContent = (item.title || item.imdbId || 'Title') + ' — Sources'
-  say('extSourcesMsg', 'Searching PearTube and configured indexers…')
-  $('extSourcesList').replaceChildren()
-  openOverlay(dlg, trigger)
-  const body = {
-    id: item.id,
-    imdbId: item.imdbId,
-    type: item.type || 'movie',
-    title: item.title,
-    year: item.year || null,
-    season: item.season ?? null,
-    episode: item.episode ?? null
-  }
-  try {
-    await streamExternalSearch(body, r => {
-      const rows = []
-      for (const hit of collectPearTubeSourceRows(r)) {
-        rows.push(pearTubeSourceRow(hit, 'extSourcesMsg', () => closeOverlay('ui')))
-      }
-      for (const c of r.candidates || []) {
-        rows.push(externalCandidateRow(c, item, r.homeRelayConfigured, 'extSourcesMsg', () => closeOverlay('ui')))
-      }
-      const more = r.complete === false ? ' Still asking ' + (r.pending || []).join(', ') + '…' : ''
-      if (!rows.length) {
-        let emptyMsg = 'No sources found. Configure indexers in Settings.'
-        if (r.errors && r.errors.length) emptyMsg = r.errors.map(x => x.indexer + ': ' + x.error).join('; ')
-        else if (r.warnings && r.warnings.length) emptyMsg = r.warnings.join('; ')
-        say('extSourcesMsg', more ? 'Searching…' + more : emptyMsg)
-        return
-      }
-      say('extSourcesMsg', plural(rows.length, 'source', 'sources') + ' found.' + more)
-      $('extSourcesList').replaceChildren(...rows)
-    }, () => seq === extSourcesSeq && dlg.open)
-  } catch (err) {
-    if (seq === extSourcesSeq) say('extSourcesMsg', err.message, true)
-  }
-}
-
-function renderCatalogItemRow (item) {
-  const sub = [item.year ? String(item.year) : '', item.type === 'series' ? 'Series' : 'Movie', item.rating ? 'IMDb ' + item.rating : '', item.inLibrary ? 'In PearTube' : ''].filter(Boolean).join(' · ')
-  return h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, item.title),
-      h('div', { class: 'meta' }, sub)),
-    h('div', { class: 'acts' },
-      item.type === 'series'
-        ? [
-            h('button', { class: 'btn primary', onclick: ev => startCatalogSeriesQueue(item, false, ev.currentTarget) }, 'Play'),
-            h('button', { class: 'btn', onclick: ev => startCatalogSeriesQueue(item, true, ev.currentTarget) }, 'Shuffle'),
-            h('button', { class: 'btn quiet', onclick: ev => openExternalSources({ ...item, season: 1, episode: 1, id: item.id + ':s01e01' }, ev.currentTarget) }, 'Sources S1E1')
-          ]
-        : [
-            h('button', { class: 'btn primary', onclick: ev => playExternalTitle(item, ev.currentTarget) }, 'Play'),
-            h('button', { class: 'btn', onclick: ev => enqueueVideo({ kind: 'external', item, title: item.title, sub: item.year ? String(item.year) : 'Movie', id: item.id }) }, 'Queue'),
-            h('button', { class: 'btn quiet', onclick: ev => openExternalSources(item, ev.currentTarget) }, 'Sources')
-          ]))
-}
-
-// ==== Unified Video Playback Queue (Sequential, Shuffle & Manual Up Next) ====
-// The same file can appear twice, once from Saved here and once from Find.
-// Keep the choice on the occurrence, not the file or the current page.
 function videoEntry (entry, title, sub, savedOnly = savedWatchView()) {
   return { kind: 'entry', entry, savedOnly, title: title || entry.title || entry.id, sub: sub || '', id: entry.id }
 }
@@ -11376,46 +8283,25 @@ function startVideoQueue (items, startIdx = 0, opts = {}) {
   return playVideoQueueAt(Math.max(0, Math.min(startIdx, list.length - 1)), opts.at ?? null, 0, { ...opts, list })
 }
 
+function sortEpisodes (list, wantSpecials) {
+  const filtered = list.filter(x => { const s = Number(x.season), e = Number(x.episode); return Number.isFinite(e) && (wantSpecials || !Number.isFinite(s) || s > 0) })
+  return (filtered.length ? filtered : list).slice().sort((a, b) => ((Number(a.season) || 0) - (Number(b.season) || 0)) || ((Number(a.episode) || 0) - (Number(b.episode) || 0)))
+}
+
 function startShowQueue (t, startItem, doShuffle, startAt, direct = false) {
-  if (startItem && (!playable(startItem.e) || !t.items.some(i => i.e.key === startItem.e.key))) {
-    return toast('This episode is not available to play.')
-  }
-  const startSeason = startItem && startItem.season != null
-    ? Number(startItem.season)
-    : (startItem && startItem.e && startItem.e.season != null ? Number(startItem.e.season) : null)
-  const wantSpecials = startSeason === 0
-  const filtered = t.items.filter(i => {
-    if (!playable(i.e)) return false
-    const s = Number(i.season)
-    return wantSpecials || !Number.isFinite(s) || s > 0
-  })
-  const sorted = (filtered.length ? filtered : t.items.filter(i => playable(i.e))).slice().sort((a, b) => {
-    const sa = Number(a.season) || 0
-    const sb = Number(b.season) || 0
-    if (sa !== sb) return sa - sb
-    return (Number(a.episode) || 0) - (Number(b.episode) || 0)
-  })
-  const seenEp = new Set()
-  const deduped = []
+  if (startItem && (!playable(startItem.e) || !t.items.some(i => i.e.key === startItem.e.key))) return toast('This episode is not available to play.')
+  const startSeason = startItem?.season != null ? Number(startItem.season) : (startItem?.e?.season != null ? Number(startItem.e.season) : null)
+  const sorted = sortEpisodes(t.items.filter(i => playable(i.e)), startSeason === 0)
+  const seenEp = new Set(), deduped = []
   for (const i of sorted) {
-    const epKey = String(i.season) + ':' + String(i.episode)
-    if (startItem && i.season === startItem.season && i.episode === startItem.episode && playable(startItem.e)) {
-      if (!seenEp.has(epKey)) {
-        seenEp.add(epKey)
-        deduped.push(startItem)
-      }
-      continue
-    }
+    const epKey = i.season + ':' + i.episode
     if (seenEp.has(epKey)) continue
     seenEp.add(epKey)
-    deduped.push(i)
+    deduped.push(startItem && i.season === startItem.season && i.episode === startItem.episode && playable(startItem.e) ? startItem : i)
   }
   const ordered = deduped.map(i => videoEntry(i.e, t.title + ' · ' + epCode(i), epWords(i)))
   if (!ordered.length) return toast('No playable episodes yet.')
-  if (doShuffle) {
-    startVideoQueue(shuffled(ordered), 0, { shuffle: true, label: t.title, at: 0 })
-    return
-  }
+  if (doShuffle) return startVideoQueue(shuffled(ordered), 0, { shuffle: true, label: t.title, at: 0 })
   const idx = startItem ? ordered.findIndex(x => x.entry.key === startItem.e.key) : 0
   if (idx < 0) return toast('This episode is not available to play.')
   startVideoQueue(ordered, idx, { shuffle: false, label: t.title, at: startAt == null ? null : startAt, direct })
@@ -11423,35 +8309,12 @@ function startShowQueue (t, startItem, doShuffle, startAt, direct = false) {
 
 async function startCatalogSeriesQueue (item, doShuffle, btn) {
   primeAudioGesture()
-  const run = async () => {
-    const det = await api('/v1/catalog/title/' + encodeURIComponent(item.imdbId) + '?type=series')
-    const rawEps = (det && det.episodes) || []
-    if (!rawEps.length) {
-      await playExternalTitle({ ...item, season: 1, episode: 1, id: item.id + ':s01e01' }, null)
-      return
-    }
-    const wantSpecials = Number(item.season) === 0
-    const filtered = rawEps.filter(ep => {
-      const s = Number(ep.season)
-      const e = Number(ep.episode)
-      if (!Number.isFinite(s) || !Number.isFinite(e)) return false
-      return wantSpecials || s > 0
-    })
-    const eps = (filtered.length ? filtered : rawEps).slice().sort((a, b) => {
-      const sa = Number(a.season) || 0
-      const sb = Number(b.season) || 0
-      if (sa !== sb) return sa - sb
-      return (Number(a.episode) || 0) - (Number(b.episode) || 0)
-    })
-    const items = eps.map(ep => {
-      const code = 'S' + String(ep.season).padStart(2, '0') + 'E' + String(ep.episode).padStart(2, '0')
-      return {
-        kind: 'external',
-        item: { id: ep.id, imdbId: item.imdbId, type: 'series', title: item.title + ' ' + code, year: item.year || null, season: ep.season, episode: ep.episode },
-        title: item.title + ' · ' + code + (ep.title ? ' — ' + ep.title : ''),
-        sub: code,
-        id: ep.id
-      }
+  return runAction(btn, async () => {
+    const det = await api('/v1/catalog/title/' + encodeURIComponent(item.imdbId) + '?type=series'), rawEps = det?.episodes || []
+    if (!rawEps.length) return playExternalTitle({ ...item, season: 1, episode: 1, id: item.id + ':s01e01' }, null)
+    const items = sortEpisodes(rawEps, Number(item.season) === 0).map(ep => {
+      const code = epCode(ep)
+      return { kind: 'external', item: { id: ep.id, imdbId: item.imdbId, type: 'series', title: item.title + ' ' + code, year: item.year || null, season: ep.season, episode: ep.episode }, title: item.title + ' · ' + code + (ep.title ? ' — ' + ep.title : ''), sub: code, id: ep.id }
     })
     let startIdx = 0
     if (!doShuffle && item.season != null && item.episode != null) {
@@ -11459,9 +8322,7 @@ async function startCatalogSeriesQueue (item, doShuffle, btn) {
       if (found >= 0) startIdx = found
     }
     startVideoQueue(doShuffle ? shuffled(items) : items, startIdx, { shuffle: doShuffle, label: item.title, at: 0 })
-  }
-  if (btn) return act(btn, run)
-  return run().catch(err => toast(err.message))
+  })
 }
 
 function enqueueVideo (item, playNext = false) {
@@ -11507,25 +8368,15 @@ function renderVideoQueueDialog () {
   const modeLabel = videoQueueShuffle ? 'Shuffle queue' : 'Up next'
   $('videoQueueTitle').textContent = videoQueueLabel ? (videoQueueLabel + ' — ' + modeLabel) : modeLabel
   say('videoQueueMsg', videoQueue.length ? plural(Math.max(0, videoQueue.length - Math.max(0, videoQueueIdx) - 1), 'video', 'videos') + ' remaining.' : 'Queue is empty.')
-  const rows = videoQueue.map((item, i) => {
+  list.replaceChildren(...videoQueue.map((item, i) => {
     const isNow = i === videoQueueIdx
-    return h('div', { class: 'item' + (isNow ? ' active' : '') },
-      h('div', { class: 'info' },
-        h('div', { class: 'name' }, (isNow ? '▶ ' : '') + (item.title || item.id)),
-        h('div', { class: 'meta' }, isNow ? 'Now playing' : (item.sub || (item.kind === 'external' ? 'External / PearTube' : 'Library')))),
-      h('div', { class: 'acts' },
-        !isNow ? h('button', { class: 'btn primary', onclick: async () => {
-          // Finish popping the dialog before replacing the player's history entry.
-          await closeOverlay('ui')
-          if (videoQueue[i] === item) playVideoQueueAt(i, 0)
-        } }, 'Play') : null,
-        !isNow ? h('button', { class: 'btn quiet', onclick: () => {
-          videoQueue.splice(i, 1)
-          if (i < videoQueueIdx) videoQueueIdx -= 1
-          updateVideoQueueControls()
-        } }, 'Remove') : null))
-  })
-  list.replaceChildren(...rows)
+    return infoItem((isNow ? '▶ ' : '') + (item.title || item.id),
+      isNow ? 'Now playing' : (item.sub || (item.kind === 'external' ? 'External / PearTube' : 'Library')),
+      isNow ? null : [
+        h('button', { class: 'btn primary', onclick: async () => { await closeOverlay('ui'); if (videoQueue[i] === item) playVideoQueueAt(i, 0) } }, 'Play'),
+        h('button', { class: 'btn quiet', onclick: () => { videoQueue.splice(i, 1); if (i < videoQueueIdx) videoQueueIdx -= 1; updateVideoQueueControls() } }, 'Remove')
+      ], { cls: 'item' + (isNow ? ' active' : '') })
+  }))
 }
 
 if ($('pNextBtn')) $('pNextBtn').onclick = () => playNextQueuedVideo()
@@ -11551,366 +8402,7 @@ if ($('vqClearBtn')) $('vqClearBtn').onclick = () => {
   updateVideoQueueControls()
 }
 
-async function loadExtBrowse (type, btn) {
-  if ($('extBrowseMovies')) $('extBrowseMovies').setAttribute('aria-pressed', String(type === 'movie'))
-  if ($('extBrowseSeries')) $('extBrowseSeries').setAttribute('aria-pressed', String(type === 'series'))
-  say('extBrowseMsg', 'Loading catalog…')
-  $('extBrowseList').replaceChildren()
-  try {
-    const r = await api('/v1/catalog/browse?type=' + encodeURIComponent(type) + '&list=top')
-    const items = shuffleForSession((r && r.items) || [], 'ext_browse:' + type)
-    if (!items.length) { say('extBrowseMsg', r && r.note ? r.note : 'No catalog titles returned.'); return }
-    say('extBrowseMsg', '')
-    $('extBrowseList').replaceChildren(...items.slice(0, 24).map(renderCatalogItemRow))
-  } catch (err) {
-    say('extBrowseMsg', err.message, true)
-  }
-  if (btn) btn.blur()
-}
-
-function parseUnifiedFindQuery (words) {
-  const trimmed = String(words || '').trim()
-  const imdbMatch = /^(?:imdb:)?(tt\\d{5,10})(?::s(\\d{1,2})e(\\d{1,3})|:(\\d{1,2}):(\\d{1,3}))?$/i.exec(trimmed)
-  if (imdbMatch) {
-    const imdbId = imdbMatch[1].toLowerCase()
-    const season = imdbMatch[2] || imdbMatch[4]
-    const episode = imdbMatch[3] || imdbMatch[5]
-    if (season && episode) {
-      return {
-        id: 'imdb:' + imdbId + ':s' + String(Number(season)).padStart(2, '0') + 'e' + String(Number(episode)).padStart(2, '0'),
-        imdbId,
-        type: 'series',
-        season: Number(season),
-        episode: Number(episode),
-        title: imdbId,
-        query: trimmed
-      }
-    }
-    return { id: 'imdb:' + imdbId, imdbId, title: imdbId, query: trimmed }
-  }
-  const ep = /\\bS(\\d{1,2})E(\\d{1,3})\\b/i.exec(trimmed)
-  if (ep) {
-    return { query: trimmed, title: trimmed, type: 'series', season: Number(ep[1]), episode: Number(ep[2]) }
-  }
-  return { query: trimmed, title: trimmed }
-}
-
-let unifiedSearchSeq = 0
-async function searchUnifiedStreams (words) {
-  const wrap = $('extUnifiedWrap')
-  const list = $('extUnifiedResults')
-  if (!wrap || !list) return
-  const seq = ++unifiedSearchSeq
-  const hasWord = fold(words).split(' ').some(w => w.length >= 2)
-  const parsed = parseUnifiedFindQuery(words)
-  if (!words || !extCfg || !extCfg.capabilities || !extCfg.capabilities.ready || (!hasWord && !parsed.imdbId)) {
-    wrap.hidden = true
-    list.replaceChildren()
-    return
-  }
-  wrap.hidden = false
-  say('extUnifiedMsg', 'Searching streams and magnets…')
-  list.replaceChildren()
-  try {
-    await streamExternalSearch(parsed, r => {
-      const rows = []
-      for (const hit of collectPearTubeSourceRows(r)) {
-        rows.push(pearTubeSourceRow(hit, 'extUnifiedMsg', null))
-      }
-      for (const c of r.candidates || []) {
-        rows.push(externalCandidateRow(c, parsed, r.homeRelayConfigured, 'extUnifiedMsg', null))
-      }
-      const more = r.complete === false ? ' Still asking ' + (r.pending || []).join(', ') + '…' : ''
-      if (!rows.length) {
-        if (more) return say('extUnifiedMsg', 'Searching…' + more)
-        wrap.hidden = true
-        list.replaceChildren()
-        return
-      }
-      say('extUnifiedMsg', plural(rows.length, 'stream', 'streams') + ' found.' + more)
-      list.replaceChildren(...rows.slice(0, 24))
-    }, () => seq === unifiedSearchSeq)
-  } catch (err) {
-    if (seq !== unifiedSearchSeq) return
-    say('extUnifiedMsg', err.message, true)
-  }
-}
-
-async function searchExternalCatalog (words) {
-  const wrap = $('extCatalogWrap')
-  const list = $('extCatalogResults')
-  if (!wrap || !list) return
-  await ensureExternalConfig()
-  if (!words || !extCfg || !extCfg.capabilities || !extCfg.capabilities.ready) {
-    wrap.hidden = true
-    list.replaceChildren()
-    const uWrap = $('extUnifiedWrap')
-    if (uWrap) uWrap.hidden = true
-    return
-  }
-  searchUnifiedStreams(words)
-  wrap.hidden = false
-  say('extCatalogMsg', 'Searching movies and shows…')
-  list.replaceChildren()
-  try {
-    const parsed = parseUnifiedFindQuery(words)
-    const [m, s, detail] = await Promise.all([
-      api('/v1/catalog/browse?type=movie&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
-      api('/v1/catalog/browse?type=series&q=' + encodeURIComponent(words)).catch(() => ({ items: [] })),
-      parsed.imdbId ? api('/v1/catalog/title/' + encodeURIComponent(parsed.imdbId) + '?optional=1').catch(() => null) : Promise.resolve(null)
-    ])
-    const items = catalogRanked(m.items || [], s.items || [], words, 12)
-    if (detail && detail.imdbId && !items.some(i => i.imdbId === detail.imdbId)) {
-      items.unshift(detail)
-    }
-    if (!items.length) { say('extCatalogMsg', 'No matching movies or shows.'); return }
-    say('extCatalogMsg', '')
-    list.replaceChildren(...items.map(renderCatalogItemRow))
-  } catch (err) {
-    say('extCatalogMsg', err.message, true)
-  }
-}
-
-function torrentEngineLabel (t) {
-  const mode = t && t.mode ? t.mode : ''
-  if (mode === 'embedded' || (t && t.available && mode !== 'http-engine')) return 'Embedded BitTorrent engine ready'
-  if (mode === 'http-engine') return 'HTTP BitTorrent engine ready'
-  if (mode === 'disabled') return 'BitTorrent disabled'
-  return 'BitTorrent unavailable'
-}
-
-function paintExternalSettings () {
-  const host = $('extSettingsDyn')
-  if (!host) return
-  if (!extCfgLoaded) { host.replaceChildren(h('div', { class: 'hint' }, 'Loading providers…')); return }
-  if (!extCfg) { host.replaceChildren(h('div', { class: 'hint' }, 'External providers unavailable.')); return }
-  const parts = []
-  const caps = extCfg.capabilities || {}
-  const tCap = caps.torrent || {}
-  const tCfg = extCfg.torrent || {}
-  const priv = Boolean(S.status.privateRouting)
-
-  const btStats = [
-    torrentEngineLabel(tCap),
-    tCap.activeTorrents ? plural(tCap.activeTorrents, 'active torrent', 'active torrents') : '0 active torrents',
-    tCap.cacheMaxBytes ? (size(tCap.cacheBytes || 0) + ' / ' + size(tCap.cacheMaxBytes) + ' cache') : '',
-    'P2P magnet index: ' + (caps.p2pMagnetIndex ? 'active' : (priv ? 'Off with private routing' : 'off'))
-  ].filter(Boolean).join(' · ')
-
-  parts.push(h('div', { class: 'panel', style: 'margin-bottom:8px' },
-    h('div', { class: 'row', style: 'align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap' },
-      h('div', { class: 'info', style: 'min-width:0;max-width:100%' },
-        h('div', { class: 'name' }, 'BitTorrent & P2P Magnet Index'),
-        h('div', { class: 'meta wrap' }, btStats)),
-      h('button', { class: 'btn', type: 'button', onclick: ev => act(ev.currentTarget, async () => {
-        const res = await api('/v1/external/test', { body: { kind: 'torrent' } })
-        toast(res.detail || 'Embedded BitTorrent ready')
-      }, 'extCfgMsg') }, 'Test BitTorrent'))))
-
-  const btEnabled = h('input', { id: 'extTorrentEnabled', type: 'checkbox', role: 'switch', name: 'torrentEnabled', checked: tCfg.enabled !== false })
-  const btCacheMb = h('input', { id: 'extTorrentCacheMb', type: 'number', min: '64', max: '32768', name: 'cacheMaxMb', placeholder: '2048', value: String(tCfg.cacheMaxMb || 2048) })
-  const btSeeding = h('input', { id: 'extTorrentSeeding', type: 'checkbox', role: 'switch', name: 'seedingEnabled', checked: Boolean(tCfg.seedingEnabled) })
-  const btUploadKbps = h('input', { id: 'extTorrentUploadKbps', type: 'number', min: '0', max: '1000000', name: 'maxUploadKbps', placeholder: '0', value: String(tCfg.maxUploadKbps || 0) })
-  const btRatio = h('input', { id: 'extTorrentRatio', type: 'number', min: '0', max: '100', step: '0.1', name: 'seedRatioLimit', placeholder: '1.0', value: String(tCfg.seedRatioLimit ?? 1.0) })
-  const btDht = h('input', { id: 'extTorrentDht', type: 'checkbox', role: 'switch', name: 'dhtEnabled', checked: !priv && tCfg.dhtEnabled !== false, disabled: priv })
-  const shareMagnet = h('input', { id: 'extShareMagnetIndex', type: 'checkbox', role: 'switch', name: 'shareMagnetIndex', checked: !priv && extCfg.shareMagnetIndex !== false, disabled: priv })
-  const allowClearnet = priv ? h('input', { id: 'extAllowClearnet', type: 'checkbox', role: 'switch', name: 'allowExternalOverClearnet', checked: Boolean(extCfg.allowExternalOverClearnet) }) : null
-
-  const btSwitchRow = (labelText, inputEl) => h('div', { class: 'setting' },
-    h('div', { class: 'what' }, h('span', null, labelText)),
-    h('label', { class: 'switch' }, inputEl))
-  const btNumRow = (idFor, labelText, inputEl) => h('div', { class: 'setting' },
-    h('div', { class: 'what' }, h('label', { for: idFor }, labelText)),
-    h('div', { class: 'control narrow' }, inputEl))
-  const btForm = h('form', { id: 'extTorrentForm', class: 'panel', style: 'margin-bottom:8px' },
-    btSwitchRow('Enable embedded BitTorrent engine', btEnabled),
-    btNumRow('extTorrentCacheMb', 'BitTorrent cache limit (MB)', btCacheMb),
-    btSwitchRow('Seed downloaded torrent pieces', btSeeding),
-    btNumRow('extTorrentUploadKbps', 'Max upload speed (KB/s, 0 = unlimited)', btUploadKbps),
-    btNumRow('extTorrentRatio', 'Seed ratio limit', btRatio),
-    btSwitchRow('Enable BitTorrent DHT' + (priv ? ' (off with private routing)' : ''), btDht),
-    btSwitchRow('Share P2P magnet index with PearTube peers' + (priv ? ' (off with private routing)' : ''), shareMagnet),
-    allowClearnet ? btSwitchRow('Allow external providers while private routing is on', allowClearnet) : null,
-    h('div', { class: 'row', style: 'margin-top:12px' }, h('button', { class: 'btn primary', type: 'submit' }, 'Save BitTorrent & P2P settings')))
-  btForm.onsubmit = ev => {
-    ev.preventDefault()
-    act(btForm.querySelector('button[type=submit]'), async () => {
-      const torrentPatch = {
-        enabled: btEnabled.checked,
-        cacheMaxMb: Number(btCacheMb.value) || 2048,
-        seedingEnabled: btSeeding.checked,
-        maxUploadKbps: Number(btUploadKbps.value) || 0,
-        seedRatioLimit: Number(btRatio.value) || 0
-      }
-      if (!priv) torrentPatch.dhtEnabled = btDht.checked
-      const patch = { torrent: torrentPatch }
-      if (!priv) patch.shareMagnetIndex = shareMagnet.checked
-      if (allowClearnet) patch.allowExternalOverClearnet = allowClearnet.checked
-      extCfg = await api('/v1/external/config', { method: 'PUT', body: patch })
-      paintExternalSettings()
-      say('extCfgMsg', 'BitTorrent & P2P settings saved.')
-    }, 'extCfgMsg')
-  }
-  parts.push(btForm)
-
-  const debridRows = (extCfg.debrid || []).map(d => h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, d.name + ' (' + (DEBRID_LABELS[d.type] || d.type) + ')'),
-      h('div', { class: 'meta' }, d.hasApiKey ? 'Key ' + d.apiKeyPreview : 'No API key')),
-    h('div', { class: 'acts' },
-      h('button', { class: 'btn', onclick: ev => act(ev.currentTarget, async () => {
-        const res = await api('/v1/external/test', { body: { kind: 'debrid', id: d.id } })
-        toast(res.detail || 'Connected')
-      }, 'extCfgMsg') }, 'Test'),
-      h('button', { class: 'btn quiet', onclick: ev => act(ev.currentTarget, async () => {
-        extCfg = await api('/v1/external/config', { method: 'PUT', body: { debrid: extCfg.debrid.filter(x => x.id !== d.id) } })
-        paintExternalSettings()
-      }, 'extCfgMsg') }, 'Remove'))))
-  parts.push(h('div', { class: 'field' }, h('label', null, 'Debrid providers'),
-    debridRows.length ? h('div', { class: 'list' }, debridRows) : h('div', { class: 'hint' }, 'None configured yet.')))
-
-  const ixRows = (extCfg.indexers || []).map(ix => h('div', { class: 'item' },
-    h('div', { class: 'info' },
-      h('div', { class: 'name' }, ix.name + ' (' + ix.type + ')'),
-      h('div', { class: 'meta' }, ix.url)),
-    h('div', { class: 'acts' },
-      h('button', { class: 'btn', onclick: ev => act(ev.currentTarget, async () => {
-        const res = await api('/v1/external/test', { body: { kind: 'indexer', id: ix.id } })
-        toast(res.detail || 'Indexer reachable')
-      }, 'extCfgMsg') }, 'Test'),
-      h('button', { class: 'btn quiet', onclick: ev => act(ev.currentTarget, async () => {
-        extCfg = await api('/v1/external/config', { method: 'PUT', body: { indexers: extCfg.indexers.filter(x => x.id !== ix.id) } })
-        paintExternalSettings()
-      }, 'extCfgMsg') }, 'Remove'))))
-  parts.push(h('div', { class: 'field' }, h('label', null, 'Magnet & NZB indexers'),
-    ixRows.length ? h('div', { class: 'list' }, ixRows) : h('div', { class: 'hint' }, 'None configured yet.')))
-
-  const summary = [
-    plural(caps.debridCount || 0, 'debrid', 'debrid'),
-    plural(caps.indexerCount || 0, 'indexer', 'indexers'),
-    caps.usenetReady ? 'Usenet ready' : '',
-    caps.homeRelayConfigured ? 'Home relay linked' : ''
-  ].filter(Boolean).join(' · ')
-  parts.push(h('div', { class: 'meta wrap', style: 'margin-bottom:8px' }, summary || 'Not configured'))
-  host.replaceChildren(...parts)
-}
-
-function externalSettingsCard () {
-  const dyn = h('div', { id: 'extSettingsDyn' })
-  const msg = h('div', { class: 'msg', id: 'extCfgMsg', role: 'status' })
-
-  const dType = h('select', { id: 'extDebridType' },
-    ...Object.entries(DEBRID_LABELS).map(([k, v]) => h('option', { value: k }, v)))
-  const dKey = h('input', { id: 'extDebridKey', type: 'password', autocomplete: 'off', placeholder: 'e.g. rd_api_token_1234' })
-  const addDebridForm = h('form', { class: 'panel', style: 'margin-top:8px' },
-    h('div', { class: 'field' }, h('label', { for: 'extDebridType' }, 'Add debrid provider'), dType),
-    h('div', { class: 'field' }, h('label', { for: 'extDebridKey' }, 'Debrid API key'),
-      h('div', { class: 'row' }, dKey, h('button', { class: 'btn primary', type: 'submit' }, 'Add'))))
-  addDebridForm.onsubmit = ev => {
-    ev.preventDefault()
-    const key = dKey.value.trim()
-    if (!key) { say('extCfgMsg', 'Paste an API key first.', true); return }
-    act(addDebridForm.querySelector('button[type=submit]'), async () => {
-      const next = [...((extCfg && extCfg.debrid) || []), { type: dType.value, name: DEBRID_LABELS[dType.value] || dType.value, apiKey: key }]
-      extCfg = await api('/v1/external/config', { method: 'PUT', body: { debrid: next } })
-      dKey.value = ''
-      paintExternalSettings()
-      say('extCfgMsg', 'Debrid provider saved.')
-    }, 'extCfgMsg')
-  }
-
-  const iType = h('select', { id: 'extIxType' },
-    ...Object.entries(INDEXER_LABELS).map(([k, v]) => h('option', { value: k }, v)))
-  const iUrl = h('input', { id: 'extIxUrl', type: 'url', spellcheck: 'false', placeholder: 'https://torrentio.strem.fun' })
-  const iKey = h('input', { id: 'extIxKey', type: 'password', autocomplete: 'off', placeholder: 'Optional API key for Torznab/Newznab' })
-  const addIxForm = h('form', { class: 'panel', style: 'margin-top:8px' },
-    h('div', { class: 'field' }, h('label', { for: 'extIxType' }, 'Add indexer'), iType),
-    h('div', { class: 'field' }, h('label', { for: 'extIxUrl' }, 'Indexer URL'), iUrl),
-    h('div', { class: 'field' }, h('label', { for: 'extIxKey' }, 'Indexer API key'),
-      h('div', { class: 'row' }, iKey, h('button', { class: 'btn primary', type: 'submit' }, 'Add'))))
-  addIxForm.onsubmit = ev => {
-    ev.preventDefault()
-    const url = iUrl.value.trim()
-    if (!url) { say('extCfgMsg', 'Enter an indexer URL first.', true); return }
-    act(addIxForm.querySelector('button[type=submit]'), async () => {
-      const next = [...((extCfg && extCfg.indexers) || []), { type: iType.value, name: iType.value, url, apiKey: iKey.value.trim() }]
-      extCfg = await api('/v1/external/config', { method: 'PUT', body: { indexers: next } })
-      iUrl.value = ''
-      iKey.value = ''
-      paintExternalSettings()
-      say('extCfgMsg', 'Indexer saved.')
-    }, 'extCfgMsg')
-  }
-
-  const hrUrl = h('input', { id: 'extHomeRelayUrl', type: 'url', spellcheck: 'false', placeholder: 'http://192.168.1.50:8174', value: (extCfg && extCfg.homeRelay && extCfg.homeRelay.url) || '' })
-  const hrTok = h('input', { id: 'extHomeRelayToken', type: 'password', autocomplete: 'off', placeholder: 'Optional relay access token' })
-  const hrForm = h('form', { class: 'panel', style: 'margin-top:8px' },
-    h('div', { class: 'field' }, h('label', { for: 'extHomeRelayUrl' }, 'Home relay for Save to PearTube'), hrUrl,
-      h('div', { class: 'hint' }, 'With a URL set, this device also connects directly to that relay when both are at home.')),
-    h('div', { class: 'field' }, h('label', { for: 'extHomeRelayToken' }, 'Home relay token'),
-      h('div', { class: 'row' }, hrTok, h('button', { class: 'btn', type: 'submit' }, 'Save relay'))))
-  hrForm.onsubmit = ev => {
-    ev.preventDefault()
-    const url = hrUrl.value.trim()
-    act(hrForm.querySelector('button[type=submit]'), async () => {
-      // This page has no switch for where saves go: the same URL keeps what another page set.
-      const cur = (extCfg && extCfg.homeRelay) || {}
-      const enabled = url === cur.url ? Boolean(cur.enabled) : Boolean(url)
-      extCfg = await api('/v1/external/config', { method: 'PUT', body: { homeRelay: { enabled, url, apiToken: hrTok.value.trim() } } })
-      hrTok.value = ''
-      paintExternalSettings()
-      say('extCfgMsg', url ? 'Home relay saved.' : 'Home relay cleared.')
-    }, 'extCfgMsg')
-  }
-
-  return h('div', { class: 'card', id: 'externalSettingsCard' },
-    h('h3', null, 'Streaming providers & indexers'),
-    h('div', { class: 'hint', style: 'margin:-2px 0 6px' }, 'Play titles not yet seeded on PearTube, then save if desired.'),
-    dyn,
-    addDebridForm,
-    addIxForm,
-    hrForm,
-    msg)
-}
-
-if ($('extBrowseMovies')) $('extBrowseMovies').onclick = ev => loadExtBrowse('movie', ev.currentTarget)
-if ($('extBrowseSeries')) $('extBrowseSeries').onclick = ev => loadExtBrowse('series', ev.currentTarget)
-if ($('pSavePtBtn')) {
-  $('pSavePtBtn').onclick = ev => {
-    if (!playerEntry) return
-    const dw = playerEntry._discoverWatch
-    if (dw) {
-      const btn = ev.currentTarget
-      const useAudio = dw.source === 'soundcloud'
-      const payload = {
-        id: dw.acquireId || dw.id,
-        title: dw.title || playerEntry.title || 'Video',
-        source: { url: dw.webpageUrl || playerEntry.id, page: true, audio: useAudio }
-      }
-      if (useAudio) payload.music = { title: payload.title, artist: dw.creator?.name || 'SoundCloud' }
-      act(btn, async () => {
-        const job = await api('/v1/acquire', { body: payload })
-        if (!useAudio && dw.source === 'youtube' && payload.id && dw.webpageUrl) rememberEntrySource(payload.id, dw.webpageUrl)
-        if (job && job.jobId && !S.jobs.some(j => j.jobId === job.jobId)) S.jobs.unshift(job)
-        dw.inLibrary = true
-        btn.disabled = true
-        btn.textContent = 'Saving to PearTube…'
-        toast('Saving “' + payload.title + '” to PearTube')
-        refresh()
-      })
-      return
-    }
-    if (!playerEntry.externalToken) return
-    saveExternalStream({
-      token: playerEntry.externalToken,
-      id: playerEntry.id,
-      title: String(playerEntry.title || '').split(' · ')[0],
-      year: playerEntry.year || null,
-      season: playerEntry.season ?? null,
-      episode: playerEntry.episode ?? null
-    }, ev.currentTarget)
-  }
-}
+wireExternalButtons()
 
 function renderSettings (force) {
   const body = $('settingsBody')
@@ -11980,7 +8472,6 @@ $('authForm').onsubmit = async ev => {
 
 showTab()
 paintBoot()
-// Settings need the token: ask for it first instead of probing with a request that fails.
 refresh().then(() => {
   if (S.status.tokenRequired && !token) {
     needsToken = true
@@ -12020,30 +8511,15 @@ setInterval(() => { if (tvsOpen()) loadCast() }, 2000)
 setInterval(() => { if (!tvsOpen() && S.cast && S.cast.session) loadCast() }, 5000)
 setInterval(() => { if (tvsOpen() || (S.chromecast && S.chromecast.status && S.chromecast.status.active)) loadChromecast() }, 5000)
 
-// In-browser peartube-media WebAssembly player: demuxes MKV/AVI/MP4/TS over same-origin HTTP Range,
-// hardware-accelerates H.264/HEVC via fMP4 MSE when supported, falls back to WASM SIMD software video,
-// and decodes surround AC-3/DTS/TrueHD/Opus/MP3 + SRT/ASS/PGS subtitles straight in the browser.
-// Track menus name languages and layouts ("English · 5.1 · TrueHD"); a number tells same-named tracks apart.
-const CODEC_NAMES = { eac3: 'E-AC-3', ac3: 'AC-3', truehd: 'TrueHD', dts: 'DTS', aac: 'AAC', opus: 'Opus', flac: 'FLAC', mp3: 'MP3', vorbis: 'Vorbis', pcm_s16le: 'PCM', hdmv_pgs_subtitle: 'PGS', pgs: 'PGS', dvd_subtitle: 'DVD', dvdsub: 'DVD' }
-function languageName (code) {
-  if (!code || code === 'und') return ''
-  try { return new Intl.DisplayNames([navigator.language || 'en'], { type: 'language' }).of(code) || code } catch { return code }
-}
+const CODEC_NAMES = ${JSON.stringify(CODEC_LABELS)}
 function trackLabels (tracks, kind) {
-  const layout = n => n === 1 ? 'Mono' : n === 2 ? 'Stereo' : n === 6 ? '5.1' : n === 8 ? '7.1' : n ? n + ' channels' : ''
-  const labels = tracks.map((t, i) => [languageName(t.language) || (kind === 'audio' ? 'Audio ' : 'Subtitles ') + (i + 1),
-    kind === 'audio' ? layout(t.channels) : '', CODEC_NAMES[t.codec] && (kind === 'audio' || /pgs|dvd/i.test(t.codec)) ? CODEC_NAMES[t.codec] : ''].filter(Boolean).join(' · '))
-  const total = {}
+  const labels = tracks.map((t, i) => [langName(t.language) || (kind === 'audio' ? 'Audio ' : 'Subtitles ') + (i + 1),
+    kind === 'audio' ? channelLayout(t.channels) : '', CODEC_NAMES[t.codec] && (kind === 'audio' || /pgs|dvd/i.test(t.codec)) ? CODEC_NAMES[t.codec] : ''].filter(Boolean).join(' · '))
+  const total = {}, seen = {}
   for (const l of labels) total[l] = (total[l] || 0) + 1
-  const seen = {}
   return labels.map(l => total[l] > 1 ? l + ' (' + (seen[l] = (seen[l] || 0) + 1) + ')' : l)
 }
-function fmtClock (s) {
-  if (!Number.isFinite(s) || s < 0) s = 0
-  const t = Math.floor(s)
-  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), r = String(t % 60).padStart(2, '0')
-  return h > 0 ? h + ':' + String(m).padStart(2, '0') + ':' + r : m + ':' + r
-}
+const fmtClock = ${formatClock}
 
 function resolveStreamUrl (rawUrl) {
   try {
@@ -12057,7 +8533,7 @@ function resolveStreamUrl (rawUrl) {
   }
 }
 
-// GPU BT.709 / BT.601 / BT.2020 YUV420P WebGL renderer: uploads planar Y/U/V straight to textures in ~0.15ms with zero CPU color conversion.
+const { initGlContext, drawVideoFrameOn } = (${glCoreKit})()
 let yuvGl = null
 function getYuvGl () {
   if (yuvGl !== null) return yuvGl
@@ -12067,601 +8543,13 @@ function getYuvGl () {
     c.addEventListener('webglcontextlost', ev => { ev.preventDefault(); yuvGl = null })
     c.addEventListener('webglcontextrestored', () => { yuvGl = null })
   }
-  const gl = c.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false }) ||
-    c.getContext('webgl', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false })
-  if (!gl) { yuvGl = false; return false }
-  const isGl2 = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext
-  const texInternalFmt = isGl2 ? gl.R8 : gl.LUMINANCE
-  const texFmt = isGl2 ? gl.RED : gl.LUMINANCE
-  const vs = gl.createShader(gl.VERTEX_SHADER)
-  gl.shaderSource(vs, 'precision highp float;attribute vec2 a_pos;varying vec2 v_uv;uniform vec4 u_crop;void main(){vec2 uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);v_uv=mix(u_crop.xy,u_crop.zw,uv);gl_Position=vec4(a_pos,0.0,1.0);}')
-  gl.compileShader(vs)
-  const fs = gl.createShader(gl.FRAGMENT_SHADER)
-  const fsPrec = gl.getShaderPrecisionFormat?.(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT)?.precision ? 'precision highp float;' : 'precision mediump float;'
-  gl.shaderSource(fs, fsPrec + 'varying vec2 v_uv;uniform int u_mode;uniform int u_matrix;uniform int u_full;uniform sampler2D u_y;uniform sampler2D u_u;uniform sampler2D u_v;void main(){if(u_mode==1){gl_FragColor=vec4(texture2D(u_y,v_uv).rgb,1.0);return;}float y=texture2D(u_y,v_uv).r;float u=texture2D(u_u,v_uv).r-(128.0/255.0);float v=texture2D(u_v,v_uv).r-(128.0/255.0);if(u_full==0){y=(y-(16.0/255.0))*(255.0/219.0);u*=255.0/224.0;v*=255.0/224.0;}vec3 rgb;if(u_matrix==1){rgb=vec3(y+1.402*v,y-0.34413629*u-0.71413629*v,y+1.772*u);}else if(u_matrix==2){rgb=vec3(y+1.4746*v,y-0.16455313*u-0.57135313*v,y+1.8814*u);}else{rgb=vec3(y+1.5748*v,y-0.18732427*u-0.46812427*v,y+1.8556*u);}gl_FragColor=vec4(clamp(rgb,0.0,1.0),1.0);}')
-  gl.compileShader(fs)
-  const prog = gl.createProgram()
-  gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog); gl.useProgram(prog)
-  const quad = gl.createBuffer()
-  gl.bindBuffer(gl.ARRAY_BUFFER, quad)
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
-  const loc = gl.getAttribLocation(prog, 'a_pos')
-  gl.enableVertexAttribArray(loc)
-  gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0)
-  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1)
-  const mkTex = unit => {
-    gl.activeTexture(gl.TEXTURE0 + unit)
-    const t = gl.createTexture()
-    gl.bindTexture(gl.TEXTURE_2D, t)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    return t
-  }
-  const texY = mkTex(0), texU = mkTex(1), texV = mkTex(2)
-  gl.uniform1i(gl.getUniformLocation(prog, 'u_y'), 0)
-  gl.uniform1i(gl.getUniformLocation(prog, 'u_u'), 1)
-  gl.uniform1i(gl.getUniformLocation(prog, 'u_v'), 2)
-  const modeLoc = gl.getUniformLocation(prog, 'u_mode')
-  const matrixLoc = gl.getUniformLocation(prog, 'u_matrix')
-  const fullLoc = gl.getUniformLocation(prog, 'u_full')
-  const cropLoc = gl.getUniformLocation(prog, 'u_crop')
-  gl.uniform1i(modeLoc, 0)
-  gl.uniform1i(matrixLoc, 0)
-  gl.uniform1i(fullLoc, 0)
-  gl.uniform4f(cropLoc, 0, 0, 1, 1)
-  yuvGl = { gl, canvas: c, texY, texU, texV, texInternalFmt, texFmt, modeLoc, matrixLoc, fullLoc, cropLoc, mode: 0, matrix: 0, full: 0, cs: 'srgb', w: 0, h: 0 }
-  return yuvGl
+  const res = initGlContext(c)
+  return (yuvGl = res.status === 'ready' ? res.state : false)
 }
 
-// Dolby Vision profile 5 colour pass. Profile 5 has no compatible base layer: the HEVC picture holds reshaped
-// IPT-PQ-c2 codes. The worker hands the stream to MSE as plain HEVC tagged BT.601 full range and sends each frame's
-// RPU parameters (layout: web/src/dovi_p5.rs). This pass inverts the carrier matrix to recover the codes, then follows
-// libplacebo 7.360 (pl_shader_dovi_reshape, the DV decode in pl_shader_decode_color, and pl_shader_color_map_ex with
-// bt2390 tone mapping in IPT) to SDR BT.709 sRGB through WebGL2, or on an HDR screen through WebGPU to extended linear
-// BT.709 (1 = 203 nits, Chromium's SDR white for PQ video) with highlights mapped into DOVI_HDR_PEAK nits.
-// doviP5Shade is the same math in JS for tests.
-const DOVI_P5_HEADER = 28
-// HDR target peak: the common HDR10 mastering peak. Displays with less headroom clip above their own peak.
-const DOVI_HDR_PEAK = 1000
-const DOVI_P5_COMP = 234
-const DOVI_P5_LEN = DOVI_P5_HEADER + 3 * DOVI_P5_COMP
-const DOVI_PQ_M1 = 2610 / 16384
-const DOVI_PQ_M2 = 2523 / 4096 * 128
-const DOVI_PQ_C1 = 3424 / 4096
-const DOVI_PQ_C2 = 2413 / 4096 * 32
-const DOVI_PQ_C3 = 2392 / 4096 * 32
-// Row-major 3x3 matrices. DOVI_LMS2RGB is libplacebo's dovi_lms2rgb; the IPT matrices are pl_ipt_lms2ipt and
-// pl_ipt_ipt2lms; RGB2020_LMS is pl_ipt_rgb2lms(BT.2020) and LMS_RGB709 is pl_ipt_lms2rgb(BT.709).
-const DOVI_LMS2RGB = [3.06441879, -2.16597676, 0.10155818, -0.65612108, 1.78554118, -0.12943749, 0.01736321, -0.04725154, 1.03004253]
-const DOVI_RGB2020_LMS = [0.412036387, 0.523911912, 0.0640549816, 0.166660219, 0.720395213, 0.112946123, 0.0241123586, 0.0754749628, 0.900407937]
-const DOVI_LMS_RGB709 = [6.17353266, -5.32089882, 0.147354885, -1.32403191, 2.56026977, -0.236238618, -0.0115983879, -0.264921447, 1.27652634]
-const DOVI_LMS2IPT = [0.4, 0.4, 0.2, 4.455, -4.851, 0.396, 0.8056, 0.3572, -1.1628]
-const DOVI_IPT2LMS = [1, 0.0975689, 0.205226, 1, -0.113876, 0.133217, 1, 0.0326151, -0.676887]
-// Carrier tag: BT.601 full range. Chromium's decoded RGB has chroma centred at 128/255, not 512/1023 (measured in
-// Brave); inverting with 512/1023 shifts every pixel by about 1.5 10-bit chroma codes.
-const DOVI_CARRIER_KR = 0.299
-const DOVI_CARRIER_KB = 0.114
-const DOVI_CARRIER_MID = 128 / 255
+${DOVI_P5_SRC}
 
-function doviPqEotf (x) {
-  const p = Math.pow(Math.max(x, 0), 1 / DOVI_PQ_M2)
-  return Math.pow(Math.max(p - DOVI_PQ_C1, 0) / (DOVI_PQ_C2 - DOVI_PQ_C3 * p), 1 / DOVI_PQ_M1)
-}
-function doviPqOetf (y) {
-  const p = Math.pow(Math.max(y, 0), DOVI_PQ_M1)
-  return Math.pow((DOVI_PQ_C1 + DOVI_PQ_C2 * p) / (1 + DOVI_PQ_C3 * p), DOVI_PQ_M2)
-}
-function doviMul (m, v) {
-  return [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]]
-}
-function doviMatMul (a, b) {
-  const o = new Array(9)
-  for (let r = 0; r < 3; r++) for (let c = 0; c < 3; c++) o[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]
-  return o
-}
-
-// Worker message layout (f64): [setCount, frameCount, setCount x DOVI_P5_LEN params, frameCount x (ptsSecs, setIndex)].
-function doviP5Parse (buf) {
-  if (!buf || buf.byteLength < 16 || buf.byteLength % 8) return null
-  const f = new Float64Array(buf)
-  const nSets = f[0]
-  const nFrames = f[1]
-  if (!(nSets > 0) || !(nFrames > 0) || f.length !== 2 + nSets * DOVI_P5_LEN + nFrames * 2) return null
-  const sets = []
-  for (let i = 0; i < nSets; i++) sets.push(Float32Array.from(f.subarray(2 + i * DOVI_P5_LEN, 2 + (i + 1) * DOVI_P5_LEN)))
-  const frames = []
-  const at = 2 + nSets * DOVI_P5_LEN
-  for (let j = 0; j < nFrames; j++) {
-    const set = sets[f[at + j * 2 + 1]]
-    if (set) frames.push({ pts: f[at + j * 2], set })
-  }
-  return frames
-}
-
-// Shader inputs for one parameter set: reshape tables, colour matrices, and bt2390 constants (pl_tone_map_params_infer).
-// hdr targets DOVI_HDR_PEAK nits with HDR black; otherwise SDR 203 nits at 1000:1 contrast.
-function doviP5Uniforms (params, hdr) {
-  const piv = new Float32Array(24).fill(1e9)
-  const rng = new Float32Array(6)
-  const coef = new Float32Array(96)
-  const mmr = new Float32Array(576)
-  for (let c = 0; c < 3; c++) {
-    const b = DOVI_P5_HEADER + c * DOVI_P5_COMP
-    const n = params[b]
-    if (n >= 2) {
-      for (let i = 1; i < n - 1; i++) piv[c * 8 + i - 1] = params[b + i + 1]
-      rng[c * 2] = params[b + 1]
-      rng[c * 2 + 1] = params[b + n]
-      coef.set(params.subarray(b + 10, b + 42), c * 32)
-      mmr.set(params.subarray(b + 42, b + 234), c * 192)
-    } else {
-      rng[c * 2 + 1] = 1
-      coef[c * 32 + 1] = 1
-    }
-  }
-  const pq = nits => doviPqOetf(nits / 10000)
-  const inMin = pq(1e-6)
-  let inMax = params[23] > 0 ? params[23] : params[22]
-  if (!(inMax > 0)) inMax = 1
-  let outMax = pq(hdr ? DOVI_HDR_PEAK : 203)
-  const outMin = hdr ? inMin : pq(0.203)
-  inMax = Math.max(inMax, Math.min(outMax, pq(100)))
-  outMax = Math.min(outMax, inMax)
-  const span = inMax - inMin
-  const minL = (outMin - inMin) / span
-  const maxL = (outMax - inMin) / span
-  const bp = minL > 0 ? Math.min(1 / minL, 4) : 4
-  const gain = maxL < 1 ? 1 / (1 + minL / maxL * Math.pow(1 - maxL, bp)) : 1
-  return {
-    piv,
-    rng,
-    coef,
-    mmr,
-    nl: Array.from(params.subarray(0, 9)),
-    off: Array.from(params.subarray(9, 12)),
-    lms2rgb: doviMatMul(DOVI_LMS2RGB, Array.from(params.subarray(12, 21))),
-    scale: params[25] || 1,
-    tone: [inMin, inMax, outMin, outMax],
-    knee: [minL, maxL, 2 * maxL - 1, bp],
-    gain,
-    hdr: Boolean(hdr)
-  }
-}
-
-function doviP5ToneMap (u, x) {
-  const [inMin, inMax, outMin, outMax] = u.tone
-  const [minL, maxL, ks, bp] = u.knee
-  x = (Math.min(Math.max(x, inMin), inMax) - inMin) / (inMax - inMin)
-  if (ks < 1 && x >= ks) {
-    const t = (x - ks) / (1 - ks)
-    const t2 = t * t
-    const t3 = t2 * t
-    x = (2 * t3 - 3 * t2 + 1) * ks + (t3 - 2 * t2 + t) * (1 - ks) + (-2 * t3 + 3 * t2) * maxL
-  }
-  if (x < 1) {
-    x += minL * Math.pow(1 - x, bp)
-    x = u.gain * (x - minL) + minL
-  }
-  return Math.min(Math.max(x * (inMax - inMin) + inMin, outMin), outMax)
-}
-
-function doviP5Reshape (u, c, sig) {
-  const s = sig[c]
-  let i = 0
-  for (let k = 0; k < 8; k++) if (s >= u.piv[c * 8 + k]) i++
-  const k = c * 32 + i * 4
-  let v
-  if (u.coef[k + 3] === 0) {
-    v = (u.coef[k + 2] * s + u.coef[k + 1]) * s + u.coef[k]
-  } else {
-    const m = c * 192 + u.coef[k + 1] * 4
-    const x = [sig[0] * sig[1], sig[0] * sig[2], sig[1] * sig[2], sig[0] * sig[1] * sig[2]]
-    v = u.coef[k]
-    for (let o = 0; o < u.coef[k + 3]; o++) {
-      const at = m + o * 8
-      const p = o + 1
-      for (let j = 0; j < 3; j++) v += u.mmr[at + j] * Math.pow(sig[j], p)
-      for (let j = 0; j < 4; j++) v += u.mmr[at + 4 + j] * Math.pow(x[j], p)
-    }
-  }
-  return Math.min(Math.max(v, u.rng[c * 2]), u.rng[c * 2 + 1])
-}
-
-// One pixel: carrier RGB as the browser decodes it (0..1) to display sRGB (0..1), or with u.hdr to extended linear
-// BT.709. Mirrors DOVI_P5_FS and DOVI_P5_WGSL line by line.
-function doviP5Shade (u, rgb) {
-  const y = DOVI_CARRIER_KR * rgb[0] + (1 - DOVI_CARRIER_KR - DOVI_CARRIER_KB) * rgb[1] + DOVI_CARRIER_KB * rgb[2]
-  const code = [y, (rgb[2] - y) / (2 - 2 * DOVI_CARRIER_KB) + DOVI_CARRIER_MID, (rgb[0] - y) / (2 - 2 * DOVI_CARRIER_KR) + DOVI_CARRIER_MID]
-  const sig = code.map(v => Math.min(Math.max(v * u.scale, 0), 1))
-  const shaped = [doviP5Reshape(u, 0, sig), doviP5Reshape(u, 1, sig), doviP5Reshape(u, 2, sig)]
-  const lms = doviMul(u.nl, shaped.map((v, i) => v - u.off[i])).map(doviPqEotf)
-  const lin = doviMul(u.lms2rgb, lms).map(v => Math.max(v, 0) * 10000 / 203)
-  const ipt = doviMul(DOVI_LMS2IPT, doviMul(DOVI_RGB2020_LMS, lin).map(v => doviPqOetf(v * 203 / 10000)))
-  const i0 = ipt[0]
-  const i1 = doviP5ToneMap(u, i0)
-  const h0 = ((i0 - 6) * i0 + 9) * i0
-  const h1 = ((i1 - 6) * i1 + 9) * i1
-  const k = Math.min(i0 / i1, h1 / h0)
-  const lms2 = doviMul(DOVI_IPT2LMS, [i1, ipt[1] * k, ipt[2] * k]).map(v => doviPqEotf(v) * 10000 / 203)
-  const out = doviMul(DOVI_LMS_RGB709, lms2)
-  if (u.hdr) return out
-  return out.map(v => {
-    v = Math.max((v - 0.001) / 0.999, 0)
-    return Math.min(v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055, 1)
-  })
-}
-
-const doviGlMat = m => 'mat3(' + [0, 3, 6, 1, 4, 7, 2, 5, 8].map(i => m[i].toFixed(10)).join(',') + ')'
-const DOVI_P5_FS = [
-  '#version 300 es',
-  'precision highp float;in vec2 v_uv;out vec4 o;uniform sampler2D u_tex;uniform float u_scale;',
-  'uniform vec4 u_piv[6];uniform vec2 u_rng[3];uniform vec4 u_coef[24];uniform vec4 u_mmr[144];',
-  'uniform mat3 u_nl;uniform vec3 u_off;uniform mat3 u_lms2rgb;uniform vec4 u_tone;uniform vec4 u_knee;uniform float u_gain;',
-  'const float M1=' + DOVI_PQ_M1.toFixed(10) + ',M2=' + DOVI_PQ_M2.toFixed(10) + ',C1=' + DOVI_PQ_C1.toFixed(10) + ',C2=' + DOVI_PQ_C2.toFixed(10) + ',C3=' + DOVI_PQ_C3.toFixed(10) + ';',
-  'vec3 eotf(vec3 x){x=pow(max(x,0.0),vec3(1.0/M2));return pow(max(x-C1,0.0)/(C2-C3*x),vec3(1.0/M1));}',
-  'vec3 oetf(vec3 y){y=pow(max(y,0.0),vec3(M1));return pow((C1+C2*y)/(1.0+C3*y),vec3(M2));}',
-  'float reshape(int c,vec3 sig){float s=sig[c];',
-  'int i=int(dot(vec4(greaterThanEqual(vec4(s),u_piv[2*c])),vec4(1.0))+dot(vec4(greaterThanEqual(vec4(s),u_piv[2*c+1])),vec4(1.0)));',
-  'vec4 k=u_coef[c*8+i];float v;',
-  'if(k.w==0.0){v=(k.z*s+k.y)*s+k.x;}else{int m=c*48+int(k.y);vec4 x=vec4(sig.x*sig.y,sig.x*sig.z,sig.y*sig.z,sig.x*sig.y*sig.z);',
-  'v=k.x+dot(u_mmr[m].xyz,sig)+dot(u_mmr[m+1],x);',
-  'if(k.w>=2.0){v+=dot(u_mmr[m+2].xyz,sig*sig)+dot(u_mmr[m+3],x*x);}',
-  'if(k.w>=3.0){v+=dot(u_mmr[m+4].xyz,sig*sig*sig)+dot(u_mmr[m+5],x*x*x);}}',
-  'return clamp(v,u_rng[c].x,u_rng[c].y);}',
-  'float tone(float x){x=(clamp(x,u_tone.x,u_tone.y)-u_tone.x)/(u_tone.y-u_tone.x);float ks=u_knee.z;',
-  'if(ks<1.0&&x>=ks){float t=(x-ks)/(1.0-ks);float t2=t*t;float t3=t2*t;x=(2.0*t3-3.0*t2+1.0)*ks+(t3-2.0*t2+t)*(1.0-ks)+(-2.0*t3+3.0*t2)*u_knee.y;}',
-  'if(x<1.0){x+=u_knee.x*pow(1.0-x,u_knee.w);x=u_gain*(x-u_knee.x)+u_knee.x;}',
-  'return clamp(x*(u_tone.y-u_tone.x)+u_tone.x,u_tone.z,u_tone.w);}',
-  'void main(){vec3 c=texture(u_tex,v_uv).rgb;',
-  'float y=dot(c,vec3(' + DOVI_CARRIER_KR + ',' + (1 - DOVI_CARRIER_KR - DOVI_CARRIER_KB).toFixed(10) + ',' + DOVI_CARRIER_KB + '));',
-  'vec3 sig=clamp(vec3(y,(c.b-y)/' + (2 - 2 * DOVI_CARRIER_KB).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ',(c.r-y)/' + (2 - 2 * DOVI_CARRIER_KR).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ')*u_scale,0.0,1.0);',
-  'vec3 lms=eotf(u_nl*(vec3(reshape(0,sig),reshape(1,sig),reshape(2,sig))-u_off));',
-  'vec3 lin=max(u_lms2rgb*lms,0.0)*(10000.0/203.0);',
-  'vec3 ipt=' + doviGlMat(DOVI_LMS2IPT) + '*oetf(' + doviGlMat(DOVI_RGB2020_LMS) + '*lin*(203.0/10000.0));',
-  'float i0=ipt.x;float i1=tone(i0);vec2 h=vec2(i0,i1);h=((h-6.0)*h+9.0)*h;ipt.yz*=min(i0/i1,h.y/h.x);ipt.x=i1;',
-  'vec3 rgb=' + doviGlMat(DOVI_LMS_RGB709) + '*(eotf(' + doviGlMat(DOVI_IPT2LMS) + '*ipt)*(10000.0/203.0));',
-  'rgb=max((rgb-0.001)/0.999,0.0);',
-  'o=vec4(min(mix(12.92*rgb,1.055*pow(rgb,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),rgb)),1.0),1.0);}'
-].join(String.fromCharCode(10))
-
-// The HDR pass in WGSL: DOVI_P5_FS up to the tone map, then extended linear BT.709 out. Uniforms: doviP5Pack.
-const doviWgslMat = m => 'mat3x3f(' + [0, 3, 6, 1, 4, 7, 2, 5, 8].map(i => m[i].toFixed(10)).join(',') + ')'
-const DOVI_P5_WGSL = [
-  'struct P{piv:array<vec4f,6>,rng:array<vec4f,3>,coef:array<vec4f,24>,mmr:array<vec4f,144>,nl:mat3x3f,lms2rgb:mat3x3f,off:vec4f,tone:vec4f,knee:vec4f,misc:vec4f};',
-  '@group(0) @binding(0) var smp:sampler;@group(0) @binding(1) var tex:texture_external;@group(0) @binding(2) var<uniform> u:P;',
-  'struct V{@builtin(position) pos:vec4f,@location(0) uv:vec2f};',
-  '@vertex fn vs(@builtin(vertex_index) i:u32)->V{let p=vec2f(f32((i<<1u)&2u),f32(i&2u));var o:V;o.pos=vec4f(p*2.0-1.0,0.0,1.0);o.uv=vec2f(p.x,1.0-p.y);return o;}',
-  'const M1=' + DOVI_PQ_M1.toFixed(10) + ';const M2=' + DOVI_PQ_M2.toFixed(10) + ';const C1=' + DOVI_PQ_C1.toFixed(10) + ';const C2=' + DOVI_PQ_C2.toFixed(10) + ';const C3=' + DOVI_PQ_C3.toFixed(10) + ';',
-  'fn eotf(x:vec3f)->vec3f{let p=pow(max(x,vec3f(0.0)),vec3f(1.0/M2));return pow(max(p-C1,vec3f(0.0))/(C2-C3*p),vec3f(1.0/M1));}',
-  'fn oetf(y:vec3f)->vec3f{let p=pow(max(y,vec3f(0.0)),vec3f(M1));return pow((C1+C2*p)/(1.0+C3*p),vec3f(M2));}',
-  'fn reshape(c:i32,sig:vec3f)->f32{let s=sig[c];let one=vec4f(1.0);let z=vec4f(0.0);',
-  'let i=i32(dot(select(z,one,vec4f(s)>=u.piv[2*c]),one)+dot(select(z,one,vec4f(s)>=u.piv[2*c+1]),one));',
-  'let k=u.coef[c*8+i];var v:f32;',
-  'if(k.w==0.0){v=(k.z*s+k.y)*s+k.x;}else{let m=c*48+i32(k.y);let x=vec4f(sig.x*sig.y,sig.x*sig.z,sig.y*sig.z,sig.x*sig.y*sig.z);',
-  'v=k.x+dot(u.mmr[m].xyz,sig)+dot(u.mmr[m+1],x);',
-  'if(k.w>=2.0){v+=dot(u.mmr[m+2].xyz,sig*sig)+dot(u.mmr[m+3],x*x);}',
-  'if(k.w>=3.0){v+=dot(u.mmr[m+4].xyz,sig*sig*sig)+dot(u.mmr[m+5],x*x*x);}}',
-  'return clamp(v,u.rng[c].x,u.rng[c].y);}',
-  'fn tone(x0:f32)->f32{var x=(clamp(x0,u.tone.x,u.tone.y)-u.tone.x)/(u.tone.y-u.tone.x);let ks=u.knee.z;',
-  'if(ks<1.0&&x>=ks){let t=(x-ks)/(1.0-ks);let t2=t*t;let t3=t2*t;x=(2.0*t3-3.0*t2+1.0)*ks+(t3-2.0*t2+t)*(1.0-ks)+(-2.0*t3+3.0*t2)*u.knee.y;}',
-  'if(x<1.0){x+=u.knee.x*pow(1.0-x,u.knee.w);x=u.misc.y*(x-u.knee.x)+u.knee.x;}',
-  'return clamp(x*(u.tone.y-u.tone.x)+u.tone.x,u.tone.z,u.tone.w);}',
-  '@fragment fn fs(f:V)->@location(0) vec4f{let c=textureSampleBaseClampToEdge(tex,smp,f.uv).rgb;',
-  'let y=dot(c,vec3f(' + DOVI_CARRIER_KR + ',' + (1 - DOVI_CARRIER_KR - DOVI_CARRIER_KB).toFixed(10) + ',' + DOVI_CARRIER_KB + '));',
-  'let sig=clamp(vec3f(y,(c.b-y)/' + (2 - 2 * DOVI_CARRIER_KB).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ',(c.r-y)/' + (2 - 2 * DOVI_CARRIER_KR).toFixed(10) + '+' + DOVI_CARRIER_MID.toFixed(10) + ')*u.misc.x,vec3f(0.0),vec3f(1.0));',
-  'let lms=eotf(u.nl*(vec3f(reshape(0,sig),reshape(1,sig),reshape(2,sig))-u.off.xyz));',
-  'let lin=max(u.lms2rgb*lms,vec3f(0.0))*(10000.0/203.0);',
-  'let ipt=' + doviWgslMat(DOVI_LMS2IPT) + '*oetf(' + doviWgslMat(DOVI_RGB2020_LMS) + '*lin*(203.0/10000.0));',
-  'let i0=ipt.x;let i1=tone(i0);var h=vec2f(i0,i1);h=((h-6.0)*h+9.0)*h;',
-  'let rgb=' + doviWgslMat(DOVI_LMS_RGB709) + '*(eotf(' + doviWgslMat(DOVI_IPT2LMS) + '*vec3f(i1,ipt.yz*min(i0/i1,h.y/h.x)))*(10000.0/203.0));',
-  'return vec4f(rgb,1.0);}'
-].join(String.fromCharCode(10))
-const DOVI_P5_WGSL_FLOATS = 748
-// doviP5Uniforms in the DOVI_P5_WGSL struct layout: vec4 arrays, mat3x3f as three padded columns.
-function doviP5Pack (u) {
-  const f = new Float32Array(DOVI_P5_WGSL_FLOATS)
-  f.set(u.piv, 0)
-  for (let c = 0; c < 3; c++) f.set(u.rng.subarray(c * 2, c * 2 + 2), 24 + c * 4)
-  f.set(u.coef, 36)
-  f.set(u.mmr, 132)
-  for (let j = 0; j < 3; j++) {
-    for (let r = 0; r < 3; r++) {
-      f[708 + j * 4 + r] = u.nl[r * 3 + j]
-      f[720 + j * 4 + r] = u.lms2rgb[r * 3 + j]
-    }
-  }
-  f.set(u.off, 732)
-  f.set(u.tone, 736)
-  f.set(u.knee, 740)
-  f[744] = u.scale
-  f[745] = u.gain
-  return f
-}
-
-// Parameter sets by presentation time, from the worker's per-segment messages.
-function createDoviP5Frames (video) {
-  let frames = []
-  return {
-    ingest (buf) {
-      const add = doviP5Parse(buf)
-      if (!add || add.length === 0) return
-      add.sort((a, b) => a.pts - b.pts)
-      const lo = add[0].pts - 0.0005
-      const hi = add[add.length - 1].pts + 0.0005
-      const keepFrom = (video.currentTime || 0) - 30
-      frames = frames.filter(f => f.pts >= keepFrom && (f.pts < lo || f.pts > hi)).concat(add)
-      frames.sort((a, b) => a.pts - b.pts)
-    },
-    // The set of the last frame at or before t (1 ms slack for rounding of the 90 kHz clock).
-    pick (t) {
-      let lo = 0
-      let hi = frames.length - 1
-      if (hi < 0 || t < frames[0].pts - 0.001) return null
-      while (lo < hi) {
-        const mid = (lo + hi + 1) >> 1
-        if (frames[mid].pts <= t + 0.001) lo = mid
-        else hi = mid - 1
-      }
-      return frames[lo].set
-    }
-  }
-}
-
-// Draws each presented MSE frame keyed by requestVideoFrameCallback mediaTime: WebGPU with extended range on an HDR
-// screen, WebGL2 SDR otherwise or when WebGPU fails. It switches when the window moves between SDR and HDR screens.
-// onFail(err) runs once if the pass cannot draw any more (no WebGL2, or its context is lost).
-function createDoviP5 (video, onFail) {
-  if (typeof video.requestVideoFrameCallback !== 'function') throw new Error('no requestVideoFrameCallback')
-  const frames = createDoviP5Frames(video)
-  const hdrQuery = window.matchMedia('(dynamic-range: high)')
-  let out = null
-  let gen = 0
-  let cb = 0
-  let lastTime = -1
-  let stopped = false
-  const fail = err => { if (!stopped) onFail(err) }
-  const draw = t => {
-    const set = frames.pick(t)
-    if (!set || !out || !out.draw(set)) return false
-    lastTime = t
-    return true
-  }
-  const use = r => {
-    out?.stop()
-    out = r
-    if (lastTime >= 0) draw(lastTime)
-  }
-  const useGl = () => use(createDoviP5Gl(video, $('pDoviCanvas'), () => fail(new Error('WebGL context lost'))))
-  const choose = () => {
-    const g = ++gen
-    if (!hdrQuery.matches || !navigator.gpu) {
-      if (!out || out.hdr) useGl()
-      return
-    }
-    // WebGPU trouble (setup or a lost device) costs HDR only: the pass carries on in SDR.
-    const toSdr = err => {
-      if (stopped || g !== gen) return
-      gen++
-      console.warn('[peartube] dolby vision HDR pass, using SDR', err)
-      try { useGl() } catch (e) { fail(e) }
-    }
-    createDoviP5Gpu(video, $('pDoviHdrCanvas'), toSdr, () => !stopped && g === gen).then(r => {
-      if (!r) return
-      if (stopped || g !== gen) r.stop()
-      else use(r)
-    }, toSdr)
-  }
-  const onFrame = (now, meta) => {
-    cb = video.requestVideoFrameCallback(onFrame)
-    draw(meta.mediaTime)
-  }
-  // On an SDR screen a missing WebGL2 throws here, so the caller hears about it at once.
-  choose()
-  const onRange = () => { try { choose() } catch (e) { fail(e) } }
-  hdrQuery.addEventListener('change', onRange)
-  cb = video.requestVideoFrameCallback(onFrame)
-  return {
-    ingest (buf) { frames.ingest(buf) },
-    stop () {
-      stopped = true
-      gen++
-      hdrQuery.removeEventListener('change', onRange)
-      if (cb) { try { video.cancelVideoFrameCallback(cb) } catch {} cb = 0 }
-      out?.stop()
-      out = null
-    }
-  }
-}
-
-// HDR renderer: imports the frame as an external texture each draw and writes extended linear BT.709.
-// Every player shares the canvas, so the setup touches it only while current() says it still belongs to the pass
-// that asked; a setup that a stop or a newer setup replaced resolves to null and leaves the canvas alone.
-async function createDoviP5Gpu (video, canvas, onLost, current) {
-  const adapter = await navigator.gpu.requestAdapter()
-  if (!adapter) throw new Error('no WebGPU adapter')
-  const device = await adapter.requestDevice()
-  let stopped = false
-  let ctx = null
-  try {
-    const module = device.createShaderModule({ code: DOVI_P5_WGSL })
-    const errors = (await module.getCompilationInfo()).messages.filter(m => m.type === 'error')
-    if (errors.length) throw new Error('dovi wgsl: ' + errors.map(m => m.lineNum + ': ' + m.message).join('; '))
-    const pipeline = await device.createRenderPipelineAsync({
-      layout: 'auto',
-      vertex: { module, entryPoint: 'vs' },
-      fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba16float' }] },
-      primitive: { topology: 'triangle-list' }
-    })
-    if (!current()) {
-      stopped = true
-      device.destroy()
-      return null
-    }
-    ctx = canvas.getContext('webgpu')
-    if (!ctx) throw new Error('no WebGPU canvas context')
-    // Extended tone mapping keeps values above 1 (SDR white) up to the screen's HDR headroom.
-    ctx.configure({ device, format: 'rgba16float', colorSpace: 'srgb-linear', toneMapping: { mode: 'extended' }, alphaMode: 'opaque' })
-    if (ctx.getConfiguration?.().toneMapping?.mode !== 'extended') throw new Error('no extended-range canvas')
-    const sampler = device.createSampler({ magFilter: 'linear', minFilter: 'linear' })
-    const ubuf = device.createBuffer({ size: DOVI_P5_WGSL_FLOATS * 4, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
-    const packed = new WeakMap()
-    let bound = null
-    device.lost.then(info => { if (!stopped) onLost(new Error('WebGPU device lost: ' + info.message)) })
-    return {
-      hdr: true,
-      draw (set) {
-        const w = video.videoWidth
-        const h = video.videoHeight
-        if (!w || !h) return false
-        if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
-        let f = packed.get(set)
-        if (!f) { f = doviP5Pack(doviP5Uniforms(set, true)); packed.set(set, f) }
-        if (f !== bound) { device.queue.writeBuffer(ubuf, 0, f); bound = f }
-        const bindGroup = device.createBindGroup({
-          layout: pipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: sampler },
-            { binding: 1, resource: device.importExternalTexture({ source: video }) },
-            { binding: 2, resource: { buffer: ubuf } }
-          ]
-        })
-        const enc = device.createCommandEncoder()
-        const pass = enc.beginRenderPass({ colorAttachments: [{ view: ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] })
-        pass.setPipeline(pipeline)
-        pass.setBindGroup(0, bindGroup)
-        pass.draw(3)
-        pass.end()
-        device.queue.submit([enc.finish()])
-        canvas.style.display = 'block'
-        return true
-      },
-      stop () {
-        stopped = true
-        canvas.style.display = 'none'
-        ctx.unconfigure()
-        device.destroy()
-      }
-    }
-  } catch (err) {
-    stopped = true
-    ctx?.unconfigure()
-    device.destroy()
-    throw err
-  }
-}
-
-// SDR renderer: DOVI_P5_FS on a WebGL2 canvas, the frame uploaded as RGBA16F.
-function createDoviP5Gl (video, canvas, onLost) {
-  const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false, preserveDrawingBuffer: false })
-  if (!gl || gl.isContextLost()) throw new Error('no WebGL2 context')
-  const compile = (type, src) => {
-    const s = gl.createShader(type)
-    gl.shaderSource(s, src)
-    gl.compileShader(s)
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error('dovi shader: ' + gl.getShaderInfoLog(s))
-    return s
-  }
-  const prog = gl.createProgram()
-  const shaders = [
-    compile(gl.VERTEX_SHADER, '#version 300 es' + String.fromCharCode(10) + 'in vec2 a_pos;out vec2 v_uv;void main(){v_uv=vec2(a_pos.x*0.5+0.5,0.5-a_pos.y*0.5);gl_Position=vec4(a_pos,0.0,1.0);}'),
-    compile(gl.FRAGMENT_SHADER, DOVI_P5_FS)
-  ]
-  for (const s of shaders) gl.attachShader(prog, s)
-  gl.linkProgram(prog)
-  // The linked program keeps the code; the shader objects are not needed after the link.
-  for (const s of shaders) { gl.detachShader(prog, s); gl.deleteShader(s) }
-  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error('dovi link: ' + gl.getProgramInfoLog(prog))
-  gl.useProgram(prog)
-  const quad = gl.createBuffer()
-  gl.bindBuffer(gl.ARRAY_BUFFER, quad)
-  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW)
-  const aPos = gl.getAttribLocation(prog, 'a_pos')
-  gl.enableVertexAttribArray(aPos)
-  gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0)
-  const tex = gl.createTexture()
-  gl.activeTexture(gl.TEXTURE0)
-  gl.bindTexture(gl.TEXTURE_2D, tex)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-  const loc = {}
-  for (const n of ['u_tex', 'u_scale', 'u_piv', 'u_rng', 'u_coef', 'u_mmr', 'u_nl', 'u_off', 'u_lms2rgb', 'u_tone', 'u_knee', 'u_gain']) loc[n] = gl.getUniformLocation(prog, n)
-  gl.uniform1i(loc.u_tex, 0)
-  const uniformsOf = new WeakMap()
-  let bound = null
-  const bind = set => {
-    let u = uniformsOf.get(set)
-    if (!u) { u = doviP5Uniforms(set); uniformsOf.set(set, u) }
-    if (u === bound) return
-    bound = u
-    gl.uniform1f(loc.u_scale, u.scale)
-    gl.uniform4fv(loc.u_piv, u.piv)
-    gl.uniform2fv(loc.u_rng, u.rng)
-    gl.uniform4fv(loc.u_coef, u.coef)
-    gl.uniform4fv(loc.u_mmr, u.mmr)
-    gl.uniformMatrix3fv(loc.u_nl, true, u.nl)
-    gl.uniform3fv(loc.u_off, u.off)
-    gl.uniformMatrix3fv(loc.u_lms2rgb, true, u.lms2rgb)
-    gl.uniform4fv(loc.u_tone, u.tone)
-    gl.uniform4fv(loc.u_knee, u.knee)
-    gl.uniform1f(loc.u_gain, u.gain)
-  }
-  const lost = () => onLost()
-  canvas.addEventListener('webglcontextlost', lost, { once: true })
-  return {
-    draw (set) {
-      const w = video.videoWidth
-      const h = video.videoHeight
-      if (!w || !h) return false
-      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h }
-      gl.viewport(0, 0, w, h)
-      bind(set)
-      // A float texture keeps the 10-bit carrier codes; an 8-bit upload bands the IPT signal.
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, gl.RGBA, gl.HALF_FLOAT, video)
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-      canvas.style.display = 'block'
-      return true
-    },
-    stop () {
-      canvas.removeEventListener('webglcontextlost', lost)
-      bound = null
-      canvas.style.display = 'none'
-      gl.deleteTexture(tex)
-      gl.deleteBuffer(quad)
-      gl.deleteProgram(prog)
-    }
-  }
-}
-function stopDoviP5 (p) {
-  if (!p?.doviP5) return
-  p.doviP5.stop()
-  p.doviP5 = null
-}
-// Without the pass the carrier plays with wrong colours: say so once instead of retrying every segment.
-function failDoviP5 (p, err) {
-  stopDoviP5(p)
-  if (p.doviP5Failed) return
-  p.doviP5Failed = true
-  console.warn('[peartube] dolby vision pass', err)
-  p.updateBadge?.()
-  tellDoviP5Failure(p)
-}
-// Start-up statuses replace the toast, so it waits until playback runs; the next parameters message retries.
-function tellDoviP5Failure (p) {
-  if (!p.doviP5Failed || p.doviP5Told || !p.primed) return
-  p.doviP5Told = true
-  showStatus('Dolby Vision colours are not available in this browser', true)
-}
-
-function audioOutTime (ctx) {
-  if (!ctx) return 0
-  const ts = ctx.getOutputTimestamp ? ctx.getOutputTimestamp() : null
-  return (ts && ts.contextTime > 0) ? ts.contextTime : ctx.currentTime
-}
-// One shared WASM Worker, compiled when a Play button is about to be used, so playback opens without a compile wait.
+${audioOutTime}
 const ASSET_VER = ${JSON.stringify(ASSET_VER)}
 let sharedWorker = null
 let workerWarm = false
@@ -12693,7 +8581,6 @@ function showStatus (text, isErr = false, persistent = false) {
     }, 4500)
   }
 }
-// Stage texts that only describe a wait; the first frame or the 'playing' event after it clears them.
 function isResumeClearedStatus (text) {
   return text === 'Buffering…' || text === 'Loading full codec pack…'
 }
@@ -12707,469 +8594,20 @@ function hideStatus () {
   $('pBackdrop')?.classList.remove('vis')
 }
 
-const SKIP_INTRO_RE = /\\b(intro|opening|theme|title\\s+sequence|op)\\b/i
-const SKIP_RECAP_RE = /\\b(recap|previously\\s+on)\\b/i
-const SKIP_CREDITS_RE = /\\b(credits|outro|ending|end\\s+credits|preview|next\\s+time)\\b/i
-
-function skipChapterBounds (ch, durSec) {
-  if (!ch || typeof ch !== 'object') return null
-  const title = String(ch.title || ch.name || '').trim()
-  const start = Number(ch.start ?? ch.startSec ?? ch.start_sec)
-  let end = Number(ch.end ?? ch.endSec ?? ch.end_sec)
-  if (!Number.isFinite(start) || start < 0) return null
-  if (!Number.isFinite(end) || end <= start) end = durSec > start ? durSec : NaN
-  if (!Number.isFinite(end) || end <= start) return null
-  return { title, start, end }
-}
-
-function detectSkipIntro (posSec, durSec, chapters, isEpisode) {
-  if (!Number.isFinite(posSec) || !Number.isFinite(durSec) || durSec <= 0) return null
-  const list = Array.isArray(chapters) ? chapters : []
-  const maxStart = Math.min(durSec * 0.35, 600)
-  let hasIntroChapter = false
-  for (const ch of list) {
-    const b = skipChapterBounds(ch, durSec)
-    if (!b || !b.title) continue
-    const len = b.end - b.start
-    if (b.start > maxStart || len < 8 || len > 240) continue
-    const isRecap = SKIP_RECAP_RE.test(b.title)
-    const isIntro = !isRecap && SKIP_INTRO_RE.test(b.title)
-    if (!isRecap && !isIntro) continue
-    hasIntroChapter = true
-    if (posSec >= b.start && posSec < b.end - 1.5) {
-      const kind = isRecap ? 'recap' : 'intro'
-      return {
-        kind,
-        label: isRecap ? 'Skip Recap' : 'Skip Intro',
-        targetSec: b.end,
-        key: kind + ':' + Math.round(b.start) + '-' + Math.round(b.end)
-      }
-    }
-  }
-  if (!hasIntroChapter && isEpisode && durSec >= 720 && posSec >= 0 && posSec < 95) {
-    return {
-      kind: 'intro',
-      label: 'Skip Intro',
-      targetSec: Math.min(posSec + 85, durSec - 30),
-      key: 'intro:fallback'
-    }
-  }
-  return null
-}
-
-function detectSkipCredits (posSec, durSec, chapters, isEpisode, hasNext, nextTitle) {
-  if (!hasNext) return null
-  if (!Number.isFinite(posSec) || !Number.isFinite(durSec) || durSec <= 0) return null
-  const list = Array.isArray(chapters) ? chapters : []
-  const minStart = durSec * 0.65
-  let hasCreditsChapter = false
-  for (const ch of list) {
-    const b = skipChapterBounds(ch, durSec)
-    if (!b || !b.title) continue
-    if (b.start < minStart || b.start >= durSec) continue
-    if (!SKIP_CREDITS_RE.test(b.title)) continue
-    hasCreditsChapter = true
-    if (posSec >= b.start) {
-      return {
-        kind: 'credits',
-        label: 'Skip Credits · Next Episode',
-        nextTitle: nextTitle || '',
-        key: 'credits:' + Math.round(b.start)
-      }
-    }
-  }
-  if (!hasCreditsChapter && isEpisode) {
-    const remaining = durSec - posSec
-    const longHit = durSec >= 900 && remaining <= 60 && posSec >= 60
-    const shortHit = durSec >= 240 && remaining <= 30 && posSec >= 30
-    if (longHit || shortHit) {
-      return {
-        kind: 'credits',
-        label: 'Next Episode',
-        nextTitle: nextTitle || '',
-        key: 'credits:fallback'
-      }
-    }
-  }
-  return null
-}
-
-function hideSkipPrompt () {
-  const box = $('pSkipPrompt')
-  if (box) box.hidden = true
-  if (player) {
-    player.activeSkipPrompt = null
-    player.lastSkipKey = ''
-    player.lastSkipText = ''
-  }
-}
-
-function updateSkipPrompt (p, now) {
-  const box = p?.dom?.skipPrompt || $('pSkipPrompt')
-  const btn = p?.dom?.skipActBtn || $('pSkipActBtn')
-  if (!box || !btn || !p) return
-  if (!p.primed || p.ended || !(p.duration > 0)) {
-    if (p.lastSkipKey || !box.hidden) hideSkipPrompt()
-    return
-  }
-  const chapters = (p.manifest && Array.isArray(p.manifest.chapters) && p.manifest.chapters) ||
-    (p.entry && Array.isArray(p.entry.chapters) && p.entry.chapters) || []
-  let prompt = detectSkipIntro(now, p.duration, chapters, p.isEpisode)
-  if (!prompt && videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length) {
-    prompt = detectSkipCredits(now, p.duration, chapters, p.isEpisode, true, '')
-    if (prompt) {
-      const next = nextQueuedVideo()
-      if (next) prompt.nextTitle = next.title || 'Next episode'
-      else prompt = null
-    }
-  }
-  if (prompt && p.dismissedSkipKeys && p.dismissedSkipKeys.has(prompt.key)) prompt = null
-  p.activeSkipPrompt = prompt
-  const nextKey = prompt ? prompt.key : ''
-  const nextText = prompt ? prompt.label : ''
-  if (nextKey === p.lastSkipKey && nextText === p.lastSkipText) return
-  p.lastSkipKey = nextKey
-  p.lastSkipText = nextText
-  if (prompt) {
-    btn.textContent = nextText
-    btn.title = prompt.nextTitle ? 'Up next: ' + prompt.nextTitle : nextText
-    box.hidden = false
-    if (!overlay && !$('playerModal').classList.contains('mini')) {
-      btn.focus({ preventScroll: true })
-    }
-  } else {
-    box.hidden = true
-  }
-}
-// chapter-nav:begin
-// Chapter logic for the seek bar, Now card, filmstrip, and See all sheet. All times are seconds.
-// Chapter bounds, the same rule on every surface: drop bad and duplicate starts and starts at or past the end;
-// keep an explicit end clamped to the next start and the duration; else end at the next start, else the duration;
-// a last chapter with neither stays open (end Infinity) until the duration is known; zero-length spans go.
-function chapterList (chapters, durSec) {
-  const raw = []
-  for (const ch of Array.isArray(chapters) ? chapters : []) {
-    if (!ch || typeof ch !== 'object') continue
-    const start = Number(ch.start ?? ch.startSec ?? ch.start_sec)
-    if (!Number.isFinite(start) || start < 0 || (durSec > 0 && start >= durSec)) continue
-    raw.push({ title: String(ch.title || ch.name || '').trim(), start, end: Number(ch.end ?? ch.endSec ?? ch.end_sec) })
-  }
-  raw.sort((a, b) => a.start - b.start)
-  const kept = raw.filter((ch, i) => i === 0 || ch.start > raw[i - 1].start)
-  const out = []
-  for (let i = 0; i < kept.length; i++) {
-    const ch = kept[i]
-    const limit = Math.min(i + 1 < kept.length ? kept[i + 1].start : Infinity, durSec > 0 ? durSec : Infinity)
-    const end = Number.isFinite(ch.end) && ch.end > ch.start ? Math.min(ch.end, limit) : limit
-    if (!(end > ch.start)) continue
-    out.push({ index: out.length, title: ch.title || 'Chapter ' + (out.length + 1), start: ch.start, end })
-  }
-  return out
-}
-// Seek bar gaps as fractions of the whole: one at each chapter start above 0 (a late first start too), and one
-// at each end that leaves uncovered time before the next start. One chapter needs no gaps. Phone, TV, iOS and
-// desktop cut the bar at the same bounds.
-function chapterGaps (list, durSec) {
-  if (!(durSec > 0) || list.length < 2) return []
-  const at = []
-  list.forEach((ch, i) => {
-    if (ch.start > 0) at.push(ch.start / durSec)
-    const next = list[i + 1]
-    if (ch.end < durSec && (!next || ch.end < next.start)) at.push(ch.end / durSec)
-  })
-  return at
-}
-// The chapter that holds the position, or -1 before the first chapter, in uncovered time, and after the last.
-// The last chapter keeps its final instant, so a finished title still shows it.
-function currentChapterIndex (list, posSec) {
-  for (const ch of list) {
-    if (posSec >= ch.start && (posSec < ch.end || (ch.index === list.length - 1 && posSec === ch.end))) return ch.index
-  }
-  return -1
-}
-// The chapter the Now card names: the current one, else the next to start, else the last.
-function shownChapterIndex (list, posSec) {
-  const idx = currentChapterIndex(list, posSec)
-  if (idx >= 0 || !list.length) return idx
-  const next = list.find(ch => ch.start > posSec)
-  return next ? next.index : list.length - 1
-}
-// Watched means the furthest position ever reached (not the resume point) is at or past the chapter end.
-// The end is always after the start, so a chapter never entered is never watched.
-function chapterWatched (ch, furthestSec) {
-  return Number.isFinite(furthestSec) && furthestSec >= ch.end
-}
-// Old records have no far; their resume point is a known lower bound.
-function storedFurthest (w) {
-  return w ? Math.max(Number(w.far) || 0, Number(w.at) || 0) : 0
-}
-// The skip prompts' classifiers name the tag.
-function chapterTag (title) {
-  const t = String(title || '')
-  if (SKIP_INTRO_RE.test(t)) return 'Intro'
-  if (SKIP_RECAP_RE.test(t)) return 'Recap'
-  if (SKIP_CREDITS_RE.test(t)) return 'Credits'
-  return ''
-}
-// chapter-nav:end
-
-// chapter-frames:begin
-// Where a library entry came from: the Discover YouTube page it was added from, kept in this browser only. Only a
-// Discover clip id counts: the relay makes it from the page URL (clip:<16 hex>), so it names that source alone. A
-// shared catalog id (imdb:, a show) can hold files from other sources, so those entries keep the fallback tiles.
-const ENTRY_SOURCE_KEY = 'peartube-entry-source'
-const ENTRY_SOURCE_MAX = 500
-function entrySources () {
-  try {
-    const v = JSON.parse(localStorage.getItem(ENTRY_SOURCE_KEY) || '{}')
-    return v && typeof v === 'object' && !Array.isArray(v) ? v : {}
-  } catch { return {} }
-}
-function isYoutubePageUrl (url) {
-  try {
-    const u = new URL(url)
-    return u.protocol === 'https:' && ['www.youtube.com', 'youtube.com', 'm.youtube.com', 'youtu.be'].includes(u.hostname)
-  } catch { return false }
-}
-const SOURCE_ID_RE = /^clip:[0-9a-f]{16}$/
-function rememberEntrySource (acquireId, url) {
-  if (typeof acquireId !== 'string' || !SOURCE_ID_RE.test(acquireId.toLowerCase()) || !isYoutubePageUrl(url)) return
-  const all = entrySources()
-  const id = acquireId.toLowerCase()
-  delete all[id]
-  all[id] = url
-  const keys = Object.keys(all)
-  for (let i = 0; i < keys.length - ENTRY_SOURCE_MAX; i++) delete all[keys[i]]
-  try { localStorage.setItem(ENTRY_SOURCE_KEY, JSON.stringify(all)) } catch {}
-}
-function entrySourceUrl (entry) {
-  const id = entry && typeof entry.id === 'string' && SOURCE_ID_RE.test(entry.id.toLowerCase()) ? entry.id.toLowerCase() : ''
-  const url = id ? entrySources()[id] : ''
-  return isYoutubePageUrl(url) ? url : ''
-}
-// A frame a little into the chapter skips the fade at its first second.
-function chapterFrameTime (ch) { return ch.start + Math.min(5, (ch.end - ch.start) / 4) }
-// One cell of a storyboard sprite sheet: sheet path, grid cell, and the pixel crop inside the sheet.
-function storyboardFrame (sb, tSec) {
-  if (!sb || !(sb.intervalMs > 0) || !(sb.count > 0) || !(sb.cols > 0) || !(sb.rows > 0) || !Array.isArray(sb.sheets)) return null
-  const per = sb.cols * sb.rows
-  const idx = Math.min(sb.count - 1, Math.max(0, Math.floor((tSec * 1000) / sb.intervalMs)))
-  const sheet = Math.floor(idx / per)
-  if (!sb.sheets[sheet]) return null
-  const cell = idx % per
-  const col = cell % sb.cols
-  const row = Math.floor(cell / sb.cols)
-  return { url: sb.sheets[sheet], col, row, cols: sb.cols, x: col * sb.width, y: row * sb.height, w: sb.width, h: sb.height }
-}
-// After playback starts: one storyboardOnly watch call for an entry with a known source. The relay answers null
-// while a privacy mode blocks clearnet metadata; every sheet must be a relay path.
-async function loadEntryStoryboard (p, onReady) {
-  const url = entrySourceUrl(p.entry)
-  if (!url || p.storyboardAsked) return
-  p.storyboardAsked = true
-  let res = null
-  try { res = await api('/v1/discover/watch', { body: { url, storyboardOnly: true } }) } catch { return }
-  const sb = res && res.storyboard
-  if (!sb || !Array.isArray(sb.sheets) || sb.sheets.length === 0 || !sb.sheets.every(isRelayThumbPath)) return
-  p.storyboard = sb
-  onReady()
-}
-// Sheets are owner-only on the relay, so a plain img src fails behind a token: each sheet is fetched once with the
-// token and shown from a blob URL. Null until it loads (or when it fails); onReady runs once it is there.
-function chapterSheetUrl (p, path, onReady) {
-  if (!p.sheetUrls) p.sheetUrls = new Map()
-  if (p.sheetUrls.has(path)) return p.sheetUrls.get(path)
-  p.sheetUrls.set(path, null)
-  fetch(path, { headers: authHeaders() })
-    .then(res => res.status === 200 ? res.blob() : null)
-    .then(blob => {
-      if (!blob) return
-      const u = URL.createObjectURL(blob)
-      if (p.sheetsClosed) { URL.revokeObjectURL(u); return }
-      p.sheetUrls.set(path, u)
-      onReady()
-    })
-    .catch(() => {})
-  return null
-}
-function releaseChapterSheets (p) {
-  p.sheetsClosed = true
-  for (const u of p.sheetUrls ? p.sheetUrls.values() : []) if (u) URL.revokeObjectURL(u)
-}
-// The frame source for a chapter tile: storyboard sprites (Discover YouTube). A relay chapter sheet or a one-frame
-// decode answers here later. Null means the tile keeps its fallback (the chapter number on a tint).
-const chapterFrameSource = {
-  frameFor (p, ch) { return storyboardFrame(p && p.storyboard, chapterFrameTime(ch)) }
-}
-// Puts the frame into one tile once its sheet is there. The sheet is scaled so one cell fills the tile.
-function fillChapterFrame (p, el, ch, onReady) {
-  if (el.querySelector('img')) return
-  const f = chapterFrameSource.frameFor(p, ch)
-  if (!f) return
-  el.style.aspectRatio = f.w + ' / ' + f.h
-  const src = chapterSheetUrl(p, f.url, onReady)
-  if (!src) return
-  const img = document.createElement('img')
-  img.alt = ''
-  img.decoding = 'async'
-  img.src = src
-  img.style.cssText = 'position:absolute;max-width:none;height:auto;width:' + (f.cols * 100) + '%;left:' + (-f.col * 100) + '%;top:' + (-f.row * 100) + '%'
-  img.onerror = () => img.remove()
-  el.insertBefore(img, el.querySelector('.p-ch-at'))
-}
-// When the storyboard or a sheet arrives: only the images of the tiles on screen change, so the focused chapter
-// button and the scroll of the strip stay where the user left them.
-function paintChapterFrames (p, root, list) {
-  for (const el of root.querySelectorAll('.p-ch-frame[data-ch]')) {
-    const ch = list[Number(el.dataset.ch)]
-    if (ch) fillChapterFrame(p, el, ch, () => paintChapterFrames(p, root, list))
-  }
-}
-// chapter-frames:end
-function refreshChapterFrames (p) {
-  if (player === p) paintChapterFrames(p, $('playerModal'), playerChapters(p))
-}
-function chapterFrameEl (p, ch, done) {
-  const el = h('div', { class: 'p-ch-frame', 'data-ch': String(ch.index) }, h('span', { class: 'p-ch-num' }, String(ch.index + 1)))
-  el.append(h('span', { class: 'p-ch-at' }, fmtClock(ch.start)))
-  if (done) el.append(h('span', { class: 'p-ch-check', 'aria-label': 'Watched' }, '✓'))
-  fillChapterFrame(p, el, ch, () => refreshChapterFrames(p))
-  return el
-}
-function playerChapters (p) {
-  const src = (p.manifest && Array.isArray(p.manifest.chapters) && p.manifest.chapters.length && p.manifest.chapters) ||
-    (p.entry && Array.isArray(p.entry.chapters) && p.entry.chapters.length && p.entry.chapters) ||
-    (p.entry && p.entry._discoverWatch && Array.isArray(p.entry._discoverWatch.chapters) && p.entry._discoverWatch.chapters) || []
-  if (p.chapterSrc !== src || p.chapterDur !== p.duration) {
-    p.chapterSrc = src
-    p.chapterDur = p.duration
-    p.chapterList = chapterList(src, p.duration)
-    p.chapterUiKey = ''
-    const gaps = chapterGaps(p.chapterList, p.duration)
-    const marks = () => gaps.map(at => {
-      const gap = h('span')
-      gap.style.left = (at * 100) + '%'
-      return gap
-    })
-    $('pSeekSegs').replaceChildren(...marks())
-    $('pMiniSeekSegs').replaceChildren(...marks())
-    $('pChaptersBtn').hidden = gaps.length === 0
-    if (!gaps.length) closeChapterViews()
-  }
-  return p.chapterList
-}
-function chapterFurthest (p, now) {
-  p.furthest = Math.max(p.furthest || 0, storedFurthest(p.entry ? watchStore[watchId(p.entry)] : null), now || 0)
-  return p.furthest
-}
-const chapterEndsAt = secs => new Date(Date.now() + Math.max(0, secs) * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
-function chapterTitleLine (ch) {
-  const tag = chapterTag(ch.title)
-  return h('div', { class: 'p-ch-title', title: ch.title }, (ch.index + 1) + ' ' + ch.title, tag ? h('span', { class: 'p-ch-tag' }, tag) : null)
-}
-// mode is NOW inside a chapter; in uncovered time the card names the next chapter (UP NEXT) or the last (ENDED).
-function renderChapterPanel (p, list, idx, far, mode) {
-  const cur = list[idx]
-  const next = list[cur.index + 1]
-  const pill = mode + ' · '
-  const now = h('div', { class: 'p-ch-now' },
-    chapterFrameEl(p, cur, false),
-    h('div', { style: 'display:grid;gap:4px;min-width:0' },
-      h('div', null, h('span', { class: 'p-ch-pill' }, pill + (cur.index + 1) + ' of ' + list.length)),
-      chapterTitleLine(cur),
-      h('div', { class: 'p-ch-prog' }, h('i', { 'data-ch-prog': cur.index })),
-      h('div', { class: 'p-ch-sub', 'data-ch-left': cur.index, 'data-ch-ends': '1' })),
-    next ? h('button', { class: 'p-ch-next', 'aria-label': 'Next chapter: ' + next.title, onpointerenter: () => prewarmSeek(next.start, false), onpointerdown: () => prewarmSeek(next.start, true), onclick: () => seekTo(next.start) }, 'Next ⏭', h('b', null, fmtClock(next.start))) : h('span'))
-  const strip = h('div', { class: 'p-ch-strip', role: 'list', 'aria-label': 'Chapters' },
-    list.map(ch => {
-      const done = ch.index !== cur.index && chapterWatched(ch, far)
-      return h('button', { class: 'p-ch-card' + (ch.index === cur.index ? ' cur' : '') + (done ? ' done' : ''), role: 'listitem', 'data-ch': ch.index, onpointerenter: () => prewarmSeek(ch.start, false), onpointerdown: () => prewarmSeek(ch.start, true), onclick: () => seekTo(ch.start) },
-        chapterFrameEl(p, ch, done),
-        chapterTitleLine(ch),
-        ch.index === cur.index
-          ? [h('div', { class: 'p-ch-sub', 'data-ch-left': ch.index }), h('div', { class: 'p-ch-prog' }, h('i', { 'data-ch-prog': ch.index }))]
-          : h('div', { class: 'p-ch-sub' }, fmtClock(ch.end - ch.start)))
-    }),
-    h('button', { class: 'btn quiet p-ch-all', onclick: () => openChapterSheet() }, 'See all'))
-  $('pChapters').replaceChildren(now, strip)
-  const card = strip.querySelector('.p-ch-card.cur')
-  if (card) strip.scrollLeft = Math.max(0, card.offsetLeft - (strip.clientWidth - card.clientWidth) / 2)
-}
-function renderChapterSheet (p, list, idx, far, now) {
-  const cur = list[idx]
-  let watchedLead = 0
-  while (watchedLead < cur.index && chapterWatched(list[watchedLead], far)) watchedLead++
-  const fold = watchedLead >= 2 && !p.chapterSheetUnfold
-  const longest = Math.max(...list.map(ch => ch.end - ch.start))
-  const rows = list.filter(ch => !fold || ch.index >= watchedLead).map(ch => {
-    const done = ch.index !== cur.index && chapterWatched(ch, far)
-    const len = ch.end - ch.start
-    const lenBar = h('i')
-    lenBar.style.width = Math.max(4, (len / longest) * 100) + '%'
-    return h('button', { class: 'p-cs-row' + (ch.index === cur.index ? ' cur' : '') + (done ? ' done' : ''), 'data-ch': ch.index, onpointerenter: () => prewarmSeek(ch.start, false), onpointerdown: () => prewarmSeek(ch.start, true), onclick: () => seekTo(ch.start) },
-      chapterFrameEl(p, ch, done),
-      h('div', { style: 'min-width:0' },
-        chapterTitleLine(ch),
-        ch.index === cur.index
-          ? h('div', { class: 'p-ch-sub', 'data-ch-left': ch.index, 'data-ch-playing': '1' })
-          : h('div', { class: 'p-ch-sub' }, fmtClock(ch.start) + ' · ' + fmtClock(len)),
-        h('div', { class: 'p-cs-len' }, lenBar)))
-  })
-  $('pChapterSheet').replaceChildren(
-    h('header', null,
-      h('div', null, h('h3', null, 'Chapters'),
-        h('div', { class: 'p-ch-sub' }, plural(list.length, 'chapter', 'chapters') + ' · ' + timeLeft(p.duration).replace(/ left$/, '') + ' · ' + fmtClock(Math.max(0, p.duration - now)) + ' left')),
-      h('button', { class: 'btn quiet', 'aria-label': 'Close chapters', onclick: () => closeChapterSheet() }, '×')),
-    fold
-      ? h('div', { class: 'p-cs-fold' }, 'Chapters 1–' + watchedLead + ' watched',
-        h('button', { class: 'btn quiet', onclick: () => { p.chapterSheetUnfold = true; p.chapterUiKey = ''; updateChapterUi(p, p.currentMediaTime()) } }, 'Show'))
-      : null,
-    rows)
-}
-// Runs once a second from the player tick: a full redraw only when the chapter or the watched set changes.
-function updateChapterUi (p, now) {
-  const list = playerChapters(p)
-  const panelOpen = !$('pChapters').hidden
-  const sheetOpen = !$('pChapterSheet').hidden
-  if (list.length < 2 || (!panelOpen && !sheetOpen)) return
-  const far = chapterFurthest(p, now)
-  const idx = shownChapterIndex(list, now)
-  const ch = list[idx]
-  const live = currentChapterIndex(list, now) === idx
-  const ahead = !live && ch.start > now
-  const mode = live ? 'NOW' : ahead ? 'UP NEXT' : 'ENDED'
-  const watched = list.reduce((n, c) => n + (chapterWatched(c, far) ? 1 : 0), 0)
-  const key = idx + ':' + mode + ':' + watched + ':' + panelOpen + ':' + sheetOpen + ':' + Boolean(p.chapterSheetUnfold)
-  if (key !== p.chapterUiKey) {
-    p.chapterUiKey = key
-    if (panelOpen) renderChapterPanel(p, list, idx, far, mode)
-    if (sheetOpen) renderChapterSheet(p, list, idx, far, now)
-  }
-  const left = Math.max(0, ch.end - now)
-  const frac = live ? Math.min(1, Math.max(0, (now - ch.start) / (ch.end - ch.start))) : ahead ? 0 : 1
-  for (const el of $('playerModal').querySelectorAll('[data-ch-prog]')) el.style.width = (frac * 100) + '%'
-  for (const el of $('playerModal').querySelectorAll('[data-ch-left]')) {
-    el.textContent = ahead
-      ? 'Starts in ' + fmtClock(ch.start - now)
-      : live ? (el.dataset.chPlaying ? 'Playing · ' : '') + fmtClock(left) + ' left' + (el.dataset.chEnds ? ' · ends ' + chapterEndsAt(left) : '') : 'Ended'
-  }
-}
-function openChapterSheet () {
-  if (!player) return
-  $('pChapterSheet').hidden = false
-  player.chapterUiKey = ''
-  updateChapterUi(player, player.currentMediaTime())
-  $('pChapterSheet').querySelector('.p-cs-row.cur')?.scrollIntoView({ block: 'center' })
-}
-function closeChapterSheet () {
-  $('pChapterSheet').hidden = true
-  if (!$('pChapters').hidden) $('pChapters').querySelector('.p-ch-all')?.focus({ preventScroll: true })
-}
-function closeChapterViews () {
-  $('pChapters').hidden = true
-  $('pChapterSheet').hidden = true
-  $('pChaptersBtn').setAttribute('aria-expanded', 'false')
-}
+${CHAPTERS_SRC}
+function hideSkipPrompt () { chapterUi.hideSkip() }
+const chapterUi = createChapterUi({
+  $, h, fmtClock, fmtEndsAtClock, plural, timeLeft,
+  getPlayer: () => player, isOverlayOpen: () => Boolean(overlay),
+  hasNextQueued: () => videoQueueIdx >= 0 && videoQueueIdx + 1 < videoQueue.length,
+  nextQueuedVideo, getStoredWatch: entry => (entry ? watchStore[watchId(entry)] : null),
+  prewarmSeek, seekTo
+})
+const {
+  updateSkip: updateSkipPrompt, refreshFrames: refreshChapterFrames,
+  playerChapters, updateUi: updateChapterUi, openSheet: openChapterSheet,
+  closeSheet: closeChapterSheet, closeViews: closeChapterViews
+} = chapterUi
 function nowWallMs () { return (performance.timeOrigin || 0) + performance.now() }
 function getWorker () {
   clearTimeout(workerIdleTimer)
@@ -13187,8 +8625,6 @@ function getWorker () {
   }
   return sharedWorker
 }
-// Warm the WASM engine immediately on boot so worker + WASM grab the first HTTP/1.1 sockets
-// before library posters load, and compile before Play is clicked.
 if (typeof Worker === 'function') {
   try { getWorker() } catch {}
 }
@@ -13301,41 +8737,9 @@ function setMiniPlayer (mini) {
   if (typeof syncPlayerBarHeight === 'function') syncPlayerBarHeight()
 }
 
-// Pure Web Audio unlock and sample-rate policy helpers (unit-tested directly from src/ui.js).
-function createAudioContext (AudioCtx, rate) {
-  if (!AudioCtx) return null
-  if (rate > 0) {
-    try { return new AudioCtx({ sampleRate: rate, latencyHint: 'playback' }) } catch {}
-  }
-  try { return new AudioCtx({ latencyHint: 'playback' }) } catch {}
-  try { return new AudioCtx() } catch { return null }
-}
-
-function trySwitchAudioContext (p, targetRate, makeCtx, hasUserActivation) {
-  if (!p?.audioCtx || p.audioStarted || p.audioRateChecked) return false
-  if (!(targetRate > 0) || targetRate === p.audioCtx.sampleRate) return false
-  p.audioRateChecked = true
-  const prev = p.audioCtx
-  const prevRunning = prev.state === 'running'
-  // Never replace a running AudioContext outside a live user activation: on low-MEI origins
-  // (such as a LAN IP), the replacement context starts suspended and silences playback.
-  if (prevRunning && !hasUserActivation) return false
-  const next = makeCtx(targetRate)
-  if (!next || !next.audioCtx) return false
-  if (prevRunning && next.audioCtx.state !== 'running') {
-    try { next.audioCtx.close() } catch {}
-    return false
-  }
-  try { prev.onstatechange = null } catch {}
-  try { p.gainNode?.disconnect?.() } catch {}
-  Object.assign(p, next)
-  try { prev.close() } catch {}
-  return true
-}
-
-function createAudioResampler () {
-  return { prevL: 0, prevR: 0, phase: 0, srcRate: 0, hasPrev: false }
-}
+${createAudioContext}
+${trySwitchAudioContext}
+${createAudioResampler}
 
 function applyEdgeFade (L, R, rate, fadeIn) {
   const len = Math.min(L.length, R.length)
@@ -13350,91 +8754,8 @@ function applyEdgeFade (L, R, rate, fadeIn) {
   }
 }
 
-function resampleStereoContinuous (lSub, rSub, samples, srcRate, dstRate, state) {
-  if (!(samples > 0) || !(srcRate > 0) || !(dstRate > 0)) {
-    return { lOut: new Float32Array(0), rOut: new Float32Array(0), outSamples: 0 }
-  }
-  const st = state || createAudioResampler()
-  if (!st.hasPrev || st.srcRate !== srcRate) {
-    st.prevL = lSub[0]
-    st.prevR = rSub[0]
-    st.phase = 0
-    st.srcRate = srcRate
-    st.hasPrev = true
-  }
-  const step = srcRate / dstRate
-  const maxOut = Math.max(1, Math.ceil((samples + 2) / step) + 2)
-  const lOut = new Float32Array(maxOut)
-  const rOut = new Float32Array(maxOut)
-  let outIdx = 0
-  let phase = st.phase
-  const lastIdx = samples - 1
-  while (phase <= lastIdx) {
-    const i0 = Math.floor(phase)
-    const frac = phase - i0
-    const l0 = i0 < 0 ? st.prevL : lSub[i0]
-    const r0 = i0 < 0 ? st.prevR : rSub[i0]
-    const i1 = i0 + 1
-    const l1 = i1 <= lastIdx ? lSub[i1] : lSub[lastIdx]
-    const r1 = i1 <= lastIdx ? rSub[i1] : rSub[lastIdx]
-    lOut[outIdx] = l0 + (l1 - l0) * frac
-    rOut[outIdx] = r0 + (r1 - r0) * frac
-    outIdx++
-    phase += step
-  }
-  st.prevL = lSub[lastIdx]
-  st.prevR = rSub[lastIdx]
-  st.phase = phase - samples
-  return {
-    lOut: outIdx === maxOut ? lOut : lOut.subarray(0, outIdx),
-    rOut: outIdx === maxOut ? rOut : rOut.subarray(0, outIdx),
-    outSamples: outIdx
-  }
-}
-
-function createDecodedAudioBuffer (ctx, f32, samples, rate, resampler) {
-  if (!ctx || !(samples > 0)) return null
-  const lSub = f32.subarray(0, samples)
-  const rSub = f32.subarray(samples, samples * 2)
-  const copyStereo = (ab, left, right) => {
-    if (ab.copyToChannel) {
-      ab.copyToChannel(left, 0)
-      ab.copyToChannel(right, 1)
-    } else {
-      ab.getChannelData(0).set(left)
-      ab.getChannelData(1).set(right)
-    }
-    return ab
-  }
-  const dstRate = ctx.sampleRate || 48000
-  const srcRate = rate > 0 ? rate : dstRate
-  if (resampler) {
-    if (srcRate !== dstRate) {
-      const res = resampleStereoContinuous(lSub, rSub, samples, srcRate, dstRate, resampler)
-      if (res.outSamples <= 0) return null
-      try {
-        return copyStereo(ctx.createBuffer(2, res.outSamples, dstRate), res.lOut, res.rOut)
-      } catch {
-        return null
-      }
-    }
-    resampler.hasPrev = false
-    resampler.phase = 0
-    resampler.srcRate = srcRate
-  }
-  try {
-    return copyStereo(ctx.createBuffer(2, samples, srcRate), lSub, rSub)
-  } catch {
-    // Fallback for sample rates rejected by the browser's createBuffer range (e.g. >96 kHz on WebKit).
-    const res = resampleStereoContinuous(lSub, rSub, samples, srcRate, dstRate, resampler || createAudioResampler())
-    if (res.outSamples <= 0) return null
-    try {
-      return copyStereo(ctx.createBuffer(2, res.outSamples, dstRate), res.lOut, res.rOut)
-    } catch {
-      return null
-    }
-  }
-}
+${resampleStereoContinuous}
+${createDecodedAudioBuffer}
 
 function setGainSmooth (p, target) {
   if (p?.useMseAudio) {
@@ -13472,10 +8793,7 @@ function ensureAudioGenGain (p) {
   return gg
 }
 
-// Schedule a proactive 10 ms fade-out ending 2 ms before the tail of the audio queue so
-// any sudden network stall ducks cleanly on the OS audio thread instead of clicking at a
-// non-zero sample. Normal back-to-back chunks cancel and extend the guard transparently
-// while preserving any in-progress recovery/fade-in ramp.
+// Fade before the last scheduled sample; a contiguous chunk cancels the fade.
 function armAudioUnderrunGuard (p, nowCtx, endCtx, startCtx) {
   const gg = ensureAudioGenGain(p)
   if (!gg || gg === p.gainNode || !gg.gain || typeof gg.gain.linearRampToValueAtTime !== 'function') return
@@ -13543,13 +8861,18 @@ function armAudioUnderrunGuard (p, nowCtx, endCtx, startCtx) {
   } catch {}
 }
 
+function holdAndRampGain (g, now, target, dur, fallbackVal) {
+  try {
+    if (typeof g.cancelAndHoldAtTime === 'function') g.cancelAndHoldAtTime(now)
+    else { g.cancelScheduledValues?.(now); g.setValueAtTime(fallbackVal, now) }
+    g.linearRampToValueAtTime(target, now + dur)
+  } catch {}
+}
+
 function rotateAudioGenGain (p, fadeInNew = true) {
   const oldNodes = p.audioNodes ? p.audioNodes.splice(0, p.audioNodes.length) : []
   const oldGen = p.audioGenGain
-  p.audioGenGain = null
-  p.audioGuardStart = 0
-  p.audioGuardEnd = 0
-  p.audioRecoverEnd = 0
+  p.audioGenGain = null; p.audioGuardStart = 0; p.audioGuardEnd = 0; p.audioRecoverEnd = 0
   const ctx = p.audioCtx
   if (!ctx || !p.gainNode || typeof ctx.createGain !== 'function') {
     for (const s of oldNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
@@ -13557,26 +8880,11 @@ function rotateAudioGenGain (p, fadeInNew = true) {
   }
   const now = ctx.currentTime
   if (oldGen && oldNodes.length > 0 && ctx.state === 'running') {
-    try {
-      if (typeof oldGen.gain.cancelAndHoldAtTime === 'function') oldGen.gain.cancelAndHoldAtTime(now)
-      else {
-        oldGen.gain.cancelScheduledValues?.(now)
-        oldGen.gain.setValueAtTime(oldGen.gain.value, now)
-      }
-      oldGen.gain.linearRampToValueAtTime(0, now + 0.008)
-    } catch {}
-    for (const s of oldNodes) {
-      try { s.node.stop(now + 0.01) } catch { try { s.node.stop() } catch {} }
-    }
-    if (typeof setTimeout === 'function') {
-      setTimeout(() => {
-        for (const s of oldNodes) { try { s.node.disconnect() } catch {} }
-        try { oldGen.disconnect() } catch {}
-      }, 25)
-    } else {
-      for (const s of oldNodes) { try { s.node.disconnect() } catch {} }
-      try { oldGen.disconnect() } catch {}
-    }
+    holdAndRampGain(oldGen.gain, now, 0, 0.008, oldGen.gain.value)
+    for (const s of oldNodes) { try { s.node.stop(now + 0.01) } catch { try { s.node.stop() } catch {} } }
+    const cleanup = () => { for (const s of oldNodes) { try { s.node.disconnect() } catch {} } try { oldGen.disconnect() } catch {} }
+    if (typeof setTimeout === 'function') setTimeout(cleanup, 25)
+    else cleanup()
   } else {
     for (const s of oldNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
     try { oldGen?.disconnect?.() } catch {}
@@ -13584,43 +8892,21 @@ function rotateAudioGenGain (p, fadeInNew = true) {
   if (!fadeInNew) return null
   const nextGen = ctx.createGain()
   if (typeof nextGen.gain.linearRampToValueAtTime === 'function') {
-    try {
-      nextGen.gain.setValueAtTime(0, now)
-      nextGen.gain.linearRampToValueAtTime(1, now + 0.008)
-      p.audioRecoverEnd = now + 0.008
-    } catch {
-      nextGen.gain.value = 1
-    }
-  } else {
-    nextGen.gain.value = 1
-  }
+    try { nextGen.gain.setValueAtTime(0, now); nextGen.gain.linearRampToValueAtTime(1, now + 0.008); p.audioRecoverEnd = now + 0.008 }
+    catch { nextGen.gain.value = 1 }
+  } else nextGen.gain.value = 1
   nextGen.connect(p.gainNode)
-  p.audioGenGain = nextGen
-  return nextGen
+  return (p.audioGenGain = nextGen)
 }
 
 function rampAndSuspendAudio (p) {
   if (!p?.audioCtx) return
   p.audioResuming = false
-  const gen = (p.audioFadeGen = (p.audioFadeGen || 0) + 1)
-  const ctx = p.audioCtx
-  const g = p.gainNode?.gain
+  const gen = (p.audioFadeGen = (p.audioFadeGen || 0) + 1), ctx = p.audioCtx, g = p.gainNode?.gain
   if (g && typeof g.linearRampToValueAtTime === 'function' && ctx.state === 'running') {
-    const now = ctx.currentTime
-    try {
-      if (typeof g.cancelAndHoldAtTime === 'function') g.cancelAndHoldAtTime(now)
-      else {
-        g.cancelScheduledValues?.(now)
-        g.setValueAtTime(g.value, now)
-      }
-      g.linearRampToValueAtTime(0, now + 0.006)
-    } catch {}
+    holdAndRampGain(g, ctx.currentTime, 0, 0.006, g.value)
     if (typeof setTimeout === 'function') {
-      setTimeout(() => {
-        if (p.audioFadeGen === gen && p.audioCtx === ctx && ctx.state === 'running') {
-          ctx.suspend?.().catch(() => {})
-        }
-      }, 9)
+      setTimeout(() => { if (p.audioFadeGen === gen && p.audioCtx === ctx && ctx.state === 'running') ctx.suspend?.().catch(() => {}) }, 9)
       return
     }
   }
@@ -13629,49 +8915,21 @@ function rampAndSuspendAudio (p) {
 
 function resumeAndRampAudio (p, targetVol, onResumed) {
   if (!p?.audioCtx) return
-  const gen = (p.audioFadeGen = (p.audioFadeGen || 0) + 1)
-  const ctx = p.audioCtx
-  const g = p.gainNode?.gain
+  const gen = (p.audioFadeGen = (p.audioFadeGen || 0) + 1), ctx = p.audioCtx, g = p.gainNode?.gain
   p.audioResuming = true
   const applyRamp = () => {
     if (p.audioFadeGen !== gen || p.audioCtx !== ctx) return
     p.audioResuming = false
-    if (g && typeof g.linearRampToValueAtTime === 'function') {
-      const now = ctx.currentTime
-      try {
-        if (typeof g.cancelAndHoldAtTime === 'function') g.cancelAndHoldAtTime(now)
-        else {
-          g.cancelScheduledValues?.(now)
-          g.setValueAtTime(0, now)
-        }
-        g.linearRampToValueAtTime(targetVol, now + 0.01)
-      } catch {}
-    } else if (g) {
-      g.value = targetVol
-    }
+    if (g && typeof g.linearRampToValueAtTime === 'function') holdAndRampGain(g, ctx.currentTime, targetVol, 0.01, 0)
+    else if (g) g.value = targetVol
     if (onResumed) onResumed()
   }
-  if (ctx.state === 'running') {
-    applyRamp()
-    return
-  }
-  if (g && typeof g.setValueAtTime === 'function') {
-    const now = ctx.currentTime
-    try {
-      g.cancelScheduledValues?.(now)
-      g.setValueAtTime(0, now)
-    } catch {}
-  }
-  ctx.resume?.().then(applyRamp).catch(() => {
-    if (p.audioFadeGen === gen) p.audioResuming = false
-  })
+  if (ctx.state === 'running') { applyRamp(); return }
+  if (g && typeof g.setValueAtTime === 'function') { try { g.cancelScheduledValues?.(ctx.currentTime); g.setValueAtTime(0, ctx.currentTime) } catch {} }
+  ctx.resume?.().then(applyRamp).catch(() => { if (p.audioFadeGen === gen) p.audioResuming = false })
 }
 
-function classifyAudioContextForChunk (ctx, paused, rebuffering) {
-  if (!ctx || ctx.state === 'closed') return 'drop'
-  if (!paused && !rebuffering && ctx.state !== 'running') return 'blocked'
-  return 'schedule'
-}
+${classifyAudioContextForChunk}
 
 let primedAudioCtx = null
 function primeAudioGesture () {
@@ -13812,83 +9070,33 @@ function applyPgsClearCue (p, clearPts, nowSec) {
   pruneExpiredSubCues(p, nowSec)
 }
 
-// Normalize UHD/HDR Blu-ray PGS bitmaps that master "white" at low luminance (Y ~ 140-195)
-// onto SDR reference white (#F8F8F8) while keeping black outlines at 0 and preserving hue/fades.
-function normalizeBitmapSubRgba (buf, durSec = 0) {
-  if (!buf) return
-  const data = buf instanceof Uint8Array ? buf : new Uint8Array(buf)
-  const len = data.byteLength
-  if (len < 4) return
-  const cHist = new Uint32Array(256)
-  const aHist = new Uint32Array(256)
-  let cCount = 0
-  let aCount = 0
-  for (let i = 0; i < len; i += 4) {
-    const a = data[i + 3]
-    if (a < 128) continue
-    const r = data[i]
-    const g = data[i + 1]
-    const b = data[i + 2]
-    const cmax = r > g ? (r > b ? r : b) : (g > b ? g : b)
-    if (cmax < 64) continue
-    aHist[a]++
-    aCount++
-    if (a >= 192) {
-      cHist[cmax]++
-      cCount++
-    }
+${NORMALIZE_BITMAP_SUB_SRC}
+
+function clearMseTracking (p, full = false) {
+  p.mseSeekAppended = false; p.msePaintedSeek = false; p.msePaintedAt = 0
+  p.mseNewStart = null; p.mseNewEnd = null; p.mseInFlightItem = null
+  p.mseAudioSeekAppended = false; p.mseAudioNewStart = null; p.mseAudioNewEnd = null; p.mseAudioInFlightItem = null
+  if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
+  if (full) {
+    p.mseReady = false; p.mseReusedSb = false; p.mseInitSentStream = -1
+    p.staleMseRange = null; p.staleMseAudioRange = null
+    p.pendingClearAll = false; p.pendingAudioClearAll = false
+    p.mseQuotaBackpressure = false
   }
-  if (cCount < 16 && aCount >= 16) {
-    cHist.fill(0)
-    cCount = 0
-    for (let i = 0; i < len; i += 4) {
-      const a = data[i + 3]
-      if (a < 128) continue
-      const r = data[i]
-      const g = data[i + 1]
-      const b = data[i + 2]
-      const cmax = r > g ? (r > b ? r : b) : (g > b ? g : b)
-      if (cmax >= 64) {
-        cHist[cmax]++
-        cCount++
-      }
-    }
-  }
-  if (cCount < 16) return
-  const pct98 = (hist, total) => {
-    const target = Math.max(1, Math.ceil(total * 0.98))
-    let acc = 0
-    for (let v = 0; v < 256; v++) {
-      acc += hist[v]
-      if (acc >= target) return v
-    }
-    return 255
-  }
-  const peak = pct98(cHist, cCount)
-  const peakAlpha = aCount >= 16 ? pct98(aHist, aCount) : 255
-  let rgbLut = null
-  if (peak >= 80 && peak < 235) {
-    const scale = Math.min(248 / peak, 1.85)
-    rgbLut = new Uint8Array(256)
-    for (let v = 0; v < 256; v++) rgbLut[v] = Math.min(255, Math.round(v * scale))
-  }
-  let alphaLut = null
-  if (!(durSec > 0 && durSec < 0.8) && peakAlpha >= 165 && peakAlpha <= 235) {
-    const aScale = Math.min(255 / peakAlpha, 1.35)
-    alphaLut = new Uint8Array(256)
-    for (let v = 0; v < 256; v++) alphaLut[v] = Math.min(255, Math.round(v * aScale))
-  }
-  if (!rgbLut && !alphaLut) return
-  for (let i = 0; i < len; i += 4) {
-    const a = data[i + 3]
-    if (a === 0) continue
-    if (rgbLut) {
-      data[i] = rgbLut[data[i]]
-      data[i + 1] = rgbLut[data[i + 1]]
-      data[i + 2] = rgbLut[data[i + 2]]
-    }
-    if (alphaLut) data[i + 3] = alphaLut[a]
-  }
+}
+
+function clearPlayerSubs (p, resetCanvas = false) {
+  for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
+  p.subCues.length = 0; p.lastSubBmp = null; p.lastSubRect = null; p.subBackfillPending = false
+  $('pSubText').textContent = ''
+  const sc = $('pSubCanvas')
+  if (sc && sc.width > 0 && sc.height > 0) sc.getContext('2d')?.clearRect(0, 0, sc.width, sc.height)
+  if (sc?.style) sc.style.visibility = 'hidden'
+  if (resetCanvas && sc) { sc.width = 0; sc.height = 0 }
+}
+
+function abortPrefetch (p) {
+  if (p.prefetchInFlight) { for (const ctl of p.prefetchInFlight.values()) { try { ctl.abort() } catch {} } p.prefetchInFlight.clear() }
 }
 
 function closePlayer (opts = {}) {
@@ -13900,11 +9108,11 @@ function closePlayer (opts = {}) {
   if (!player) return
   const drop = !opts.keepEntry && history.state && history.state.player === playerState
   const opener = playerOpener
-  clearTimeout(seekTimer)
-  clearTimeout(chromeTimer)
+  clearTimeout(seekTimer); clearTimeout(chromeTimer)
   hideStatus()
-  $('playerModal').classList.remove('mini', 'chrome-hidden')
-  $('playerModal').setAttribute('aria-modal', 'true')
+  const modal = $('playerModal')
+  modal.classList.remove('mini', 'chrome-hidden', 'open')
+  modal.setAttribute('aria-modal', 'true')
   seekTarget = null
   const p = player
   if (p.primed && p.duration > 0 && !p.seeking) {
@@ -13914,149 +9122,75 @@ function closePlayer (opts = {}) {
   player = null
   try { p.domAbort?.abort?.() } catch {}
   releaseChapterSheets(p)
-  $('playerModal').classList.remove('open')
-  cancelAnimationFrame(p.raf)
-  clearInterval(p.creditTimer)
-  clearInterval(p.frameTimer)
-  clearTimeout(p.audioUnlockTimer)
-  if (p.prefetchInFlight) { for (const ctl of p.prefetchInFlight.values()) { try { ctl.abort() } catch {} } p.prefetchInFlight.clear() }
+  cancelAnimationFrame(p.raf); clearInterval(p.creditTimer); clearInterval(p.frameTimer); clearTimeout(p.audioUnlockTimer)
+  if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
+  if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
+  abortPrefetch(p)
   try { p.worker?.postMessage({ cmd: 'close' }) } catch {}
-  if (p.worker) {
-    p.worker.onmessage = null
-    p.worker.onerror = null
-  }
+  if (p.worker) { p.worker.onmessage = null; p.worker.onerror = null }
   while (p.swFrames?.length > 0) p.releaseFrame?.(p.swFrames.shift())
-  p.audioRing.length = 0
-  p.pendingAudio.length = 0
-  p.mseQueue.length = 0
+  p.audioRing.length = 0; p.pendingAudio.length = 0; p.mseQueue.length = 0
   if (p.mseAudioQueue) p.mseAudioQueue.length = 0
   p.sb = null
   p.audioSb = null
   p.ms = null
-  p.mseQuotaBackpressure = false
   p.useMseAudio = false
-  p.mseAudioSeekAppended = false
-  p.mseAudioNewStart = null
-  p.mseAudioNewEnd = null
-  p.mseAudioInFlightItem = null
-  p.staleMseAudioRange = null
-  p.pendingAudioClearAll = false
-  p.mseSeekAppended = false
-  p.msePaintedSeek = false
-  p.msePaintedAt = 0
-  if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
-  if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
-  if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
-  p.mseNewStart = null
-  p.mseNewEnd = null
-  p.mseInFlightItem = null
+  clearMseTracking(p, true)
   stopDoviP5(p)
-  for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
-  p.subCues.length = 0
-  p.lastSubBmp = null
-  p.lastSubRect = null
-  p.subIdleSinceMs = 0
-  p.imgData = null
-  p.nextAudioFrame = 0
-  p.nextAudioCtxTime = 0
-  p.staleMseRange = null
+  clearPlayerSubs(p, true)
+  p.subIdleSinceMs = 0; p.imgData = null; p.nextAudioFrame = 0; p.nextAudioCtxTime = 0
   rotateAudioGenGain(p, false)
   if (p.audioCtx) {
     const closingCtx = p.audioCtx
     try { closingCtx.onstatechange = null } catch {}
-    if (closingCtx.state === 'running' && typeof setTimeout === 'function') {
-      setTimeout(() => { try { closingCtx.close() } catch {} }, 15)
-    } else {
-      try { closingCtx.close() } catch {}
-    }
+    if (closingCtx.state === 'running' && typeof setTimeout === 'function') setTimeout(() => { try { closingCtx.close() } catch {} }, 15)
+    else { try { closingCtx.close() } catch {} }
   }
   const v = $('pVideo')
   v.onloadeddata = null
   v.oncanplay = null
   v.onseeked = null
   v.onerror = null
-  v.pause()
-  v.muted = true
-  v.removeAttribute('src')
-  v.load()
-  if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch (err) { void err } }
+  v.pause(); v.muted = true; v.removeAttribute('src'); v.load()
+  if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} }
   p.msUrl = ''
-  $('pSubText').textContent = ''
   $('pBackdrop').style.backgroundImage = ''
   $('pBackdrop').classList.remove('vis')
-  const sc = $('pSubCanvas')
-  sc.getContext('2d')?.clearRect(0, 0, sc.width, sc.height)
-  if (sc.style) sc.style.visibility = 'hidden'
-  sc.width = 0
-  sc.height = 0
-  const c2d = $('pCanvas')
-  c2d.width = 0
-  c2d.height = 0
-  const glc = $('pGlCanvas')
-  glc.width = 0
-  glc.height = 0
+  for (const id of ['pCanvas', 'pGlCanvas']) { const c = $(id); c.width = 0; c.height = 0 }
   if (yuvGl) {
     const { gl, texY, texU, texV, texInternalFmt, texFmt } = yuvGl
     if (gl && !gl.isContextLost?.()) {
       try {
         const px = new Uint8Array(4)
-        gl.activeTexture(gl.TEXTURE0)
-        gl.bindTexture(gl.TEXTURE_2D, texY)
-        gl.texImage2D(gl.TEXTURE_2D, 0, texInternalFmt, 1, 1, 0, texFmt, gl.UNSIGNED_BYTE, px)
-        gl.activeTexture(gl.TEXTURE1)
-        gl.bindTexture(gl.TEXTURE_2D, texU)
-        gl.texImage2D(gl.TEXTURE_2D, 0, texInternalFmt, 1, 1, 0, texFmt, gl.UNSIGNED_BYTE, px)
-        gl.activeTexture(gl.TEXTURE2)
-        gl.bindTexture(gl.TEXTURE_2D, texV)
-        gl.texImage2D(gl.TEXTURE_2D, 0, texInternalFmt, 1, 1, 0, texFmt, gl.UNSIGNED_BYTE, px)
-      } catch (err) { void err }
+        ;[texY, texU, texV].forEach((tex, u) => { gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, tex); gl.texImage2D(gl.TEXTURE_2D, 0, texInternalFmt, 1, 1, 0, texFmt, gl.UNSIGNED_BYTE, px) })
+      } catch {}
     }
-    yuvGl.w = 0
-    yuvGl.h = 0
+    yuvGl.w = 0; yuvGl.h = 0
   }
-  if (!opts.transitioning) {
-    setPlayerFsActive(false)
-    restoreDeferredLibraryImages()
-  }
+  if (!opts.transitioning) { setPlayerFsActive(false); restoreDeferredLibraryImages() }
   playerOpener = null
-  // Focus goes back to what opened the player, whichever way it closed (its own control, Escape, or Back).
   let back = opener
-  if (back && $('playerModal').contains(back)) back = document.querySelector('#detail [data-play]') || null
+  if (back && modal.contains(back)) back = document.querySelector('#detail [data-play]') || null
   if (back && back.isConnected && !opts.noFocus) back.focus({ preventScroll: true })
   if (!opts.keepEntry && drop) history.back()
   if (!opts.keepEntry) {
     clearTimeout(workerIdleTimer)
-    const idleMs = lastWorkerWasmBytes > WORKER_BLOAT_BYTES ? 3000 : 15000
     workerIdleTimer = setTimeout(() => {
       workerIdleTimer = 0
-      if (!player && sharedWorker) {
-        try { sharedWorker.terminate() } catch (err) { void err }
-        sharedWorker = null
-        workerWarm = false
-        lastWorkerWasmBytes = 0
-      }
-    }, idleMs)
+      if (!player && sharedWorker) { try { sharedWorker.terminate() } catch {} sharedWorker = null; workerWarm = false; lastWorkerWasmBytes = 0 }
+    }, lastWorkerWasmBytes > WORKER_BLOAT_BYTES ? 3000 : 15000)
   }
   if (refreshQueued) { refreshQueued = false; setTimeout(refresh, 50) }
 }
 
 function prewarmEntry (e) {
-  if (player || !e || !playable(e) || !e.streamUrl || e.externalToken || e._externalStream) return
-  if (typeof Worker !== 'function') return
+  if (player || !e || !playable(e) || !e.streamUrl || e.externalToken || e._externalStream || typeof Worker !== 'function') return
+  clearTimeout(workerIdleTimer); workerIdleTimer = 0
   if (sharedWorker && lastWorkerWasmBytes > WORKER_BLOAT_BYTES) {
-    clearTimeout(workerIdleTimer)
-    workerIdleTimer = 0
-    try { sharedWorker.terminate() } catch (err) { void err }
-    sharedWorker = null
-    workerWarm = false
-    lastWorkerWasmBytes = 0
+    try { sharedWorker.terminate() } catch {}
+    sharedWorker = null; workerWarm = false; lastWorkerWasmBytes = 0
   }
-  clearTimeout(workerIdleTimer)
-  workerIdleTimer = 0
-  try {
-    const w = getWorker()
-    w.postMessage({ cmd: 'prewarm', streamUrl: resolveStreamUrl(e.streamUrl), wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER })
-  } catch (err) { void err }
+  try { getWorker().postMessage({ cmd: 'prewarm', streamUrl: resolveStreamUrl(e.streamUrl), wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER }) } catch {}
 }
 
 function openPlayer (entry, at = 0, savedOnly = false) {
@@ -14081,7 +9215,6 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   }
   closePlayer({ keepEntry: true, keepQueue: true, keepAudio: true, transitioning: true })
   playerOpener = opener
-  // One sound at a time: a film or a clip pauses the album, which stays on its bar to resume after.
   if (audioEl && !audioEl.paused) {
     heldForVideo = true
     npAnnounce = ''
@@ -14092,8 +9225,6 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   playerEntry = entry
   const streamUrl = resolveStreamUrl(entry.streamUrl)
   const worker = getWorker()
-  // Dispatch open immediately before synchronous AudioContext / DOM setup so the Worker
-  // initial Range fetch overlaps with cold CoreAudio initialization.
   const seq = ++openCounter
   const extMatch = (entry.streamUrl || '').split('?')[0].split('.').pop() || ''
   const MS = window.MediaSource || window.ManagedMediaSource
@@ -14125,92 +9256,44 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   }
   worker.postMessage({ cmd: 'open', seq, streamUrl, wasmUrl: location.origin + '/web/peartube_web.wasm' + ASSET_VER, ext: extMatch.length <= 5 ? extMatch : '', autoStart })
   $('pTitle').textContent = entry.title || entry.id
-  const subline = $('pSubline')
+  const subline = $('pSubline'), dw = entry._discoverWatch
   if (subline) {
-    const dw = entry._discoverWatch
-    if (dw) {
-      const parts = []
-      if (dw.source) parts.push(h('span', { class: 'p-src-badge' }, discSourceName(dw.source)))
-      const creatorName = dw.creator?.name || dw._meta?.creatorName || ''
-      const who = [creatorName, dw.creator?.subscriberText || ''].filter(Boolean).join(' · ')
-      if (who) parts.push(h('span', null, who))
-      subline.replaceChildren(...parts)
-      subline.hidden = parts.length === 0
-    } else {
-      subline.replaceChildren()
-      subline.hidden = true
-    }
+    const who = dw ? [dw.creator?.name || dw._meta?.creatorName || '', dw.creator?.subscriberText || ''].filter(Boolean).join(' · ') : ''
+    const parts = dw ? [dw.source && h('span', { class: 'p-src-badge' }, discSourceName(dw.source)), who && h('span', null, who)].filter(Boolean) : []
+    subline.replaceChildren(...parts); subline.hidden = !parts.length
   }
-  const qSel = $('pQualSel')
+  const qSel = $('pQualSel'), quals = Array.isArray(dw?.qualities) ? dw.qualities : []
   if (qSel) {
-    const dw = entry._discoverWatch
-    const quals = dw && Array.isArray(dw.qualities) ? dw.qualities : []
     if (quals.length > 1) {
       qSel.replaceChildren(...quals.map(q => {
         const o = el('option', null, q.label || (q.height ? q.height + 'p' : q.id))
-        o.value = String(q.id)
-        if (q.id === dw.selectedQuality || q.streamUrl === entry.streamUrl) o.selected = true
+        o.value = String(q.id); o.selected = q.id === dw.selectedQuality || q.streamUrl === entry.streamUrl
         return o
       }))
-      qSel.hidden = false
-      qSel.disabled = false
-      qSel.title = 'Pick video quality.'
-    } else {
-      qSel.replaceChildren()
-      qSel.hidden = true
-    }
+      qSel.hidden = qSel.disabled = false; qSel.title = 'Pick video quality.'
+    } else { qSel.replaceChildren(); qSel.hidden = true }
   }
-  $('pDownloadBtn').href = downloadHref(entry)
-  $('pFileInfo').open = false
-  $('pBadge').textContent = workerWarm ? 'Opening…' : 'Loading player…'
-  $('pRawLink').href = streamUrl
+  $('pDownloadBtn').href = downloadHref(entry); $('pFileInfo').open = false
+  $('pBadge').textContent = workerWarm ? 'Opening…' : 'Loading player…'; $('pRawLink').href = streamUrl
   $('pCastBtn').hidden = (!S.cast && !S.chromecast) || entry.locked
   const saveBtn = $('pSavePtBtn')
   if (saveBtn) {
-    const dw = entry._discoverWatch
     const canSaveExt = Boolean(entry.externalToken && entry.canSaveToPearTube)
     const canSaveDisc = Boolean(dw && !dw.inLibrary && !discEntryInLibrary({ acquireId: dw.acquireId, id: dw.id, inLibrary: dw.inLibrary }))
-    saveBtn.hidden = !(canSaveExt || canSaveDisc)
-    saveBtn.disabled = false
+    saveBtn.hidden = !(canSaveExt || canSaveDisc); saveBtn.disabled = false
     saveBtn.textContent = canSaveExt && entry.homeRelayConfigured ? 'Save to Home Relay' : 'Save to PearTube'
   }
-  cancelVideoAutoAdvance()
-  updateVideoQueueControls()
-  showStatus(workerWarm ? 'Opening stream…' : 'Loading player…')
+  cancelVideoAutoAdvance(); updateVideoQueueControls(); showStatus(workerWarm ? 'Opening stream…' : 'Loading player…')
   const imdbId = (entry.id && (entry.id.match(/^imdb:(tt[0-9]+)/) || [])[1]) || null
-  const cachedArt = imdbId ? [...document.querySelectorAll('#detail img.poster, #entries img.poster')].find(i => i.complete && i.naturalWidth > 0 && i.src.includes(imdbId)) : null
-  const discThumbUrl = entry._discoverWatch?.thumbnail ? discThumbs.get(entry._discoverWatch.thumbnail) : null
-  if (cachedArt?.currentSrc) {
-    $('pBackdrop').style.backgroundImage = 'url(' + JSON.stringify(cachedArt.currentSrc) + ')'
-    $('pBackdrop').classList.add('vis')
-  } else if (discThumbUrl) {
-    $('pBackdrop').style.backgroundImage = 'url(' + JSON.stringify(discThumbUrl) + ')'
-    $('pBackdrop').classList.add('vis')
-  }
-  $('pSubText').textContent = ''
-  $('pPlayBtn').textContent = 'Pause'
-  $('pSeek').value = '0'
-  $('pSeekSegs').replaceChildren()
-  $('pMiniSeekSegs').replaceChildren()
-  $('pChaptersBtn').hidden = true
-  closeChapterViews()
-  $('pClock').textContent = '0:00 / 0:00'
-  $('pMiniSeek').value = '0'
-  $('pMiniClock').textContent = '0:00 / 0:00'
-  $('playerModal').classList.remove('mini', 'chrome-hidden')
-  $('playerModal').setAttribute('aria-modal', 'true')
-  $('playerModal').classList.add('open')
-  deferLibraryImagesForPlayer()
-  setPlayerFsActive(true)
-  showPlayerChrome()
-  // Back closes the player and leaves the view under it; a second film in the same player reuses its entry.
-  if (wasOpen && history.state && history.state.player) {
-    playerState = ++playerSeq
-    history.replaceState({ ...history.state, player: playerState }, '')
-  } else {
-    playerState = ++playerSeq
-    history.pushState({ ...history.state, player: playerState }, '')
-  }
+  const artSrc = (imdbId && [...document.querySelectorAll('#detail img.poster, #entries img.poster')].find(i => i.complete && i.naturalWidth > 0 && i.src.includes(imdbId))?.currentSrc) || (dw?.thumbnail ? discThumbs.get(dw.thumbnail) : null)
+  if (artSrc) { $('pBackdrop').style.backgroundImage = 'url(' + JSON.stringify(artSrc) + ')'; $('pBackdrop').classList.add('vis') }
+  $('pSubText').textContent = ''; $('pPlayBtn').textContent = 'Pause'; $('pSeek').value = $('pMiniSeek').value = '0'
+  $('pSeekSegs').replaceChildren(); $('pMiniSeekSegs').replaceChildren(); $('pChaptersBtn').hidden = true; closeChapterViews()
+  $('pClock').textContent = $('pMiniClock').textContent = '0:00 / 0:00'
+  $('playerModal').classList.remove('mini', 'chrome-hidden'); $('playerModal').setAttribute('aria-modal', 'true'); $('playerModal').classList.add('open')
+  deferLibraryImagesForPlayer(); setPlayerFsActive(true); showPlayerChrome()
+  playerState = ++playerSeq
+  history[wasOpen && history.state?.player ? 'replaceState' : 'pushState']({ ...history.state, player: playerState }, '')
   $('pCloseBtn').focus({ preventScroll: true })
 
   // Most film audio is 48 kHz; adopt any gesture-primed AudioContext so async play calls keep audio unlocked.
@@ -14229,109 +9312,26 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   const initialAt = Math.max(0, Number(at) || 0)
   const p = {
-    entry,
-    savedOnly,
-    startAt: initialAt,
-    streamUrl,
-    worker,
-    audioCtx,
-    gainNode,
-    audioGenGain: null,
-    audioFadeGen: 0,
-    audioResampler: createAudioResampler(),
-    audioCreatedAt: performance.now(),
-    audioRateChecked: false,
-    audioUnlockTimer: 0,
-    pendingAudio: [],
-    audioNodes: [],
-    audioRing: [],
-    lastAudioPts: 0,
-    nextAudioFrame: 0,
-    nextAudioCtxTime: 0,
-    audioBaseMedia: initialAt,
-    audioBaseCtx: 0,
-    audioStarted: false,
-    hasPlayedAudioOnce: false,
-    seekAudioPrime: false,
-    freeBaseMedia: initialAt,
-    freeBasePerf: performance.now(),
-    primed: false,
-    primedAt: 0,
-    rebuffering: false,
-    lastRebufCheckWall: 0,
-    paused: false,
-    seeking: false,
-    seq,
-    domAbort: new AbortController(),
-    manifest: null,
-    videoStream: -1,
-    audioStream: -1,
-    subStream: -1,
-    videoCrop: null,
-    lastReadBlock: -1,
-    workerPrefetch: false,
-    prefetchInFlight: new Map(),
-    prefetchDone: new Set(),
-    useMse: false,
-    mseAudioSupported,
-    useMseAudio: false,
-    allowWebCodecs: false,
-    usingWebCodecs: false,
-    workerGlPrimed: false,
-    ms: null,
-    msUrl: '',
-    sb: null,
-    audioSb: null,
-    mseQueue: [],
-    mseAudioQueue: [],
-    mseAudioSeekAppended: false,
-    mseAudioNewStart: null,
-    mseAudioNewEnd: null,
-    mseAudioInFlightItem: null,
-    staleMseAudioRange: null,
-    pendingAudioClearAll: false,
-    measuredNetBps: 0,
-    measuredSrttMs: 0,
-    rebufStreak: 0,
-    rebufLastExitWall: 0,
-    mseReady: false,
-    mseSeekAppended: false,
-    msePaintedSeek: false,
-    msePaintedAt: 0,
-    msePrimeWaitTimer: 0,
-    mseNewStart: null,
-    mseNewEnd: null,
-    mseInFlightItem: null,
-    mseQuotaBackpressure: false,
-    mseLazyClear: true,
-    mseReusedSb: false,
-    mseKeyframes: [],
-    mseRecoverTries: 0,
-    mseRecoverAt: 0,
-    mseInitSentStream: -1,
-    staleMseRange: null,
-    pendingClearAll: false,
-    lastMseTime: 0,
-    lastMseAdvanceWall: 0,
-    lastHardSync: 0,
-    swFrames: [],
-    lastSwPts: null,
-    drawnFrames: 0,
-    imgData: null,
-    consumedVideoSec: 0,
-    consumedAudioSec: 0,
-    subCues: [],
-    subBackfillPending: false,
-    eof: false,
-    isEpisode: isSeriesEpisodeEntry(entry),
-    dismissedSkipKeys: new Set(),
-    activeSkipPrompt: null,
-    lastSkipKey: '',
-    lastSkipText: '',
-    lastClockSec: -1,
-    lastClockDur: -1,
-    frameTimer: 0,
-    raf: 0
+    entry, savedOnly, startAt: initialAt, streamUrl, worker, audioCtx, gainNode,
+    audioGenGain: null, audioFadeGen: 0, audioResampler: createAudioResampler(),
+    audioCreatedAt: performance.now(), audioRateChecked: false, audioUnlockTimer: 0,
+    pendingAudio: [], audioNodes: [], audioRing: [], lastAudioPts: 0, nextAudioFrame: 0, nextAudioCtxTime: 0,
+    audioBaseMedia: initialAt, audioBaseCtx: 0, audioStarted: false, hasPlayedAudioOnce: false, seekAudioPrime: false,
+    freeBaseMedia: initialAt, freeBasePerf: performance.now(), primed: false, primedAt: 0,
+    rebuffering: false, lastRebufCheckWall: 0, paused: false, seeking: false, seq, domAbort: new AbortController(),
+    manifest: null, videoStream: -1, audioStream: -1, subStream: -1, videoCrop: null,
+    lastReadBlock: -1, workerPrefetch: false, prefetchInFlight: new Map(), prefetchDone: new Set(),
+    useMse: false, mseAudioSupported, useMseAudio: false, allowWebCodecs: false, usingWebCodecs: false, workerGlPrimed: false,
+    ms: null, msUrl: '', sb: null, audioSb: null, mseQueue: [], mseAudioQueue: [],
+    mseAudioSeekAppended: false, mseAudioNewStart: null, mseAudioNewEnd: null, mseAudioInFlightItem: null, staleMseAudioRange: null, pendingAudioClearAll: false,
+    measuredNetBps: 0, measuredSrttMs: 0, rebufStreak: 0, rebufLastExitWall: 0,
+    mseReady: false, mseSeekAppended: false, msePaintedSeek: false, msePaintedAt: 0, msePrimeWaitTimer: 0,
+    mseNewStart: null, mseNewEnd: null, mseInFlightItem: null, mseQuotaBackpressure: false, mseLazyClear: true, mseReusedSb: false,
+    mseKeyframes: [], mseRecoverTries: 0, mseRecoverAt: 0, mseInitSentStream: -1, staleMseRange: null, pendingClearAll: false,
+    lastMseTime: 0, lastMseAdvanceWall: 0, lastHardSync: 0, swFrames: [], lastSwPts: null, drawnFrames: 0, imgData: null,
+    consumedVideoSec: 0, consumedAudioSec: 0, subCues: [], subBackfillPending: false, eof: false,
+    isEpisode: isSeriesEpisodeEntry(entry), dismissedSkipKeys: new Set(), activeSkipPrompt: null,
+    lastSkipKey: '', lastSkipText: '', lastClockSec: -1, lastClockDur: -1, frameTimer: 0, raf: 0
   }
   player = p
   showPlayerChrome()
@@ -14524,30 +9524,21 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       if (mode === 'blocked') {
         p.audioCtx.resume?.().catch(() => {})
         const ageMs = performance.now() - (p.audioCreatedAt || 0)
-        if (p.audioCtx.state === 'suspended' && ageMs < 450 && p.pendingAudio.length < 16) {
-          p.pendingAudio.push(m)
+        const armUnlock = () => {
           if (!p.audioUnlockTimer) {
             p.audioUnlockTimer = setTimeout(() => {
               p.audioUnlockTimer = 0
-              if (player === p && !p.paused && !p.rebuffering && p.audioCtx && p.audioCtx.state !== 'running') {
-                showAudioUnlockPrompt()
-              }
+              if (player === p && !p.paused && !p.rebuffering && p.audioCtx && p.audioCtx.state !== 'running') showAudioUnlockPrompt()
             }, Math.max(20, 450 - ageMs))
           }
-          return
+        }
+        if (p.audioCtx.state === 'suspended' && ageMs < 450 && p.pendingAudio.length < 16) {
+          p.pendingAudio.push(m); armUnlock(); return
         }
         recycleAudioBuf(m)
         p.consumedAudioSec += m.samples / (m.rate || 48000)
-        if (ageMs >= 450) {
-          showAudioUnlockPrompt()
-        } else if (!p.audioUnlockTimer) {
-          p.audioUnlockTimer = setTimeout(() => {
-            p.audioUnlockTimer = 0
-            if (player === p && !p.paused && !p.rebuffering && p.audioCtx && p.audioCtx.state !== 'running') {
-              showAudioUnlockPrompt()
-            }
-          }, Math.max(20, 450 - ageMs))
-        }
+        if (ageMs >= 450) showAudioUnlockPrompt()
+        else armUnlock()
         return
       }
       recycleAudioBuf(m)
@@ -14629,29 +9620,15 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     return s
   }
   p.scheduleAudioChunk = scheduleAudioChunk
-  function mseAudioBufferedAhead (atTime) {
-    if (!p.audioSb) return 0
-    let best = 0
-    for (let i = 0; i < p.audioSb.buffered.length; i++) {
-      const bs = p.audioSb.buffered.start(i), be = p.audioSb.buffered.end(i)
-      if (atTime + 0.35 >= bs && atTime <= be + 0.05) {
-        best = Math.max(best, be - Math.max(atTime, bs))
-      }
-    }
-    return best
-  }
+  ${sbBufferedAhead}
+  const mseAudioBufferedAhead = atTime => sbBufferedAhead(p.audioSb, atTime)
   function queuedAudioAheadSec () {
-    if (p.useMseAudio && p.audioStream >= 0) {
-      return mseAudioBufferedAhead(video.currentTime > 0 ? video.currentTime : p.freeBaseMedia)
-    }
-    const queued = (p.audioCtx && p.audioNodes.length > 0)
-      ? Math.max(0, p.audioNodes[p.audioNodes.length - 1].endCtx - p.audioCtx.currentTime)
-      : 0
+    if (p.useMseAudio && p.audioStream >= 0) return mseAudioBufferedAhead(video.currentTime > 0 ? video.currentTime : p.freeBaseMedia)
+    const queued = (p.audioCtx && p.audioNodes.length > 0) ? Math.max(0, p.audioNodes[p.audioNodes.length - 1].endCtx - p.audioCtx.currentTime) : 0
     const pend = pendingAudioSec()
     if (p.rebuffering && p.useMse && p.audioRing.length > 0) {
       const vt = video.currentTime > 0 ? video.currentTime : p.freeBaseMedia
-      const ringAhead = Math.max(0, p.audioRing[p.audioRing.length - 1].endPts - vt)
-      return Math.max(queued + pend, ringAhead)
+      return Math.max(queued + pend, Math.max(0, p.audioRing[p.audioRing.length - 1].endPts - vt))
     }
     return queued + pend
   }
@@ -14660,66 +9637,26 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     let best = 0
     for (let i = 0; i < p.sb.buffered.length; i++) {
       const bs = p.sb.buffered.start(i), be = p.sb.buffered.end(i)
-      if (atTime + 0.35 >= bs && atTime <= be + 0.05) {
-        best = Math.max(best, be - Math.max(atTime, bs))
-      }
+      if (atTime + 0.35 >= bs && atTime <= be + 0.05) best = Math.max(best, be - Math.max(atTime, bs))
     }
-    if (p.useMseAudio && p.audioStream >= 0 && p.audioSb) {
-      return Math.min(best, mseAudioBufferedAhead(atTime))
-    }
-    return best
+    return (p.useMseAudio && p.audioStream >= 0 && p.audioSb) ? Math.min(best, mseAudioBufferedAhead(atTime)) : best
   }
   p.mseBufferedAhead = mseBufferedAhead
-  function mseActiveRange (atTime) {
+  function activeBufRange (buf, atTime) {
     if (!p.useMse) return { b0: -1, bEnd: -1 }
-    const buf = video.buffered
+    const hasNew = typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number'
     if (buf && buf.length > 0) {
-      for (let i = 0; i < buf.length; i++) {
-        const bs = buf.start(i), be = buf.end(i)
-        if (atTime + 0.35 >= bs && atTime <= be + 0.35) return { b0: bs, bEnd: be }
-      }
-      if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
-        for (let i = 0; i < buf.length; i++) {
-          const bs = buf.start(i), be = buf.end(i)
-          if (be >= p.mseNewStart - 0.15 && bs <= p.mseNewEnd + 0.15) return { b0: bs, bEnd: be }
-        }
+      for (let i = 0; i < buf.length; i++) { const bs = buf.start(i), be = buf.end(i); if (atTime + 0.35 >= bs && atTime <= be + 0.35) return { b0: bs, bEnd: be } }
+      if (hasNew) {
+        for (let i = 0; i < buf.length; i++) { const bs = buf.start(i), be = buf.end(i); if (be >= p.mseNewStart - 0.15 && bs <= p.mseNewEnd + 0.15) return { b0: bs, bEnd: be } }
         return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
       }
-      if (!p.staleMseRange) {
-        return { b0: buf.start(0), bEnd: buf.end(buf.length - 1) }
-      }
-      return { b0: -1, bEnd: -1 }
+      return !p.staleMseRange ? { b0: buf.start(0), bEnd: buf.end(buf.length - 1) } : { b0: -1, bEnd: -1 }
     }
-    if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
-      return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
-    }
-    return { b0: -1, bEnd: -1 }
+    return hasNew ? { b0: p.mseNewStart, bEnd: p.mseNewEnd } : { b0: -1, bEnd: -1 }
   }
-  function mseVideoActiveRange (atTime) {
-    if (!p.useMse) return { b0: -1, bEnd: -1 }
-    const buf = p.sb?.buffered
-    if (buf && buf.length > 0) {
-      for (let i = 0; i < buf.length; i++) {
-        const bs = buf.start(i), be = buf.end(i)
-        if (atTime + 0.35 >= bs && atTime <= be + 0.35) return { b0: bs, bEnd: be }
-      }
-      if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
-        for (let i = 0; i < buf.length; i++) {
-          const bs = buf.start(i), be = buf.end(i)
-          if (be >= p.mseNewStart - 0.15 && bs <= p.mseNewEnd + 0.15) return { b0: bs, bEnd: be }
-        }
-        return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
-      }
-      if (!p.staleMseRange) {
-        return { b0: buf.start(0), bEnd: buf.end(buf.length - 1) }
-      }
-      return { b0: -1, bEnd: -1 }
-    }
-    if (typeof p.mseNewStart === 'number' && typeof p.mseNewEnd === 'number') {
-      return { b0: p.mseNewStart, bEnd: p.mseNewEnd }
-    }
-    return { b0: -1, bEnd: -1 }
-  }
+  function mseActiveRange (atTime) { return activeBufRange(video.buffered, atTime) }
+  function mseVideoActiveRange (atTime) { return activeBufRange(p.sb?.buffered, atTime) }
   function computeRebufferExitSec (st) {
     const dur = st.duration || st.manifest?.duration || 0
     const base = dur >= 120 ? 0.65 : 0.3
@@ -14756,68 +9693,58 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     if (!p.rebuffering || player !== p) return
     syncWorkerClock(p.freeBaseMedia, !p.paused)
   }
-  function resyncAudioToVideo (targetSecs) {
-    if (!p.useMse || p.audioStream < 0 || !p.audioCtx || !p.gainNode || p.audioRing.length === 0) return false
-    const first = p.audioRing[0]
-    const last = p.audioRing[p.audioRing.length - 1]
-    if (targetSecs < first.pts - 0.1 || targetSecs > last.endPts - 0.05) return false
+  function scheduleAudioRingFrom (targetSecs, { leadSec, rampSec, minDur, useExactSamples, fallbackGenGain }) {
     const dstGain = typeof rotateAudioGenGain === 'function' ? rotateAudioGenGain(p, true) : null
     if (!dstGain) {
       for (const s of p.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
       p.audioNodes.length = 0
     }
-    p.nextAudioFrame = 0
-    p.nextAudioCtxTime = 0
+    p.nextAudioFrame = 0; p.nextAudioCtxTime = 0
     const ctxRate = p.audioCtx.sampleRate || 48000
     const nowCtx = p.audioCtx.currentTime
-    let cursorFrame = Math.round((nowCtx + 0.02) * ctxRate)
+    let cursorFrame = Math.round((nowCtx + leadSec) * ctxRate)
     let firstStartCtx = cursorFrame / ctxRate
-    let scheduledAny = false
+    let firstPts = targetSecs, scheduledAny = false, queuedSec = 0
     for (const seg of p.audioRing) {
       if (seg.endPts <= targetSecs + 0.005) continue
       const bufRate = seg.buf.sampleRate || ctxRate
       const offSamples = Math.round(Math.max(0, targetSecs - seg.pts) * bufRate)
       const off = offSamples / bufRate
       const rem = seg.buf.duration - off
-      if (rem <= 0.004) continue
-      const startCtx = cursorFrame / ctxRate
-      const remFrames = Math.max(1, Math.round(rem * ctxRate))
+      const totalSamples = seg.buf.length || Math.round(seg.buf.duration * bufRate)
+      const playSamples = totalSamples - offSamples
+      if (rem <= minDur || (useExactSamples && playSamples <= 0)) continue
       const node = p.audioCtx.createBufferSource()
       node.buffer = seg.buf
-      node.connect(dstGain || ensureAudioGenGain(p) || p.gainNode)
-      cursorFrame += remFrames
-      const endCtx = cursorFrame / ctxRate
-      const rec = { node, startCtx, endCtx, pts: seg.pts + off, dur: rem }
+      node.connect(dstGain || (fallbackGenGain ? ensureAudioGenGain(p) : null) || p.gainNode)
+      const startCtx = cursorFrame / ctxRate
+      cursorFrame += (useExactSamples && bufRate === ctxRate) ? playSamples : Math.max(1, Math.round(rem * ctxRate))
+      const rec = { node, startCtx, endCtx: cursorFrame / ctxRate, pts: seg.pts + off, dur: rem }
       p.audioNodes.push(rec)
-      node.onended = () => {
-        const idx = p.audioNodes.indexOf(rec)
-        if (idx !== -1) p.audioNodes.splice(idx, 1)
-        if (player === p) p.consumedAudioSec += rec.dur
-      }
+      node.onended = () => { const idx = p.audioNodes.indexOf(rec); if (idx !== -1) p.audioNodes.splice(idx, 1); if (player === p) p.consumedAudioSec += rec.dur }
       node.start(startCtx, off)
-      if (!scheduledAny) {
-        firstStartCtx = startCtx
-        p.audioStarted = true
-        p.audioBaseMedia = seg.pts + off
-        p.audioBaseCtx = startCtx
-        scheduledAny = true
-      }
+      queuedSec += rem
+      if (!scheduledAny) { firstStartCtx = startCtx; firstPts = seg.pts + off; scheduledAny = true }
     }
-    if (!scheduledAny) return false
-    if (dstGain && dstGain !== p.gainNode && typeof dstGain.gain?.linearRampToValueAtTime === 'function') {
+    if (scheduledAny && dstGain && dstGain !== p.gainNode && typeof dstGain.gain?.linearRampToValueAtTime === 'function') {
       try {
-        dstGain.gain.cancelScheduledValues?.(nowCtx)
-        dstGain.gain.setValueAtTime(0, nowCtx)
-        dstGain.gain.setValueAtTime(0, firstStartCtx)
-        dstGain.gain.linearRampToValueAtTime(1, firstStartCtx + 0.008)
-        p.audioRecoverEnd = firstStartCtx + 0.008
+        dstGain.gain.cancelScheduledValues?.(nowCtx); dstGain.gain.setValueAtTime(0, nowCtx)
+        dstGain.gain.setValueAtTime(0, firstStartCtx); dstGain.gain.linearRampToValueAtTime(1, firstStartCtx + rampSec)
+        if (rampSec >= 0.008) p.audioRecoverEnd = firstStartCtx + rampSec
       } catch {}
     }
-    p.nextAudioFrame = cursorFrame
-    p.nextAudioCtxTime = cursorFrame / ctxRate
-    armAudioUnderrunGuard(p, nowCtx, p.nextAudioCtxTime, firstStartCtx)
-    p.freeBaseMedia = targetSecs
-    p.freeBasePerf = performance.now()
+    return { scheduledAny, cursorFrame, ctxRate, nowCtx, firstStartCtx, firstPts, queuedSec }
+  }
+  function resyncAudioToVideo (targetSecs) {
+    if (!p.useMse || p.audioStream < 0 || !p.audioCtx || !p.gainNode || p.audioRing.length === 0) return false
+    const first = p.audioRing[0], last = p.audioRing[p.audioRing.length - 1]
+    if (targetSecs < first.pts - 0.1 || targetSecs > last.endPts - 0.05) return false
+    const r = scheduleAudioRingFrom(targetSecs, { leadSec: 0.02, rampSec: 0.008, minDur: 0.004, useExactSamples: false, fallbackGenGain: true })
+    if (!r.scheduledAny) return false
+    p.audioStarted = true; p.audioBaseMedia = r.firstPts; p.audioBaseCtx = r.firstStartCtx
+    p.nextAudioFrame = r.cursorFrame; p.nextAudioCtxTime = r.cursorFrame / r.ctxRate
+    armAudioUnderrunGuard(p, r.nowCtx, p.nextAudioCtxTime, r.firstStartCtx)
+    p.freeBaseMedia = targetSecs; p.freeBasePerf = performance.now()
     return true
   }
   function enforceMseAvSync () {
@@ -14862,10 +9789,8 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   function applyRebufferExit (snapTo) {
     if (!p.rebuffering || player !== p) return
     p.rebuffering = false
-    p.rebufLastExitWall = performance.now()
+    p.rebufLastExitWall = p.freeBasePerf = p.lastMseAdvanceWall = performance.now()
     hideStatus()
-    p.freeBasePerf = performance.now()
-    p.lastMseAdvanceWall = p.freeBasePerf
     if (typeof snapTo === 'number' && snapTo >= 0) {
       try { video.currentTime = snapTo; p.freeBaseMedia = snapTo; p.lastMseTime = snapTo } catch {}
     }
@@ -14877,108 +9802,68 @@ function openPlayer (entry, at = 0, savedOnly = false) {
           try {
             const nowC = p.audioCtx.currentTime
             if (typeof gg.gain.cancelAndHoldAtTime === 'function') gg.gain.cancelAndHoldAtTime(nowC)
-            else {
-              gg.gain.cancelScheduledValues?.(nowC)
-              gg.gain.setValueAtTime(1, nowC)
-            }
-            if (typeof gg.gain.linearRampToValueAtTime === 'function') {
-              gg.gain.linearRampToValueAtTime(1, nowC + 0.008)
-              p.audioRecoverEnd = nowC + 0.008
-            } else {
-              gg.gain.setValueAtTime(1, nowC)
-            }
+            else { gg.gain.cancelScheduledValues?.(nowC); gg.gain.setValueAtTime(1, nowC) }
+            if (typeof gg.gain.linearRampToValueAtTime === 'function') { gg.gain.linearRampToValueAtTime(1, nowC + 0.008); p.audioRecoverEnd = nowC + 0.008 }
+            else gg.gain.setValueAtTime(1, nowC)
           } catch {}
         }
-        p.audioGuardStart = 0
-        p.audioGuardEnd = 0
+        p.audioGuardStart = 0; p.audioGuardEnd = 0
         let videoStarted = false
-        const startVid = () => {
-          if (videoStarted || player !== p || p.paused || p.rebuffering) return
-          videoStarted = true
-          video.play().catch(() => {})
-        }
+        const startVid = () => { if (!videoStarted && player === p && !p.paused && !p.rebuffering) { videoStarted = true; video.play().catch(() => {}) } }
         const vidFallback = typeof setTimeout === 'function' ? setTimeout(startVid, 40) : 0
         resumeAndRampAudio(p, targetAudioVolume(), () => {
-          clearTimeout(vidFallback)
-          startVid()
-          if (player === p && !p.paused && !p.rebuffering) {
-            const curA = p.audioStarted ? (p.audioBaseMedia + (p.audioCtx.currentTime - p.audioBaseCtx)) : resumeAt
-            if (p.audioNodes.length === 0 && resyncAudioToVideo(Math.max(resumeAt, curA))) {
-              const tail = p.pendingAudio.splice(0, p.pendingAudio.length)
-              for (const chunk of tail) {
-                if ((chunk.pts || 0) >= p.lastAudioPts - 0.02) scheduleAudioChunk(chunk)
-                else recycleAudioBuf(chunk)
-              }
-            } else {
-              if (p.useMse && p.audioNodes.length > 0 && Math.abs(curA - resumeAt) > 0.18) {
-                const { b0, bEnd } = mseActiveRange(resumeAt)
-                if (bEnd > 0 && curA >= b0 && curA <= bEnd - 0.15) {
-                  try { video.currentTime = curA; p.lastMseTime = curA } catch {}
-                }
-              }
-              if (p.audioNodes.length === 0) {
-                p.audioBaseMedia = resumeAt
-                p.audioBaseCtx = p.audioCtx.currentTime
-              }
-              const batch = p.pendingAudio.splice(0, p.pendingAudio.length)
-              for (const chunk of batch) scheduleAudioChunk(chunk)
+          clearTimeout(vidFallback); startVid()
+          if (player !== p || p.paused || p.rebuffering) return
+          const curA = p.audioStarted ? (p.audioBaseMedia + (p.audioCtx.currentTime - p.audioBaseCtx)) : resumeAt
+          if (p.audioNodes.length === 0 && resyncAudioToVideo(Math.max(resumeAt, curA))) {
+            for (const chunk of p.pendingAudio.splice(0)) {
+              if ((chunk.pts || 0) >= p.lastAudioPts - 0.02) scheduleAudioChunk(chunk)
+              else recycleAudioBuf(chunk)
             }
-            syncWorkerClock(currentMediaTime(), true)
+          } else {
+            if (p.useMse && p.audioNodes.length > 0 && Math.abs(curA - resumeAt) > 0.18) {
+              const { b0, bEnd } = mseActiveRange(resumeAt)
+              if (bEnd > 0 && curA >= b0 && curA <= bEnd - 0.15) { try { video.currentTime = curA; p.lastMseTime = curA } catch {} }
+            }
+            if (p.audioNodes.length === 0) { p.audioBaseMedia = resumeAt; p.audioBaseCtx = p.audioCtx.currentTime }
+            for (const chunk of p.pendingAudio.splice(0)) scheduleAudioChunk(chunk)
           }
+          syncWorkerClock(currentMediaTime(), true)
         })
-      } else {
-        video.play().catch(() => {})
-      }
+      } else video.play().catch(() => {})
       syncWorkerClock(resumeAt, true)
     }
   }
 
   function tryPrime () {
     if (p.primed || !p.manifest) return
-    const rules = p.manifest.rules
-    const minSwFrames = rules?.minSwPrimeFrames ?? 2
-    const totalBytes = p.entry?.size || 0
-    const dur = p.duration || p.manifest?.duration || 0
+    const rules = p.manifest.rules, minSwFrames = rules?.minSwPrimeFrames ?? 2
+    const totalBytes = p.entry?.size || 0, dur = p.duration || p.manifest?.duration || 0
     const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
-    const netBps = p.measuredNetBps > 0 ? p.measuredNetBps : 8_000_000
-    const pressure = mediaBps > 0 ? (mediaBps / netBps) : 0
+    const pressure = mediaBps > 0 ? (mediaBps / (p.measuredNetBps > 0 ? p.measuredNetBps : 8_000_000)) : 0
     const baseAudioSec = rules?.minAudioPrimeSec ?? 0.01
-    const minAudioSec = pressure > 0.2
-      ? Math.min(0.35, Math.max(baseAudioSec, pressure * 0.3))
-      : baseAudioSec
+    const minAudioSec = pressure > 0.2 ? Math.min(0.35, Math.max(baseAudioSec, pressure * 0.3)) : baseAudioSec
     const mseReadyWaitMs = p.mseReadyAt ? (performance.now() - p.mseReadyAt) : 0
     const mseDecReady = p.mseReady && (video.readyState >= 3 || (video.readyState >= 2 && mseReadyWaitMs >= 120))
     if (p.useMse && p.mseReady && video.readyState === 2 && !p.mseDecodeReadyTimer && !p.eof) {
-      p.mseDecodeReadyTimer = setTimeout(() => {
-        p.mseDecodeReadyTimer = 0
-        if (player === p && !p.primed) tryPrime()
-      }, 125)
+      p.mseDecodeReadyTimer = setTimeout(() => { p.mseDecodeReadyTimer = 0; if (player === p && !p.primed) tryPrime() }, 125)
     }
     const vReady = p.videoStream < 0 || (p.useMse ? mseDecReady : (p.workerGlPrimed || p.drawnFrames >= 1 || p.swFrames.length >= minSwFrames)) || p.eof
     const aReady = p.audioStream < 0 || (p.useMseAudio ? p.mseReady : pendingAudioSec() >= minAudioSec) || p.eof
     if (!vReady || !aReady) return
     if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
-    p.primed = true
-    p.trackRevert = null
-    p.primedAt = performance.now()
+    p.primed = true; p.trackRevert = null
+    p.primedAt = p.freeBasePerf = p.lastMseAdvanceWall = performance.now()
     hideStatus()
-    p.freeBasePerf = p.primedAt
-    p.lastMseAdvanceWall = p.primedAt
     const flushPrimedAudio = () => {
       p.primingAudioFlush = false
       if (player !== p || p.paused || p.rebuffering || p.useMseAudio) return
-      const batch = p.pendingAudio.splice(0, p.pendingAudio.length)
-      for (const chunk of batch) scheduleAudioChunk(chunk)
+      for (const chunk of p.pendingAudio.splice(0)) scheduleAudioChunk(chunk)
     }
     if (p.useMse && !p.paused) {
       p.lastMseTime = video.currentTime
       if (p.useMseAudio) {
-        const playP = video.play()
-        if (playP && typeof playP.catch === 'function') {
-          playP.catch(err => {
-            if (player === p && !p.paused && err?.name === 'NotAllowedError') showAudioUnlockPrompt(p)
-          })
-        }
+        video.play()?.catch?.(err => { if (player === p && !p.paused && err?.name === 'NotAllowedError') showAudioUnlockPrompt(p) })
       } else {
         p.primingAudioFlush = true
         let playP = null
@@ -14988,13 +9873,9 @@ function openPlayer (entry, at = 0, savedOnly = false) {
           const once = () => { if (!flushed) { flushed = true; flushPrimedAudio() } }
           playP.then(once, once)
           if (typeof setTimeout === 'function') setTimeout(once, 80)
-        } else {
-          flushPrimedAudio()
-        }
+        } else flushPrimedAudio()
       }
-    } else {
-      flushPrimedAudio()
-    }
+    } else flushPrimedAudio()
     syncWorkerClock(currentMediaTime(), !p.paused)
     if (p.useMse && (p.staleMseRange || (p.sb && p.sb.buffered.length > 1))) drainMseQueue()
     if (p.useMseAudio && (p.staleMseAudioRange || (p.audioSb && p.audioSb.buffered.length > 1))) drainMseAudioQueue()
@@ -15036,10 +9917,8 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   function tryInstantInBufferSeek (targetSecs) {
     if (!canInstantInBufferSeek(targetSecs)) return false
     if (p.useMseAudio) {
-      p.freeBaseMedia = targetSecs
-      p.freeBasePerf = performance.now()
-      p.lastMseTime = targetSecs
-      p.lastMseAdvanceWall = p.freeBasePerf
+      p.freeBaseMedia = targetSecs; p.freeBasePerf = performance.now()
+      p.lastMseTime = targetSecs; p.lastMseAdvanceWall = p.freeBasePerf
       try { video.currentTime = targetSecs } catch {}
       if (!p.paused && video.paused) video.play().catch(() => {})
       hideStatus()
@@ -15047,67 +9926,35 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       return true
     }
     const dstGain = typeof rotateAudioGenGain === 'function' ? rotateAudioGenGain(p, true) : null
-    if (!dstGain) {
-      for (const s of p.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} }
-      p.audioNodes.length = 0
-    }
-    p.pendingAudio.length = 0
-    p.nextAudioFrame = 0
-    p.nextAudioCtxTime = 0
+    if (!dstGain) { for (const s of p.audioNodes) { try { s.node.stop(); s.node.disconnect() } catch {} } p.audioNodes.length = 0 }
+    p.pendingAudio.length = 0; p.nextAudioFrame = 0; p.nextAudioCtxTime = 0
     let newAudioQueued = 0
     if (p.audioStream >= 0 && p.audioCtx && p.gainNode) {
-      const ctxRate = p.audioCtx.sampleRate || 48000
-      const nowCtx = p.audioCtx.currentTime
-      let cursorFrame = Math.round((nowCtx + 0.015) * ctxRate)
-      let firstStartCtx = cursorFrame / ctxRate
-      let scheduledAny = false
+      const ctxRate = p.audioCtx.sampleRate || 48000, nowCtx = p.audioCtx.currentTime
+      let cursorFrame = Math.round((nowCtx + 0.015) * ctxRate), firstStartCtx = cursorFrame / ctxRate, scheduledAny = false
       for (const seg of p.audioRing) {
         if (seg.endPts <= targetSecs + 0.005) continue
-        const bufRate = seg.buf.sampleRate || ctxRate
-        const rawOff = Math.max(0, targetSecs - seg.pts)
-        const offsetSamples = Math.round(rawOff * bufRate)
-        const offsetInBuf = offsetSamples / bufRate
-        const totalSamples = seg.buf.length || Math.round(seg.buf.duration * bufRate)
-        const playSamples = totalSamples - offsetSamples
-        const playDur = seg.buf.duration - offsetInBuf
+        const bufRate = seg.buf.sampleRate || ctxRate, offSamples = Math.round(Math.max(0, targetSecs - seg.pts) * bufRate), off = offSamples / bufRate
+        const totalSamples = seg.buf.length || Math.round(seg.buf.duration * bufRate), playSamples = totalSamples - offSamples, playDur = seg.buf.duration - off
         if (playDur <= 0.005 || playSamples <= 0) continue
-        const node = p.audioCtx.createBufferSource()
-        node.buffer = seg.buf
-        node.connect(dstGain || p.gainNode)
+        const node = p.audioCtx.createBufferSource(); node.buffer = seg.buf; node.connect(dstGain || p.gainNode)
         const startCtx = cursorFrame / ctxRate
-        const stepFrames = bufRate === ctxRate ? playSamples : Math.round(playDur * ctxRate)
-        cursorFrame += stepFrames
+        cursorFrame += bufRate === ctxRate ? playSamples : Math.round(playDur * ctxRate)
         if (!scheduledAny) { firstStartCtx = startCtx; scheduledAny = true }
-        const rec = { node, startCtx, endCtx: cursorFrame / ctxRate, pts: seg.pts + offsetInBuf, dur: playDur }
+        const rec = { node, startCtx, endCtx: cursorFrame / ctxRate, pts: seg.pts + off, dur: playDur }
         p.audioNodes.push(rec)
-        node.onended = () => {
-          const idx = p.audioNodes.indexOf(rec)
-          if (idx !== -1) p.audioNodes.splice(idx, 1)
-          if (player === p) p.consumedAudioSec += rec.dur
-        }
-        node.start(startCtx, offsetInBuf)
-        newAudioQueued += playDur
+        node.onended = () => { const idx = p.audioNodes.indexOf(rec); if (idx !== -1) p.audioNodes.splice(idx, 1); if (player === p) p.consumedAudioSec += rec.dur }
+        node.start(startCtx, off); newAudioQueued += playDur
       }
-      p.nextAudioFrame = scheduledAny ? cursorFrame : 0
-      p.nextAudioCtxTime = scheduledAny ? cursorFrame / ctxRate : 0
+      p.nextAudioFrame = scheduledAny ? cursorFrame : 0; p.nextAudioCtxTime = scheduledAny ? cursorFrame / ctxRate : 0
       if (scheduledAny && dstGain && dstGain !== p.gainNode && typeof dstGain.gain?.linearRampToValueAtTime === 'function') {
-        try {
-          dstGain.gain.cancelScheduledValues?.(nowCtx)
-          dstGain.gain.setValueAtTime(0, nowCtx)
-          dstGain.gain.setValueAtTime(0, firstStartCtx)
-          dstGain.gain.linearRampToValueAtTime(1, firstStartCtx + 0.005)
-        } catch {}
+        try { dstGain.gain.cancelScheduledValues?.(nowCtx); dstGain.gain.setValueAtTime(0, nowCtx); dstGain.gain.setValueAtTime(0, firstStartCtx); dstGain.gain.linearRampToValueAtTime(1, firstStartCtx + 0.005) } catch {}
       }
-      p.audioStarted = scheduledAny
-      if (scheduledAny) p.hasPlayedAudioOnce = true
-      p.audioBaseMedia = targetSecs
-      p.audioBaseCtx = firstStartCtx
+      p.audioStarted = scheduledAny; if (scheduledAny) p.hasPlayedAudioOnce = true
+      p.audioBaseMedia = targetSecs; p.audioBaseCtx = firstStartCtx
     }
-    p.freeBaseMedia = targetSecs
-    p.freeBasePerf = performance.now()
-    p.lastMseTime = targetSecs
-    p.lastMseAdvanceWall = p.freeBasePerf
-    p.lastHardSync = p.freeBasePerf
+    p.freeBaseMedia = targetSecs; p.freeBasePerf = performance.now()
+    p.lastMseTime = targetSecs; p.lastMseAdvanceWall = p.freeBasePerf; p.lastHardSync = p.freeBasePerf
     try { video.currentTime = targetSecs } catch {}
     if (!p.paused && video.paused) video.play().catch(() => {})
     hideStatus()
@@ -15117,80 +9964,37 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   p.tryInstantInBufferSeek = tryInstantInBufferSeek
 
   function reuseOrSetupMse (startAt) {
-    p.mseReusedSb = false
-    p.mseSeekAppended = false
-    p.msePaintedSeek = false
-    p.msePaintedAt = 0
+    p.mseReusedSb = false; p.mseSeekAppended = false; p.msePaintedSeek = false; p.msePaintedAt = 0
+    p.mseNewStart = null; p.mseNewEnd = null; p.mseInFlightItem = null
+    p.mseAudioSeekAppended = false; p.mseAudioNewStart = null; p.mseAudioNewEnd = null; p.mseAudioInFlightItem = null
     if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
-    p.mseNewStart = null
-    p.mseNewEnd = null
-    p.mseInFlightItem = null
     if (p.mseAudioQueue) p.mseAudioQueue.length = 0
-    p.mseAudioSeekAppended = false
-    p.mseAudioNewStart = null
-    p.mseAudioNewEnd = null
-    p.mseAudioInFlightItem = null
     const wantAudioSb = Boolean(p.useMseAudio && p.audioStream >= 0)
-    const audioSbMatches = wantAudioSb === Boolean(p.audioSb)
-    if (p.ms?.readyState === 'open' && p.sb && audioSbMatches) {
+    if (p.ms?.readyState === 'open' && p.sb && wantAudioSb === Boolean(p.audioSb)) {
       try {
-        video.pause()
-        video.playbackRate = 1
-        p.mseQueue.length = 0
-        p.mseKeyframes = []
-        p.mseReady = false
-        p.mseStartAt = startAt
-        p.pendingEvictTo = 0
-        let abortedUpdating = false
-        if (p.sb.updating) {
-          p.sb.abort()
-          abortedUpdating = true
-        }
-        if (p.audioSb && p.audioSb.updating) {
-          p.audioSb.abort()
-        }
-        if (p.mseLazyClear) {
-          p.pendingClearAll = false
-          p.pendingAudioClearAll = false
-          if (p.sb.buffered.length > 0) {
-            p.staleMseRange = {
-              start: p.sb.buffered.start(0),
-              end: p.sb.buffered.end(p.sb.buffered.length - 1)
-            }
+        video.pause(); video.playbackRate = 1
+        p.mseQueue.length = 0; p.mseKeyframes = []; p.mseReady = false; p.mseStartAt = startAt; p.pendingEvictTo = 0
+        const abortedUpdating = Boolean(p.sb.updating)
+        if (abortedUpdating) p.sb.abort()
+        if (p.audioSb?.updating) p.audioSb.abort()
+        const prepSb = (sb, staleKey, clearKey) => {
+          if (!sb) { p[staleKey] = null; p[clearKey] = false; return }
+          if (p.mseLazyClear) {
+            p[clearKey] = false
+            p[staleKey] = sb.buffered.length > 0 ? { start: sb.buffered.start(0), end: sb.buffered.end(sb.buffered.length - 1) } : null
+          } else if (sb.buffered.length > 0) {
+            p[clearKey] = true
+            sb.remove(0, Math.max(p.duration || 0, sb.buffered.end(sb.buffered.length - 1) + 10))
           } else {
-            p.staleMseRange = null
-          }
-          if (p.audioSb && p.audioSb.buffered.length > 0) {
-            p.staleMseAudioRange = {
-              start: p.audioSb.buffered.start(0),
-              end: p.audioSb.buffered.end(p.audioSb.buffered.length - 1)
-            }
-          } else {
-            p.staleMseAudioRange = null
-          }
-          p.mseReusedSb = !abortedUpdating && p.mseInitSentStream === p.videoStream
-        } else {
-          if (p.sb.buffered.length > 0) {
-            const removeEnd = Math.max(p.duration || 0, p.sb.buffered.end(p.sb.buffered.length - 1) + 10)
-            p.pendingClearAll = true
-            p.sb.remove(0, removeEnd)
-          } else {
-            p.pendingClearAll = false
-          }
-          if (p.audioSb && p.audioSb.buffered.length > 0) {
-            const removeEnd = Math.max(p.duration || 0, p.audioSb.buffered.end(p.audioSb.buffered.length - 1) + 10)
-            p.pendingAudioClearAll = true
-            p.audioSb.remove(0, removeEnd)
-          } else {
-            p.pendingAudioClearAll = false
+            p[clearKey] = false
           }
         }
+        prepSb(p.sb, 'staleMseRange', 'pendingClearAll')
+        prepSb(p.audioSb, 'staleMseAudioRange', 'pendingAudioClearAll')
+        if (p.mseLazyClear) p.mseReusedSb = !abortedUpdating && p.mseInitSentStream === p.videoStream
         return
       } catch {
-        p.pendingClearAll = false
-        p.pendingAudioClearAll = false
-        p.staleMseRange = null
-        p.staleMseAudioRange = null
+        p.pendingClearAll = false; p.pendingAudioClearAll = false; p.staleMseRange = null; p.staleMseAudioRange = null
       }
     }
     setupMse(startAt)
@@ -15198,53 +10002,23 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   function resetMediaOutputs (targetSecs) {
     rotateAudioGenGain(p, true)
-    p.audioRing.length = 0
-    p.lastAudioPts = 0
-    p.pendingAudio.length = 0
-    p.nextAudioFrame = 0
-    p.nextAudioCtxTime = 0
-    p.audioResampler = createAudioResampler()
-    p.audioStarted = false
-    p.hasPlayedAudioOnce = false
-    p.seekAudioPrime = true
-    p.primed = false
-    p.primedAt = 0
-    p.primingAudioFlush = false
-    p.audioResuming = false
-    p.audioRecoverEnd = 0
+    p.audioRing.length = 0; p.lastAudioPts = 0; p.pendingAudio.length = 0
+    p.nextAudioFrame = 0; p.nextAudioCtxTime = 0; p.audioResampler = createAudioResampler()
+    p.audioStarted = false; p.hasPlayedAudioOnce = false; p.seekAudioPrime = true
+    p.primed = false; p.primedAt = 0; p.primingAudioFlush = false; p.audioResuming = false; p.audioRecoverEnd = 0
     if (p.rebufferDebounceTimer) { clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0 }
     if (p.mseDecodeReadyTimer) { clearTimeout(p.mseDecodeReadyTimer); p.mseDecodeReadyTimer = 0 }
-    p.mseReadyAt = 0
-    p.rebuffering = false
-    p.rebufStreak = 0
-    p.rebufLastExitWall = 0
-    p.returnSyncPending = false
-    p.audioBaseMedia = targetSecs
-    p.freeBaseMedia = targetSecs
-    p.freeBasePerf = performance.now()
+    p.mseReadyAt = 0; p.rebuffering = false; p.rebufStreak = 0; p.rebufLastExitWall = 0; p.returnSyncPending = false
+    p.audioBaseMedia = targetSecs; p.freeBaseMedia = targetSecs; p.freeBasePerf = performance.now()
     while (p.swFrames.length > 0) releaseFrame(p.swFrames.shift())
-    p.videoCrop = null
-    p.workerGlPrimed = false
-    p.lastSwPts = null
-    p.lastDrawWall = 0
-    p.lastMseAdvanceWall = 0
-    p.lastHardSync = 0
-    p.mseSeekAppended = false
-    p.msePaintedSeek = false
-    p.msePaintedAt = 0
+    p.videoCrop = null; p.workerGlPrimed = false; p.lastSwPts = null
+    p.lastDrawWall = 0; p.lastMseAdvanceWall = 0; p.lastHardSync = 0
+    p.mseSeekAppended = false; p.msePaintedSeek = false; p.msePaintedAt = 0
     if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
-    p.mseNewStart = null
-    p.mseNewEnd = null
-    p.mseInFlightItem = null
-    p.mseQuotaBackpressure = false
-    p.lastClockSec = -1
-    p.consumedVideoSec = 0
-    p.consumedAudioSec = 0
+    p.mseNewStart = null; p.mseNewEnd = null; p.mseInFlightItem = null
+    p.mseQuotaBackpressure = false; p.lastClockSec = -1; p.consumedVideoSec = 0; p.consumedAudioSec = 0
     for (const c of p.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
-    p.subCues.length = 0
-    p.lastSubBmp = null
-    p.lastSubRect = null
-    p.subBackfillPending = false
+    p.subCues.length = 0; p.lastSubBmp = null; p.lastSubRect = null; p.subBackfillPending = false
     $('pSubText').textContent = ''
     subCtx.clearRect(0, 0, subCanvas.width, subCanvas.height)
     if (subCanvas.style) subCanvas.style.visibility = 'hidden'
@@ -15253,239 +10027,125 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   p.resetMediaOutputs = resetMediaOutputs
 
   function finalizeMsePrimeIfReady () {
-    if (!p.useMse || p.mseReady || !p.sb || p.ms?.readyState !== 'open' || p.sb.buffered.length === 0) return
-    if (!p.mseSeekAppended) return
+    if (!p.useMse || p.mseReady || !p.sb || p.ms?.readyState !== 'open' || p.sb.buffered.length === 0 || !p.mseSeekAppended) return
     const pickActiveRange = (sb, newStart, newEnd, staleRange) => {
       const hasNew = typeof newStart === 'number' && typeof newEnd === 'number'
       for (let i = 0; i < sb.buffered.length; i++) {
-        const rs = sb.buffered.start(i)
-        const re = sb.buffered.end(i)
-        if (hasNew) {
-          if (re < newStart - 0.15 || rs > newEnd + 0.15) continue
-          const isPureStale = Boolean(
-            staleRange &&
-            rs >= staleRange.start - 0.05 &&
-            re <= staleRange.end + 0.05 &&
-            (newEnd > staleRange.end + 0.15 || newStart < staleRange.start - 0.15)
-          )
-          if (isPureStale) continue
-          return { start: rs, end: re }
-        }
-        if (p.mseStartAt >= rs - 1.5 && p.mseStartAt <= re + 1.5) {
-          const isPureStale = Boolean(
-            staleRange &&
-            rs >= staleRange.start - 0.05 &&
-            re <= staleRange.end + 0.05 &&
-            (p.mseStartAt < staleRange.start - 0.15 || p.mseStartAt > staleRange.end + 0.15)
-          )
-          if (isPureStale) continue
-          return { start: rs, end: re }
-        }
+        const rs = sb.buffered.start(i), re = sb.buffered.end(i)
+        const matches = hasNew ? !(re < newStart - 0.15 || rs > newEnd + 0.15) : (p.mseStartAt >= rs - 1.5 && p.mseStartAt <= re + 1.5)
+        if (!matches) continue
+        const outOfStale = hasNew ? (newEnd > staleRange?.end + 0.15 || newStart < staleRange?.start - 0.15) : (p.mseStartAt < staleRange?.start - 0.15 || p.mseStartAt > staleRange?.end + 0.15)
+        if (staleRange && rs >= staleRange.start - 0.05 && re <= staleRange.end + 0.05 && outOfStale) continue
+        return { start: rs, end: re }
       }
       return null
     }
     const vRange = pickActiveRange(p.sb, p.mseNewStart, p.mseNewEnd, p.staleMseRange)
     if (!vRange) return
-    const bStart = vRange.start
-    const bEnd = vRange.end
-    const baseMseLead = p.manifest?.rules?.minMsePrimeLeadSec ?? 0.04
+    const bStart = vRange.start, bEnd = vRange.end, baseMseLead = p.manifest?.rules?.minMsePrimeLeadSec ?? 0.04
     const eofDone = p.eof && !p.sb.updating && p.mseQueue.length === 0 && (!p.useMseAudio || (!p.audioSb?.updating && (!p.mseAudioQueue || p.mseAudioQueue.length === 0)))
     if (bEnd < p.mseStartAt + baseMseLead && !eofDone) return
-    // Paint the seek/open target frame immediately when Seg 0 covers p.mseStartAt so visuals respond
-    // on the first segment while the physical bitrate-vs-throughput runway builds before unpausing.
     const vSnap = Math.max(bStart, Math.min(p.mseStartAt, bEnd > bStart + 0.02 ? bEnd - 0.02 : bStart))
-    if (!p.msePaintedSeek) {
-      p.msePaintedSeek = true
-      p.msePaintedAt = performance.now()
-      video.currentTime = vSnap
-      p.lastMseTime = vSnap
-    }
-    let jointStart = Math.max(bStart, p.mseStartAt)
-    let jointEnd = bEnd
+    if (!p.msePaintedSeek) { p.msePaintedSeek = true; p.msePaintedAt = performance.now(); video.currentTime = vSnap; p.lastMseTime = vSnap }
+    let jointStart = Math.max(bStart, p.mseStartAt), jointEnd = bEnd
     if (p.useMseAudio && p.audioStream >= 0) {
-      if (!p.audioSb || p.audioSb.buffered.length === 0 || !p.mseAudioSeekAppended) {
-        if (!eofDone) return
-      } else {
+      if (!p.audioSb || p.audioSb.buffered.length === 0 || !p.mseAudioSeekAppended) { if (!eofDone) return }
+      else {
         const aRange = pickActiveRange(p.audioSb, p.mseAudioNewStart, p.mseAudioNewEnd, p.staleMseAudioRange)
-        if (!aRange) {
-          if (!eofDone) return
-        } else {
-          jointStart = Math.max(bStart, aRange.start, p.mseStartAt)
-          jointEnd = Math.min(bEnd, aRange.end)
-          // Align currentTime to the playable intersection of video + audio so Chromium MSE never
-          // waits on a tiny leading audio offset (e.g. 20-50 ms MKV interleave skew after a seek).
-          if (jointStart > video.currentTime + 0.005 && jointStart < jointEnd - 0.02) {
-            video.currentTime = jointStart
-            p.lastMseTime = jointStart
-          }
+        if (!aRange) { if (!eofDone) return }
+        else {
+          jointStart = Math.max(bStart, aRange.start, p.mseStartAt); jointEnd = Math.min(bEnd, aRange.end)
+          if (jointStart > video.currentTime + 0.005 && jointStart < jointEnd - 0.02) { video.currentTime = jointStart; p.lastMseTime = jointStart }
         }
       }
     }
     const waitElapsed = p.msePaintedAt ? (performance.now() - p.msePaintedAt) : 0
-    // Physical start gate: derive required pre-unpause runway from media bitrate vs measured link
-    // throughput and RTT, eliminating file-size and duration magic thresholds.
-    const totalBytes = p.entry?.size || 0
-    const dur = p.duration || p.manifest?.duration || 0
+    const totalBytes = p.entry?.size || 0, dur = p.duration || p.manifest?.duration || 0
     const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
     const netBps = p.measuredNetBps > 0 ? p.measuredNetBps : 8_000_000
-    const rttSec = p.measuredSrttMs > 0 ? (p.measuredSrttMs / 1000) : 0
     const pressure = mediaBps > 0 ? (mediaBps / netBps) : 0
-    let targetLead = baseMseLead
-    let capMs = 0
+    const rttSec = p.measuredSrttMs > 0 ? (p.measuredSrttMs / 1000) : 0
+    let targetLead = baseMseLead, capMs = 0
     if (pressure > 0.2 || rttSec >= 0.15) {
       const idealLead = Math.min(1.25, Math.max(baseMseLead, baseMseLead + pressure * 0.85 + rttSec * 2))
       capMs = Math.round(Math.max(400, idealLead * 1650))
       targetLead = waitElapsed >= capMs ? Math.max(baseMseLead, idealLead * 0.55) : idealLead
     }
-    const anchorT = Math.min(jointStart, jointEnd)
-    if (jointEnd >= anchorT + targetLead || eofDone) {
+    if (jointEnd >= Math.min(jointStart, jointEnd) + targetLead || eofDone) {
       if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
-      p.mseReady = true
-      p.mseReadyAt = performance.now()
-      p.lastHardSync = 0
+      p.mseReady = true; p.mseReadyAt = performance.now(); p.lastHardSync = 0
       tryPrime()
     } else if (capMs > 0 && !p.msePrimeWaitTimer) {
-      const rem = Math.max(16, Math.round(capMs - waitElapsed + 5))
-      p.msePrimeWaitTimer = setTimeout(() => {
-        p.msePrimeWaitTimer = 0
-        if (player === p) finalizeMsePrimeIfReady()
-      }, rem)
+      p.msePrimeWaitTimer = setTimeout(() => { p.msePrimeWaitTimer = 0; if (player === p) finalizeMsePrimeIfReady() }, Math.max(16, Math.round(capMs - waitElapsed + 5)))
     }
   }
 
   function setupMse (startAt) {
-    video.pause()
-    video.playbackRate = 1
+    video.pause(); video.playbackRate = 1
     const vol = Number($('pVol').value) / 100
     video.volume = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 1))
     video.muted = p.useMseAudio ? ($('pMuteBtn').dataset.muted === '1') : true
     p.mseQueue.length = 0
     if (p.mseAudioQueue) p.mseAudioQueue.length = 0
-    p.mseKeyframes = []
-    p.sb = null
-    p.audioSb = null
-    p.mseReady = false
-    p.mseSeekAppended = false
-    p.mseAudioSeekAppended = false
-    p.msePaintedSeek = false
-    p.msePaintedAt = 0
-    if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
-    p.mseNewStart = null
-    p.mseNewEnd = null
-    p.mseAudioNewStart = null
-    p.mseAudioNewEnd = null
-    p.mseInFlightItem = null
-    p.mseAudioInFlightItem = null
-    p.mseReusedSb = false
-    p.mseInitSentStream = -1
-    p.staleMseRange = null
-    p.staleMseAudioRange = null
-    p.pendingClearAll = false
-    p.pendingAudioClearAll = false
+    p.mseKeyframes = []; p.sb = null; p.audioSb = null
+    clearMseTracking(p, true)
     p.mseStartAt = startAt
     const MS = window.MediaSource || window.ManagedMediaSource
-    if (!MS || !p.manifest?.mseType) {
+    const mime = p.manifest?.mseType
+    if (!MS || !mime || !MS.isTypeSupported(mime)) {
       p.preOpenedMs = false
       if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = ''; p.ms = null }
       fallbackSw(startAt)
       return
     }
-    const mime = p.manifest.mseType
-    if (!MS.isTypeSupported(mime)) {
-      p.preOpenedMs = false
-      if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = ''; p.ms = null }
-      fallbackSw(startAt)
-      return
+    const bindUpdateEnd = (sb, isAudio) => {
+      sb.addEventListener('updateend', () => {
+        if (player !== p || (isAudio ? p.audioSb : p.sb) !== sb || p.ms?.readyState !== 'open') return
+        if (isAudio) { if (p.pendingAudioClearAll) p.pendingAudioClearAll = false }
+        else if (p.pendingClearAll) p.pendingClearAll = false
+        const doneItem = isAudio ? p.mseAudioInFlightItem : p.mseInFlightItem
+        if (isAudio) p.mseAudioInFlightItem = null
+        else { p.mseInFlightItem = null; if (p.mseQuotaBackpressure && p.mseQueue.length < 8) p.mseQuotaBackpressure = false }
+        const segType = isAudio ? 'mseAudioSeg' : 'mseSeg'
+        if (doneItem && doneItem.type === segType && doneItem.seq === p.seq) {
+          const sKey = isAudio ? 'mseAudioNewStart' : 'mseNewStart', eKey = isAudio ? 'mseAudioNewEnd' : 'mseNewEnd'
+          p[isAudio ? 'mseAudioSeekAppended' : 'mseSeekAppended'] = true
+          if (typeof doneItem.start === 'number' && Number.isFinite(doneItem.start)) p[sKey] = p[sKey] === null ? doneItem.start : Math.min(p[sKey], doneItem.start)
+          if (typeof doneItem.end === 'number' && Number.isFinite(doneItem.end)) p[eKey] = p[eKey] === null ? doneItem.end : Math.max(p[eKey], doneItem.end)
+        }
+        if (!isAudio && doneItem && doneItem.type === 'mseSeg' && !doneItem.merged && doneItem.buf instanceof ArrayBuffer && doneItem.buf.byteLength > 0 && doneItem.buf.byteLength <= 6 * 1024 * 1024) {
+          const recycleBuf = doneItem.buf; doneItem.buf = null
+          try { worker.postMessage({ cmd: 'recycleMse', buf: recycleBuf }, [recycleBuf]) } catch (err) { console.debug('recycleMse failed:', err) }
+        }
+        if (p.rebufferDebounceTimer && mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.12) {
+          clearTimeout(p.rebufferDebounceTimer); p.rebufferDebounceTimer = 0
+        }
+        finalizeMsePrimeIfReady(); maybeExitRebuffer()
+        if (isAudio) drainMseAudioQueue()
+        else {
+          drainMseQueue()
+          if (p.pendingReturnSnap && !p.sb.updating && p.mseQueue.length === 0) { p.pendingReturnSnap = false; resyncOnReturn() }
+        }
+      })
     }
     const attachSb = (ms) => {
       if (player !== p || p.ms !== ms) return
       try {
         const sb = ms.addSourceBuffer(mime)
-        sb.mode = 'segments'
-        p.sb = sb
-        sb.addEventListener('updateend', () => {
-          if (player !== p || p.sb !== sb || p.ms?.readyState !== 'open') return
-          if (p.pendingClearAll) p.pendingClearAll = false
-          const doneItem = p.mseInFlightItem
-          p.mseInFlightItem = null
-          if (p.mseQuotaBackpressure && p.mseQueue.length < 8) p.mseQuotaBackpressure = false
-          if (doneItem && doneItem.type === 'mseSeg' && doneItem.seq === p.seq) {
-            p.mseSeekAppended = true
-            if (typeof doneItem.start === 'number' && Number.isFinite(doneItem.start)) {
-              p.mseNewStart = p.mseNewStart === null ? doneItem.start : Math.min(p.mseNewStart, doneItem.start)
-            }
-            if (typeof doneItem.end === 'number' && Number.isFinite(doneItem.end)) {
-              p.mseNewEnd = p.mseNewEnd === null ? doneItem.end : Math.max(p.mseNewEnd, doneItem.end)
-            }
-          }
-          if (
-            doneItem &&
-            doneItem.type === 'mseSeg' &&
-            !doneItem.merged &&
-            doneItem.buf instanceof ArrayBuffer &&
-            doneItem.buf.byteLength > 0 &&
-            doneItem.buf.byteLength <= 6 * 1024 * 1024
-          ) {
-            const recycleBuf = doneItem.buf
-            doneItem.buf = null
-            try {
-              worker.postMessage({ cmd: 'recycleMse', buf: recycleBuf }, [recycleBuf])
-            } catch (err) {
-              console.debug('recycleMse failed:', err)
-            }
-          }
-          if (p.rebufferDebounceTimer && mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.12) {
-            clearTimeout(p.rebufferDebounceTimer)
-            p.rebufferDebounceTimer = 0
-          }
-          finalizeMsePrimeIfReady()
-          maybeExitRebuffer()
-          drainMseQueue()
-          if (p.pendingReturnSnap && !p.sb.updating && p.mseQueue.length === 0) {
-            p.pendingReturnSnap = false
-            resyncOnReturn()
-          }
-        })
+        sb.mode = 'segments'; p.sb = sb
+        bindUpdateEnd(sb, false)
         drainMseQueue()
         if (p.useMseAudio && p.audioStream >= 0) {
           try {
             const asb = ms.addSourceBuffer('audio/mp4; codecs="flac"')
-            asb.mode = 'segments'
-            p.audioSb = asb
-            asb.addEventListener('updateend', () => {
-              if (player !== p || p.audioSb !== asb || p.ms?.readyState !== 'open') return
-              if (p.pendingAudioClearAll) p.pendingAudioClearAll = false
-              const doneItem = p.mseAudioInFlightItem
-              p.mseAudioInFlightItem = null
-              if (doneItem && doneItem.type === 'mseAudioSeg' && doneItem.seq === p.seq) {
-                p.mseAudioSeekAppended = true
-                if (typeof doneItem.start === 'number' && Number.isFinite(doneItem.start)) {
-                  p.mseAudioNewStart = p.mseAudioNewStart === null ? doneItem.start : Math.min(p.mseAudioNewStart, doneItem.start)
-                }
-                if (typeof doneItem.end === 'number' && Number.isFinite(doneItem.end)) {
-                  p.mseAudioNewEnd = p.mseAudioNewEnd === null ? doneItem.end : Math.max(p.mseAudioNewEnd, doneItem.end)
-                }
-              }
-              if (p.rebufferDebounceTimer && mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.12) {
-                clearTimeout(p.rebufferDebounceTimer)
-                p.rebufferDebounceTimer = 0
-              }
-              finalizeMsePrimeIfReady()
-              maybeExitRebuffer()
-              drainMseAudioQueue()
-            })
+            asb.mode = 'segments'; p.audioSb = asb
+            bindUpdateEnd(asb, true)
             drainMseAudioQueue()
           } catch {
-            p.useMseAudio = false
-            p.audioSb = null
-            video.muted = true
-            ensureFallbackAudio()
-            seekTo(currentMediaTime(), { forceFull: true })
+            p.useMseAudio = false; p.audioSb = null; video.muted = true; ensureFallbackAudio(); seekTo(currentMediaTime(), { forceFull: true })
           }
         }
-      } catch {
-        recoverMse(currentMediaTime())
-      }
+      } catch { recoverMse(currentMediaTime()) }
     }
     if (p.preOpenedMs && p.ms && p.msUrl && (p.ms.readyState === 'open' || p.ms.readyState === 'closed')) {
       p.preOpenedMs = false
@@ -15497,80 +10157,42 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     p.preOpenedMs = false
     if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
     const ms = new MS()
-    p.ms = ms
-    p.msUrl = URL.createObjectURL(ms)
-    video.style.display = 'block'
-    canvas.style.display = 'none'
-    glCanvas.style.display = 'none'
-    video.src = p.msUrl
+    p.ms = ms; p.msUrl = URL.createObjectURL(ms)
+    video.style.display = 'block'; canvas.style.display = 'none'; glCanvas.style.display = 'none'; video.src = p.msUrl
     ms.addEventListener('sourceopen', () => attachSb(ms), { once: true })
   }
 
   function takeMseBatch (queue, segType, seq, maxBytes, allowBatch) {
     let first = null
-    while (queue.length > 0) {
-      const cand = queue.shift()
-      if (!cand || (cand.seq && cand.seq !== seq)) continue
-      first = cand
-      break
-    }
+    while (queue.length > 0) { const cand = queue.shift(); if (cand && (!cand.seq || cand.seq === seq)) { first = cand; break } }
     if (!first) return null
-    if (!allowBatch || !first.buf || first.type !== segType || queue.length === 0) {
-      return { item: first, batch: [first] }
-    }
-    const getByteLen = (it) => {
-      if (typeof it.byteLen === 'number') return it.byteLen
-      if (it.buf) return it.buf.byteLength || 0
-      return 0
-    }
+    if (!allowBatch || !first.buf || first.type !== segType || queue.length === 0) return { item: first, batch: [first] }
+    const lenOf = it => typeof it.byteLen === 'number' ? it.byteLen : (it.buf?.byteLength || 0)
     const batch = [first]
-    let totalBytes = getByteLen(first)
-    let curEnd = typeof first.end === 'number' && Number.isFinite(first.end) ? first.end : null
+    let totalBytes = lenOf(first), curEnd = typeof first.end === 'number' && Number.isFinite(first.end) ? first.end : null
     while (queue.length > 0) {
       const nxt = queue[0]
-      if (!nxt || !nxt.buf || nxt.type !== segType) break
-      if (nxt.seq && nxt.seq !== first.seq) break
-      const nxtBytes = getByteLen(nxt)
+      if (!nxt || !nxt.buf || nxt.type !== segType || (nxt.seq && nxt.seq !== first.seq)) break
+      const nxtBytes = lenOf(nxt)
       if (nxtBytes <= 0 || totalBytes + nxtBytes > maxBytes) break
-      if (curEnd !== null && typeof nxt.start === 'number' && Number.isFinite(nxt.start) && Math.abs(nxt.start - curEnd) > 0.15) {
-        break
-      }
-      queue.shift()
-      batch.push(nxt)
-      totalBytes += nxtBytes
+      if (curEnd !== null && typeof nxt.start === 'number' && Number.isFinite(nxt.start) && Math.abs(nxt.start - curEnd) > 0.15) break
+      queue.shift(); batch.push(nxt); totalBytes += nxtBytes
       if (typeof nxt.end === 'number' && Number.isFinite(nxt.end)) curEnd = nxt.end
     }
     if (batch.length === 1) return { item: first, batch }
     const merged = new Uint8Array(totalBytes)
     let off = 0
-    for (let i = 0; i < batch.length; i++) {
-      const len = getByteLen(batch[i])
-      const view = batch[i].buf instanceof Uint8Array
-        ? batch[i].buf.subarray(0, len)
-        : new Uint8Array(batch[i].buf, 0, len)
-      merged.set(view, off)
-      off += view.byteLength
+    for (const it of batch) {
+      const len = lenOf(it)
+      const view = it.buf instanceof Uint8Array ? it.buf.subarray(0, len) : new Uint8Array(it.buf, 0, len)
+      merged.set(view, off); off += view.byteLength
     }
-    const last = batch[batch.length - 1]
-    return {
-      item: {
-        type: segType,
-        seq: first.seq,
-        start: first.start,
-        end: last.end,
-        buf: merged.buffer,
-        byteLen: totalBytes,
-        merged: true,
-        retries: first.retries || 0
-      },
-      batch
-    }
+    return { item: { type: segType, seq: first.seq, start: first.start, end: batch[batch.length - 1].end, buf: merged.buffer, byteLen: totalBytes, merged: true, retries: first.retries || 0 }, batch }
   }
 
   function safeMseEvictCut (now, keepBehind) {
     if (!p.sb || p.sb.buffered.length === 0) return 0
-    const b0 = p.sb.buffered.start(0)
-    const bEnd = p.sb.buffered.end(p.sb.buffered.length - 1)
+    const b0 = p.sb.buffered.start(0), bEnd = p.sb.buffered.end(p.sb.buffered.length - 1)
     const maxSafe = (typeof p.rustMaxEvictCap === 'number' && p.rustMaxEvictCap > 0) ? p.rustMaxEvictCap : (now - Math.max(keepBehind, 10))
     const cut = Math.min(bEnd - 0.5, now - keepBehind, maxSafe)
     return cut > b0 + 0.2 ? cut : 0
@@ -15579,13 +10201,10 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   function applyMseEvict (cut) {
     if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.sb.buffered.length === 0 || !(cut > 0)) return false
-    const b0 = p.sb.buffered.start(0)
-    const bEnd = p.sb.buffered.end(p.sb.buffered.length - 1)
+    const b0 = p.sb.buffered.start(0), bEnd = p.sb.buffered.end(p.sb.buffered.length - 1)
     if (cut <= b0 + 0.2) return false
     const now = p.primed ? currentMediaTime() : p.mseStartAt
-    if (video.currentTime < cut + 0.5) {
-      try { video.currentTime = Math.min(Math.max(b0, bEnd - 0.25), Math.max(cut + 0.5, now - 0.5)) } catch {}
-    }
+    if (video.currentTime < cut + 0.5) { try { video.currentTime = Math.min(Math.max(b0, bEnd - 0.25), Math.max(cut + 0.5, now - 0.5)) } catch {} }
     try { p.sb.remove(0, cut); return true } catch { return false }
   }
 
@@ -15593,11 +10212,8 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.sb.buffered.length <= 1) return false
     let best = null
     for (let i = 0; i < p.sb.buffered.length; i++) {
-      const bs = p.sb.buffered.start(i), be = p.sb.buffered.end(i)
-      if (be < now - 2 || bs > now + 6) {
-        const span = be - bs
-        if (!best || span > best.span) best = { bs, be, span }
-      }
+      const bs = p.sb.buffered.start(i), be = p.sb.buffered.end(i), span = be - bs
+      if ((be < now - 2 || bs > now + 6) && (!best || span > best.span)) best = { bs, be, span }
     }
     if (!best) return false
     try { p.sb.remove(best.bs, best.be); return true } catch { return false }
@@ -15608,59 +10224,31 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     const now = p.primed ? currentMediaTime() : p.mseStartAt
     if (!force && (!p.primed || p.mseQueue.length > 0 || (mseBufferedAhead(now) < 2.0 && !p.eof))) return false
     if (p.staleMseRange) {
-      const { start, end } = p.staleMseRange
-      p.staleMseRange = null
-      if (end <= now - 2 || start >= now + 6) {
-        try { p.sb.remove(start, end); return true } catch {}
-      } else if (start < now - 2) {
-        try { p.sb.remove(start, now - 2); return true } catch {}
-      }
+      const { start, end } = p.staleMseRange; p.staleMseRange = null
+      if (end <= now - 2 || start >= now + 6) { try { p.sb.remove(start, end); return true } catch {} }
+      else if (start < now - 2) { try { p.sb.remove(start, now - 2); return true } catch {} }
     }
     return removeDisjointMseRange(now)
   }
 
   function drainMseQueue () {
     if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.pendingClearAll) return
-    if (p.pendingEvictTo > 0) {
-      const cut = p.pendingEvictTo
-      p.pendingEvictTo = 0
-      if (applyMseEvict(cut)) return
-    }
-    if (p.primed && p.sb.buffered.length > 0 && typeof evictMseVideoRange === 'function') {
-      if (evictMseVideoRange(currentMediaTime())) return
-    }
+    if (p.pendingEvictTo > 0) { const cut = p.pendingEvictTo; p.pendingEvictTo = 0; if (applyMseEvict(cut)) return }
+    if (p.primed && p.sb.buffered.length > 0 && typeof evictMseVideoRange === 'function' && evictMseVideoRange(currentMediaTime())) return
     while (p.mseQueue.length > 0) {
       const taken = takeMseBatch(p.mseQueue, 'mseSeg', p.seq, 4 * 1024 * 1024, !p.mseQuotaBackpressure)
       if (!taken) break
-      const { item, batch } = taken
-      const rawBuf = (item && item.buf) ? item.buf : item
-      let appendBuf = rawBuf
-      if (
-        rawBuf instanceof ArrayBuffer &&
-        item &&
-        typeof item.byteLen === 'number' &&
-        item.byteLen >= 0 &&
-        item.byteLen < rawBuf.byteLength
-      ) {
-        appendBuf = new Uint8Array(rawBuf, 0, item.byteLen)
-      }
+      const { item, batch } = taken, rawBuf = item?.buf || item
+      const appendBuf = rawBuf instanceof ArrayBuffer && typeof item?.byteLen === 'number' && item.byteLen >= 0 && item.byteLen < rawBuf.byteLength
+        ? new Uint8Array(rawBuf, 0, item.byteLen) : rawBuf
       try {
-        p.mseInFlightItem = (item && item.buf) ? item : null
+        p.mseInFlightItem = item?.buf ? item : null
         p.sb.appendBuffer(appendBuf)
       } catch (err) {
         p.mseInFlightItem = null
-        // High-bitrate 4K remuxes can brush SourceBuffer QuotaExceededError on bitrate spikes; ask Rust
-        // (pt_ctrl_evict_cut / rustMaxEvictCap) for the keyframe-safe cutoff instead of removing activeKf.
         if (err?.name === 'QuotaExceededError') {
-          let retries = 0
           const lead = batch[0]
-          if (lead && lead.buf) {
-            lead.retries = (lead.retries || 0) + 1
-            retries = lead.retries
-          } else {
-            rawBuf.__retries = (rawBuf.__retries || 0) + 1
-            retries = rawBuf.__retries
-          }
+          const retries = lead?.buf ? (lead.retries = (lead.retries || 0) + 1) : (rawBuf.__retries = (rawBuf.__retries || 0) + 1)
           p.mseQuotaBackpressure = true
           if (p.staleMseRange || p.sb.buffered.length > 1) {
             p.mseQueue.unshift(...batch)
@@ -15668,11 +10256,8 @@ function openPlayer (entry, at = 0, savedOnly = false) {
             p.mseQueue.splice(0, batch.length)
           }
           if (p.sb.buffered.length > 0 && retries <= 6) {
-            const now = p.primed ? currentMediaTime() : p.mseStartAt
-            const keepBehind = Math.max(1.5, 5 - retries)
-            const b0 = p.sb.buffered.start(0)
-            const bEnd = p.sb.buffered.end(p.sb.buffered.length - 1)
-            p.worker?.postMessage({ cmd: 'evictCut', now, keepBehind, b0, bEnd })
+            const now = p.primed ? currentMediaTime() : p.mseStartAt, keepBehind = Math.max(1.5, 5 - retries)
+            p.worker?.postMessage({ cmd: 'evictCut', now, keepBehind, b0: p.sb.buffered.start(0), bEnd: p.sb.buffered.end(p.sb.buffered.length - 1) })
             const cut = safeMseEvictCut(now, keepBehind)
             if (cut > 0) {
               p.mseQueue.unshift(...batch)
@@ -15696,100 +10281,39 @@ function openPlayer (entry, at = 0, savedOnly = false) {
   p.drainMseQueue = drainMseQueue
 
   function evictMseVideoRange (now) {
-    if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.sb.buffered.length === 0) return false
-    if (!Number.isFinite(now)) return false
-    const dur = p.duration || p.manifest?.duration || 0
-    const totalBytes = p.entry?.size || 0
-    const mediaBps = (totalBytes > 0 && dur > 0) ? (totalBytes / dur) : 0
-    const highBitrate = mediaBps >= 5_000_000
-    const triggerSec = highBitrate ? 3.0 : 6.0
-    const keepBehind = highBitrate ? 1.5 : 3.0
+    if (!p.sb || p.ms?.readyState !== 'open' || p.sb.updating || p.sb.buffered.length === 0 || !Number.isFinite(now)) return false
+    const dur = p.duration || p.manifest?.duration || 0, totalBytes = p.entry?.size || 0
+    const highBitrate = totalBytes > 0 && dur > 0 && (totalBytes / dur) >= 5_000_000
     const b0 = p.sb.buffered.start(0)
-    if (now - b0 <= triggerSec) return false
-    const cut = safeMseEvictCut(now, keepBehind)
-    const safeCut = (typeof video !== 'undefined' && video && Number.isFinite(video.currentTime) && video.currentTime > 0)
-      ? Math.min(cut, video.currentTime - 0.5)
-      : cut
-    if (safeCut > b0 + 0.5) {
-      try {
-        p.sb.remove(0, safeCut)
-        return true
-      } catch (err) {
-        console.debug('evictMseVideoRange remove failed:', err)
-      }
-    }
+    if (now - b0 <= (highBitrate ? 3.0 : 6.0)) return false
+    const cut = safeMseEvictCut(now, highBitrate ? 1.5 : 3.0)
+    const safeCut = (typeof video !== 'undefined' && video && Number.isFinite(video.currentTime) && video.currentTime > 0) ? Math.min(cut, video.currentTime - 0.5) : cut
+    if (safeCut > b0 + 0.5) { try { p.sb.remove(0, safeCut); return true } catch (err) { console.debug('evictMseVideoRange remove failed:', err) } }
     return false
   }
 
   function evictMseAudioRange (now, force = false) {
     if (!p.audioSb || p.ms?.readyState !== 'open' || p.audioSb.updating || p.audioSb.buffered.length === 0) return false
+    const tryRemove = (s, e, label) => { try { p.audioSb.remove(s, e); return true } catch (err) { console.debug('evictMseAudioRange ' + label + ' failed:', err); return false } }
     if (p.staleMseAudioRange) {
-      const { start, end } = p.staleMseAudioRange
-      p.staleMseAudioRange = null
-      if (end <= now - 2 || start >= now + 6) {
-        try {
-          p.audioSb.remove(start, end)
-          return true
-        } catch (err) {
-          console.debug('evictMseAudioRange stale remove failed:', err)
-        }
-      } else if (start < now - 2) {
-        try {
-          p.audioSb.remove(start, now - 2)
-          return true
-        } catch (err) {
-          console.debug('evictMseAudioRange stale trim failed:', err)
-        }
-      }
+      const { start, end } = p.staleMseAudioRange; p.staleMseAudioRange = null
+      if (end <= now - 2 || start >= now + 6) { if (tryRemove(start, end, 'stale remove')) return true }
+      else if (start < now - 2 && tryRemove(start, now - 2, 'stale trim')) return true
     }
     if (p.audioSb.buffered.length > 1) {
       for (let i = 0; i < p.audioSb.buffered.length; i++) {
         const bs = p.audioSb.buffered.start(i), be = p.audioSb.buffered.end(i)
-        if (be < now - 2 || bs > now + 6 || (force && bs > now + 2)) {
-          try {
-            p.audioSb.remove(bs, be)
-            return true
-          } catch (err) {
-            console.debug('evictMseAudioRange disjoint remove failed:', err)
-          }
-        }
+        if ((be < now - 2 || bs > now + 6 || (force && bs > now + 2)) && tryRemove(bs, be, 'disjoint remove')) return true
       }
     }
-    const b0 = p.audioSb.buffered.start(0)
-    const dur = p.duration || p.manifest?.duration || 0
-    const totalBytes = p.entry?.size || 0
+    const b0 = p.audioSb.buffered.start(0), dur = p.duration || p.manifest?.duration || 0, totalBytes = p.entry?.size || 0
     const highBitrate = totalBytes > 0 && dur > 0 && (totalBytes / dur) >= 5_000_000
-    let audioTrigger = 6.0
-    let audioKeep = 4.0
-    if (highBitrate) {
-      audioTrigger = force ? 2.5 : 3.5
-      audioKeep = 1.5
-    } else if (force) {
-      audioTrigger = 4.0
-    }
+    const audioTrigger = highBitrate ? (force ? 2.5 : 3.5) : (force ? 4.0 : 6.0), audioKeep = highBitrate ? 1.5 : 4.0
     if (now - b0 > audioTrigger) {
       const cut = Math.max(b0 + 0.5, now - audioKeep)
-      if (cut > b0 + 0.2 && cut < now - 0.5) {
-        try {
-          p.audioSb.remove(0, cut)
-          return true
-        } catch (err) {
-          console.debug('evictMseAudioRange trim failed:', err)
-        }
-      }
+      if (cut > b0 + 0.2 && cut < now - 0.5 && tryRemove(0, cut, 'trim')) return true
     }
-    if (force && now - b0 > 1.5) {
-      const cut = now - 1.0
-      if (cut > b0 + 0.2) {
-        try {
-          p.audioSb.remove(0, cut)
-          return true
-        } catch (err) {
-          console.debug('evictMseAudioRange force trim failed:', err)
-        }
-      }
-    }
-    return false
+    return Boolean(force && now - b0 > 1.5 && now - 1.0 > b0 + 0.2 && tryRemove(0, now - 1.0, 'force trim'))
   }
 
   function drainMseAudioQueue () {
@@ -15800,30 +10324,21 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       const taken = takeMseBatch(p.mseAudioQueue, 'mseAudioSeg', p.seq, 512 * 1024, true)
       if (!taken) break
       const { item, batch } = taken
-      try {
-        p.mseAudioInFlightItem = item
-        p.audioSb.appendBuffer(item.buf)
-      } catch (err) {
+      try { p.mseAudioInFlightItem = item; p.audioSb.appendBuffer(item.buf) }
+      catch (err) {
         p.mseAudioInFlightItem = null
         if (err?.name === 'QuotaExceededError' && p.audioSb.buffered.length > 0) {
-          const lead = batch[0]
-          lead.retries = (lead.retries || 0) + 1
+          const lead = batch[0]; lead.retries = (lead.retries || 0) + 1
           if (lead.retries <= 6) {
             p.mseAudioQueue.unshift(...batch)
-            if (p.mseAudioQueue.length > 64) {
-              syncWorkerClock(now, !p.paused, { setAudioQueued: Math.max(queuedAudioAheadSec(), 30) })
-            }
+            if (p.mseAudioQueue.length > 64) syncWorkerClock(now, !p.paused, { setAudioQueued: Math.max(queuedAudioAheadSec(), 30) })
             if (evictMseAudioRange(now, true)) return
             syncWorkerClock(now, !p.paused, { setAudioQueued: Math.max(queuedAudioAheadSec(), 30) })
             setTimeout(() => { if (player === p) drainMseAudioQueue() }, 200)
             return
           }
         }
-        p.useMseAudio = false
-        p.audioSb = null
-        video.muted = true
-        ensureFallbackAudio()
-        seekTo(currentMediaTime(), { forceFull: true })
+        p.useMseAudio = false; p.audioSb = null; video.muted = true; ensureFallbackAudio(); seekTo(currentMediaTime(), { forceFull: true })
       }
       return
     }
@@ -15832,104 +10347,54 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   function fallbackSw (atSecs) {
     if (!p.useMse && (canvas.style.display === 'block' || glCanvas.style.display === 'block')) return
-    p.useMse = false
-    p.useMseAudio = false
-    p.sb = null
-    p.audioSb = null
-    p.ms = null
-    p.mseQueue.length = 0
-    if (p.mseAudioQueue) p.mseAudioQueue.length = 0
-    p.mseReady = false
-    p.mseSeekAppended = false
-    p.mseAudioSeekAppended = false
-    p.msePaintedSeek = false
-    p.msePaintedAt = 0
+    p.useMse = false; p.useMseAudio = false
+    teardownMse()
+    p.mseReady = p.mseSeekAppended = p.mseAudioSeekAppended = p.msePaintedSeek = p.mseReusedSb = false
+    p.msePaintedAt = 0; p.mseInitSentStream = -1
     if (p.msePrimeWaitTimer) { clearTimeout(p.msePrimeWaitTimer); p.msePrimeWaitTimer = 0 }
-    p.mseNewStart = null
-    p.mseNewEnd = null
-    p.mseAudioNewStart = null
-    p.mseAudioNewEnd = null
-    p.mseInFlightItem = null
-    p.mseAudioInFlightItem = null
-    p.mseReusedSb = false
-    p.mseInitSentStream = -1
-    p.staleMseRange = null
-    p.staleMseAudioRange = null
-    video.pause()
-    video.muted = true
-    video.removeAttribute('src')
-    video.load()
-    if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
-    video.style.display = 'none'
-    stopDoviP5(p)
-    ensureFallbackAudio()
+    p.mseNewStart = p.mseNewEnd = p.mseAudioNewStart = p.mseAudioNewEnd = p.staleMseRange = p.staleMseAudioRange = null
+    video.muted = true; video.style.display = 'none'
+    stopDoviP5(p); ensureFallbackAudio()
     p.allowWebCodecs = Boolean(p.manifest?.webCodecs && p.webCodecsSupported)
     p.usingWebCodecs = p.allowWebCodecs
-    syncFrameTimer()
-    updateBadge()
+    syncFrameTimer(); updateBadge()
     p.seq = ++openCounter
     resetMediaOutputs(atSecs)
     p.worker.postMessage({ cmd: 'seek', seq: p.seq, time: atSecs, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: false, useMseAudio: false, allowWebCodecs: p.allowWebCodecs })
   }
-  // An MSE decode or append failure never switches engines: the full codec pack is chosen at open only. Hardware
-  // WebCodecs downloads nothing, so it may take over; otherwise rebuild the SourceBuffer and resume at the next
-  // keyframe, at most MSE_RECOVER_MAX times per 30 s of playback, then stop with a clear error.
   function recoverMse (atSecs) {
     if (player !== p || !p.useMse) return
-    if (p.videoStream >= 0 && p.manifest?.webCodecs && p.webCodecsSupported) {
-      fallbackSw(atSecs)
-      return
-    }
+    if (p.videoStream >= 0 && p.manifest?.webCodecs && p.webCodecsSupported) { fallbackSw(atSecs); return }
     if (p.mseRecoverTries > 0 && Math.abs(atSecs - p.mseRecoverAt) > 30) p.mseRecoverTries = 0
     if (p.mseRecoverTries >= MSE_RECOVER_MAX) {
-      p.useMse = false
-      p.paused = true
-      p.playbackFailed = true
-      $('pPlayBtn').textContent = 'Play'
-      $('pMiniPlay').textContent = 'Play'
-      teardownMse()
-      syncWorkerClock(atSecs, false)
-      rampAndSuspendAudio(p)
+      p.useMse = false; p.paused = true; p.playbackFailed = true
+      $('pPlayBtn').textContent = $('pMiniPlay').textContent = 'Play'
+      teardownMse(); syncWorkerClock(atSecs, false); rampAndSuspendAudio(p)
       showStatus('Playback error: this video keeps failing to decode in this browser', true)
       $('pBadge').textContent = 'Can’t play this file'
       return
     }
-    // A repeat failure at or past the last resume point skips that keyframe; one before it (after a seek back) does not.
     const from = p.mseRecoverTries > 0 && atSecs >= p.mseRecoverAt - 0.05 ? Math.max(atSecs, p.mseRecoverAt + 0.05) : atSecs
     p.mseRecoverTries++
-    const kf = p.mseKeyframes.find(k => k >= from - 0.001)
-    const target = kf ?? from
-    p.mseRecoverAt = target
-    teardownMse()
+    const target = p.mseKeyframes.find(k => k >= from - 0.001) ?? from
+    p.mseRecoverAt = target; teardownMse()
     seekTo(target, { forceFull: true, snapKeyframe: true })
   }
   p.recoverMse = recoverMse
 
-  // Keyframe times of appended segments, ascending, so MSE recovery can resume at the next IDR.
   function noteMseKeyframe (pts) {
-    const kfs = p.mseKeyframes
-    const last = kfs.length > 0 ? kfs[kfs.length - 1] : -1
+    const kfs = p.mseKeyframes, last = kfs.length > 0 ? kfs[kfs.length - 1] : -1
     if (Math.abs(pts - last) < 0.001) return
     if (pts > last) kfs.push(pts)
-    else {
-      const at = kfs.findIndex(k => k >= pts)
-      if (Math.abs(kfs[at] - pts) >= 0.001) kfs.splice(at, 0, pts)
-    }
+    else { const at = kfs.findIndex(k => k >= pts); if (Math.abs(kfs[at] - pts) >= 0.001) kfs.splice(at, 0, pts) }
     if (kfs.length > 512) kfs.shift()
   }
 
   function teardownMse () {
-    p.sb = null
-    p.audioSb = null
-    p.ms = null
-    p.preOpenedMs = false
-    p.mseQueue.length = 0
+    p.sb = p.audioSb = p.ms = p.mseInFlightItem = p.mseAudioInFlightItem = null
+    p.preOpenedMs = false; p.mseQueue.length = 0
     if (p.mseAudioQueue) p.mseAudioQueue.length = 0
-    p.mseInFlightItem = null
-    p.mseAudioInFlightItem = null
-    video.pause()
-    video.removeAttribute('src')
-    video.load()
+    video.pause(); video.removeAttribute('src'); video.load()
     if (p.msUrl) { try { URL.revokeObjectURL(p.msUrl) } catch {} p.msUrl = '' }
   }
 
@@ -15937,288 +10402,126 @@ function openPlayer (entry, at = 0, savedOnly = false) {
 
   function updateBadge () {
     if (!p.manifest) return
-    const vt = p.manifest.tracks.find(t => t.stream === p.videoStream)
-    const at = p.manifest.tracks.find(t => t.stream === p.audioStream)
+    const vt = p.manifest.tracks.find(t => t.stream === p.videoStream), at = p.manifest.tracks.find(t => t.stream === p.audioStream)
     const parts = [p.manifest.container]
-    if (vt) {
-      let tag = ' (WASM)'
-      if (p.useMse) {
-        tag = ' (MSE+WASM)'
-      } else if (p.usingWebCodecs) {
-        tag = ' (WebCodecs+WASM)'
-      } else if (getYuvGl()) {
-        tag = ' (WASM+GPU)'
-      }
-      parts.push(vt.codec + tag)
-    }
+    if (vt) parts.push(vt.codec + (p.useMse ? ' (MSE+WASM)' : p.usingWebCodecs ? ' (WebCodecs+WASM)' : getYuvGl() ? ' (WASM+GPU)' : ' (WASM)'))
     if (at) parts.push(at.codec)
     if (p.doviP5Failed) parts.push('Dolby Vision colours off')
     $('pBadge').textContent = parts.join(' \\u00b7 ')
   }
   p.updateBadge = updateBadge
 
-  worker.onerror = err => {
-    if (player !== p) return
-    showStatus('Worker error: ' + (err?.message || 'failed'), true)
+  const closeMsgMedia = m => { try { m.hwFrame?.close?.() } catch {} try { m.bitmap?.close?.() } catch {} }
+  const noteNetStats = m => {
+    if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
+    if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
+    if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
   }
+  worker.onerror = err => { if (player === p) showStatus('Worker error: ' + (err?.message || 'failed'), true) }
   worker.onmessage = ev => {
     const m = ev.data || {}
     if (typeof m.wasmBytes === 'number' && m.wasmBytes > 0) lastWorkerWasmBytes = m.wasmBytes
     if (m.type === 'mem' && typeof m.wasm === 'number' && m.wasm > 0) lastWorkerWasmBytes = m.wasm
-    if (player !== p) {
-      try { m.hwFrame?.close?.() } catch (err) { void err }
-      try { m.bitmap?.close?.() } catch (err) { void err }
-      return
-    }
+    if (player !== p) { closeMsgMedia(m); return }
     if (m.type === 'warm') {
       workerWarm = true
       if (m.streamBlock) streamBlockBytes = m.streamBlock
       if (m.limits?.maxCacheBlocks > 0) maxCacheBlocks = m.limits.maxCacheBlocks
       return
     }
-    if (m.seq && m.seq !== p.seq) {
-      try { m.hwFrame?.close?.() } catch (err) { void err }
-      try { m.bitmap?.close?.() } catch (err) { void err }
-      return
-    }
-    if (m.type === 'stage') {
-      if (!p.primed && m.status) showStatus(m.status)
-      return
-    }
-    if (m.type === 'error') {
-      showStatus('Playback error: ' + m.error, true)
-      $('pBadge').textContent = 'Can’t play this file'
-      return
-    }
+    if (m.seq && m.seq !== p.seq) { closeMsgMedia(m); return }
+    if (m.type === 'stage') { if (!p.primed && m.status) showStatus(m.status); return }
+    if (m.type === 'error') { showStatus('Playback error: ' + m.error, true); $('pBadge').textContent = 'Can’t play this file'; return }
     if (m.type === 'manifest') {
       if (m.streamBlock) streamBlockBytes = m.streamBlock
       if (m.limits?.maxCacheBlocks > 0) maxCacheBlocks = m.limits.maxCacheBlocks
-      if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
-      if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
-      p.workerPrefetch = Boolean(m.workerPrefetch)
-      p.fileBlocks = Math.ceil(m.byteLength / streamBlockBytes)
-      const mf = m.manifest
-      p.manifest = mf
+      noteNetStats(m)
+      p.workerPrefetch = Boolean(m.workerPrefetch); p.fileBlocks = Math.ceil(m.byteLength / streamBlockBytes)
+      const mf = p.manifest = m.manifest
       p.duration = mf.duration || p.entry?.duration || 0
-      // Playback has started: a chaptered entry added from Discover YouTube asks for its storyboard now.
       if (playerChapters(p).length >= 2) loadEntryStoryboard(p, () => refreshChapterFrames(p))
-      if (p.duration > 0) {
-        const initClk = fmtClock(p.startAt) + ' / ' + fmtClock(p.duration)
-        $('pClock').textContent = initClk
-        $('pMiniClock').textContent = initClk
-      }
+      if (p.duration > 0) $('pClock').textContent = $('pMiniClock').textContent = fmtClock(p.startAt) + ' / ' + fmtClock(p.duration)
       if (!p.primed) showStatus('Starting playback…')
-      p.videoStream = mf.defaultVideo ?? -1
-      p.audioStream = mf.defaultAudio ?? -1
-      const subs = mf.tracks.filter(t => t.kind === 'subtitle')
-      const auds = mf.tracks.filter(t => t.kind === 'audio')
-      p.subStream = -1
-
+      p.videoStream = mf.defaultVideo ?? -1; p.audioStream = mf.defaultAudio ?? -1; p.subStream = -1
+      const subs = mf.tracks.filter(t => t.kind === 'subtitle'), auds = mf.tracks.filter(t => t.kind === 'audio')
+      const audLabels = trackLabels(auds, 'audio'), subLabels = trackLabels(subs, 'subtitle')
+      const mkOpt = (val, text, sel) => Object.assign(el('option', null, text), { value: String(val), selected: Boolean(sel) })
       const aSel = $('pAudioSel')
-      const audLabels = trackLabels(auds, 'audio')
-      const subLabels = trackLabels(subs, 'subtitle')
-      aSel.replaceChildren(...(auds.length ? auds.map((t, i) => {
-        const o = el('option', null, audLabels[i])
-        o.value = String(t.stream)
-        if (t.stream === p.audioStream) o.selected = true
-        return o
-      }) : [Object.assign(el('option', null, 'No Audio'), { value: '-1' })]))
-      aSel.disabled = auds.length <= 1
-      aSel.title = aSel.disabled ? 'This file has one audio track.' : 'Pick the audio track.'
-
+      aSel.replaceChildren(...(auds.length ? auds.map((t, i) => mkOpt(t.stream, audLabels[i], t.stream === p.audioStream)) : [mkOpt(-1, 'No Audio')]))
+      aSel.disabled = auds.length <= 1; aSel.title = aSel.disabled ? 'This file has one audio track.' : 'Pick the audio track.'
       const sSel = $('pSubSel')
-      const offOpt = el('option', null, 'Subtitles off'); offOpt.value = '-1'
-      sSel.replaceChildren(offOpt, ...subs.map((t, i) => {
-        const o = el('option', null, subLabels[i])
-        o.value = String(t.stream)
-        return o
-      }))
-      sSel.disabled = subs.length === 0
-      sSel.title = sSel.disabled ? 'This file has no subtitles.' : 'Pick subtitles.'
-
+      sSel.replaceChildren(mkOpt(-1, 'Subtitles off'), ...subs.map((t, i) => mkOpt(t.stream, subLabels[i])))
+      sSel.disabled = subs.length === 0; sSel.title = sSel.disabled ? 'This file has no subtitles.' : 'Pick subtitles.'
       p.webCodecsSupported = Boolean(m.webCodecsSupported)
       const MS = window.MediaSource || window.ManagedMediaSource
-      // A music file has no video track, so the fast path is gated on the manifest's own MIME type, not on a
-      // video stream: an audio-only manifest still plays through MSE, while a video one needs its video track.
       p.mseSupported = Boolean(mf.mseType && MS && MS.isTypeSupported(mf.mseType) && (p.videoStream >= 0 || mf.defaultAudio >= 0))
-      // Prefer MSE (<video>) first whenever supported so macOS/iOS promote directly to AVSampleBufferDisplayLayer
-      // (native BT.709/BT.1886 colors, 10-bit P010/HDR, zero per-frame JS copy). Fall back to WebCodecs -> WASM+GPU.
       p.useMse = Boolean(p.mseSupported)
       p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
       p.allowWebCodecs = Boolean(!p.useMse && p.videoStream >= 0 && p.webCodecsSupported)
       p.usingWebCodecs = p.allowWebCodecs
       if (!p.useMseAudio) ensureFallbackAudio()
-      if (p.useMse) {
-        setupMse(p.startAt)
-      } else {
-        video.style.display = 'none'
-        stopDoviP5(p)
-        if (p.msUrl) {
-          video.pause()
-          video.muted = true
-          video.removeAttribute('src')
-          video.load()
-          try { URL.revokeObjectURL(p.msUrl) } catch (err) { void err }
-          p.ms = null
-          p.msUrl = ''
-          p.preOpenedMs = false
-        }
-        glCanvas.style.display = Boolean(getYuvGl()) ? 'block' : 'none'
-        canvas.style.display = 'none'
+      if (p.useMse) { setupMse(p.startAt) } else {
+        video.style.display = 'none'; stopDoviP5(p)
+        if (p.msUrl) { video.pause(); video.muted = true; video.removeAttribute('src'); video.load(); try { URL.revokeObjectURL(p.msUrl) } catch {} p.ms = null; p.msUrl = ''; p.preOpenedMs = false }
+        glCanvas.style.display = Boolean(getYuvGl()) ? 'block' : 'none'; canvas.style.display = 'none'
       }
-      syncFrameTimer()
-      updateBadge()
-      if (p.startAt > 0) {
-        for (const ctl of p.prefetchInFlight.values()) { try { ctl.abort() } catch {} }
-        p.prefetchInFlight.clear()
-        p.prefetchDone.clear()
-        p.lastReadBlock = -1
-      } else {
-        // probeStream already cached block 0 without HTTP/1.1 socket contention; now stream blocks 1..N ahead while start runs.
-        p.prefetchDone.add(0)
-        p.lastReadBlock = 1
-        if (!p.workerPrefetch) pumpPrefetch(p)
-      }
+      syncFrameTimer(); updateBadge()
+      if (p.startAt > 0) { abortPrefetch(p); p.prefetchDone.clear(); p.lastReadBlock = -1 }
+      else { p.prefetchDone.add(0); p.lastReadBlock = 1; if (!p.workerPrefetch) pumpPrefetch(p) }
       const fullPack = startNeedsFullPack(mf, p)
-      const autoMatched = Boolean(
-        m.autoStarted &&
-        Math.abs((m.autoStarted.time || 0) - (p.startAt || 0)) < 0.01 &&
-        m.autoStarted.videoStream === p.videoStream &&
-        m.autoStarted.audioStream === p.audioStream &&
-        m.autoStarted.subStream === p.subStream &&
-        Boolean(m.autoStarted.useMse) === Boolean(p.useMse) &&
-        Boolean(m.autoStarted.useMseAudio) === Boolean(p.useMseAudio)
-      ) && !fullPack
-      if (!autoMatched) {
-        worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, useMseAudio: p.useMseAudio, allowWebCodecs: p.allowWebCodecs, ...(fullPack ? { fullPack: true } : {}) })
-      }
+      const autoMatched = Boolean(m.autoStarted && Math.abs((m.autoStarted.time || 0) - (p.startAt || 0)) < 0.01 &&
+        m.autoStarted.videoStream === p.videoStream && m.autoStarted.audioStream === p.audioStream && m.autoStarted.subStream === p.subStream &&
+        Boolean(m.autoStarted.useMse) === Boolean(p.useMse) && Boolean(m.autoStarted.useMseAudio) === Boolean(p.useMseAudio)) && !fullPack
+      if (!autoMatched) worker.postMessage({ cmd: 'start', seq: p.seq, time: p.startAt, videoStream: p.videoStream, audioStream: p.audioStream, subStream: p.subStream, useMse: p.useMse, useMseAudio: p.useMseAudio, allowWebCodecs: p.allowWebCodecs, ...(fullPack ? { fullPack: true } : {}) })
     } else if (m.type === 'webCodecsError') {
-      p.webCodecsSupported = false
-      p.allowWebCodecs = false
-      p.usingWebCodecs = false
-      p.useMse = Boolean(p.mseSupported)
-      p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
-      updateBadge()
-      seekTo(currentMediaTime(), { forceFull: true })
+      p.webCodecsSupported = p.allowWebCodecs = p.usingWebCodecs = false
+      p.useMse = Boolean(p.mseSupported); p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
+      updateBadge(); seekTo(currentMediaTime(), { forceFull: true })
     } else if (m.type === 'doviP5') {
       tellDoviP5Failure(p)
-      if (!p.doviP5 && !p.doviP5Failed) {
-        try {
-          p.doviP5 = createDoviP5(video, err => { if (player === p) failDoviP5(p, err) })
-        } catch (err) {
-          failDoviP5(p, err)
-        }
-      }
-      p.doviP5AwaitParams = false
-      p.doviP5?.ingest(m.buf)
+      if (!p.doviP5 && !p.doviP5Failed) { try { p.doviP5 = createDoviP5(video, err => { if (player === p) failDoviP5(p, err) }) } catch (err) { failDoviP5(p, err) } }
+      p.doviP5AwaitParams = false; p.doviP5?.ingest(m.buf)
     } else if (m.type === 'mseInit' || m.type === 'mseSeg') {
-      if (m.type === 'mseInit') {
-        p.mseInitSentStream = p.videoStream
-        // The worker sends Dolby Vision parameters before every profile 5 segment; a segment without them after a
-        // new init means the stream is not profile 5.
-        p.doviP5AwaitParams = true
-      } else if (p.doviP5AwaitParams) {
-        p.doviP5AwaitParams = false
-        stopDoviP5(p)
-      }
-      if (m.type === 'mseSeg') {
-        if (typeof m.keyPts === 'number' && Number.isFinite(m.keyPts)) noteMseKeyframe(m.keyPts)
-        if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
-        if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
-        if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
-      }
-      let segByteLen = 0
-      if (typeof m.byteLen === 'number') segByteLen = m.byteLen
-      else if (m.buf) segByteLen = m.buf.byteLength
-      p.mseQueue.push({
-        type: m.type,
-        seq: m.seq || p.seq,
-        start: typeof m.start === 'number' ? m.start : null,
-        end: typeof m.end === 'number' ? m.end : null,
-        buf: m.buf,
-        byteLen: segByteLen,
-        retries: 0
-      })
+      if (m.type === 'mseInit') { p.mseInitSentStream = p.videoStream; p.doviP5AwaitParams = true }
+      else if (p.doviP5AwaitParams) { p.doviP5AwaitParams = false; stopDoviP5(p) }
+      if (m.type === 'mseSeg') { if (typeof m.keyPts === 'number' && Number.isFinite(m.keyPts)) noteMseKeyframe(m.keyPts); noteNetStats(m) }
+      p.mseQueue.push({ type: m.type, seq: m.seq || p.seq, start: typeof m.start === 'number' ? m.start : null, end: typeof m.end === 'number' ? m.end : null, buf: m.buf, byteLen: typeof m.byteLen === 'number' ? m.byteLen : (m.buf?.byteLength || 0), retries: 0 })
       drainMseQueue()
     } else if (m.type === 'mseAudioInit' || m.type === 'mseAudioSeg') {
-      p.mseAudioQueue.push({
-        type: m.type,
-        seq: m.seq || p.seq,
-        start: typeof m.start === 'number' ? m.start : null,
-        end: typeof m.end === 'number' ? m.end : null,
-        buf: m.buf
-      })
+      p.mseAudioQueue.push({ type: m.type, seq: m.seq || p.seq, start: typeof m.start === 'number' ? m.start : null, end: typeof m.end === 'number' ? m.end : null, buf: m.buf })
       drainMseAudioQueue()
     } else if (m.type === 'mseCtrl') {
-      if (typeof m.maxEvictCap === 'number' && m.maxEvictCap > 0) p.rustMaxEvictCap = m.maxEvictCap
-      if (typeof m.netBps === 'number' && m.netBps > 0) p.measuredNetBps = m.netBps
-      if (typeof m.srttMs === 'number' && m.srttMs > 0) p.measuredSrttMs = m.srttMs
-      if (m.exitRebuffer && p.rebuffering) {
-        const needSec = computeRebufferExitSec(p)
-        const ahead = mseBufferedAhead(p.freeBaseMedia)
-        if (p.eof || ahead >= needSec) applyRebufferExit(m.snapTo)
-      }
-      if (m.evictTo > 0 && p.useMse) {
-        if (!applyMseEvict(m.evictTo)) p.pendingEvictTo = m.evictTo
-      }
-      if (p.useMse && !p.useMseAudio && p.primed && !p.paused && !p.rebuffering && !video.seeking) {
-        // enforceMseAvSync is the sole owner of playbackRate nudging (preventing dual-controller
-        // 1.05 <-> 1.00 ping-ponging); mseCtrl only performs catastrophic hard-sync snaps when
-        // the target has >=0.50 s buffered ahead so it never seeks into HAVE_METADATA (rs=1).
-        if (m.snapTo >= 0 && Math.abs(video.currentTime - m.snapTo) > 1.2 && mseBufferedAhead(m.snapTo) >= 0.5) {
-          p.drainMseQueue?.()
-          p.lastHardSync = performance.now()
-          p.lastMseTime = m.snapTo
-          p.lastMseAdvanceWall = p.lastHardSync
-          try { video.currentTime = m.snapTo } catch {}
-          if (video.paused) video.play().catch(() => {})
-        }
+      noteNetStats(m)
+      if (m.exitRebuffer && p.rebuffering && (p.eof || mseBufferedAhead(p.freeBaseMedia) >= computeRebufferExitSec(p))) applyRebufferExit(m.snapTo)
+      if (m.evictTo > 0 && p.useMse && !applyMseEvict(m.evictTo)) p.pendingEvictTo = m.evictTo
+      if (p.useMse && !p.useMseAudio && p.primed && !p.paused && !p.rebuffering && !video.seeking && m.snapTo >= 0 && Math.abs(video.currentTime - m.snapTo) > 1.2 && mseBufferedAhead(m.snapTo) >= 0.5) {
+        p.drainMseQueue?.(); p.lastHardSync = p.lastMseAdvanceWall = performance.now(); p.lastMseTime = m.snapTo
+        try { video.currentTime = m.snapTo } catch {}
+        if (video.paused) video.play().catch(() => {})
       }
     } else if (m.type === 'returnCtrl') {
       p.returnSyncPending = false
       if (p.paused || !p.primed || p.seeking) return
-      if (m.mode === 1) {
-        p.pendingReturnSnap = true
-      } else if (m.mode === 2) {
-        p.pendingReturnSnap = false
-        try { video.currentTime = m.target } catch {}
-        p.lastMseTime = m.target
-        p.lastHardSync = performance.now()
-      } else if (m.mode === 3) {
+      if (m.mode === 1) p.pendingReturnSnap = true
+      else if (m.mode === 2) { p.pendingReturnSnap = false; try { video.currentTime = m.target } catch {} p.lastMseTime = m.target; p.lastHardSync = performance.now() }
+      else if (m.mode === 3) {
         p.pendingReturnSnap = false
         if (p.useMse) {
           const pf = performance.now()
-          if (p.mseQueue.length > 0 || p.sb?.updating || mseBufferedAhead(m.target) > 0.05) {
-            p.pendingReturnSnap = true
-          } else if ((pf - (p.lastReturnSeekWall || 0)) > 8000) {
-            p.lastReturnSeekWall = pf
-            seekTo(m.target, { forceFull: true })
-          }
-        } else {
-          seekTo(m.target, { forceFull: true })
-        }
+          if (p.mseQueue.length > 0 || p.sb?.updating || mseBufferedAhead(m.target) > 0.05) p.pendingReturnSnap = true
+          else if ((pf - (p.lastReturnSeekWall || 0)) > 8000) { p.lastReturnSeekWall = pf; seekTo(m.target, { forceFull: true }) }
+        } else seekTo(m.target, { forceFull: true })
       } else {
         p.pendingReturnSnap = false
-        if (p.useMse) {
-          p.lastMseTime = m.target
-          p.lastHardSync = performance.now()
-        } else {
-          p.lastDrawWall = performance.now()
-          p.lastSwPts = null
-        }
+        if (p.useMse) { p.lastMseTime = m.target; p.lastHardSync = performance.now() }
+        else { p.lastDrawWall = performance.now(); p.lastSwPts = null }
       }
     } else if (m.type === 'videoPrimed') {
-      p.workerGlPrimed = true
-      p.usingWebCodecs = Boolean(m.hw)
+      p.workerGlPrimed = true; p.usingWebCodecs = Boolean(m.hw)
       if (!p.useMse) { glCanvas.style.display = 'block'; canvas.style.display = 'none' }
-      updateBadge()
-      tryPrime()
+      updateBadge(); tryPrime()
     } else if (m.type === 'videoFrame') {
-      if (m.hwFrame && !p.usingWebCodecs) {
-        p.usingWebCodecs = true
-        updateBadge()
-      }
-      // Worker MAX_WC_ACTIVE paces future frames; here only trim already-past-due frames when hidden, and keep PTS sorted across B-frames.
+      if (m.hwFrame && !p.usingWebCodecs) { p.usingWebCodecs = true; updateBadge() }
       if (effectiveHidden() && p.swFrames.length >= (m.hwFrame ? 6 : 72)) {
         const now = currentMediaTime()
         while (p.swFrames.length > 0 && p.swFrames[0].pts <= now) releaseFrame(p.swFrames.shift())
@@ -16229,85 +10532,50 @@ function openPlayer (entry, at = 0, savedOnly = false) {
       if (p.drawnFrames === 0) drawSwFrame(p.swFrames[0])
       tryPrime()
     } else if (m.type === 'audioChunk' && m.samples > 0) {
-      if (p.useMseAudio) {
-        recycleAudioBuf(m)
-      } else {
+      if (p.useMseAudio) recycleAudioBuf(m)
+      else {
         ensureFallbackAudio()
-        if (!p.primed || p.primingAudioFlush || p.audioResuming || p.pendingAudio.length > 0) {
-          p.pendingAudio.push(m)
-          if (!p.primed) tryPrime()
-        } else {
-          scheduleAudioChunk(m)
-          if (p.rebuffering) maybeExitRebuffer()
-        }
+        if (!p.primed || p.primingAudioFlush || p.audioResuming || p.pendingAudio.length > 0) { p.pendingAudio.push(m); if (!p.primed) tryPrime() }
+        else { scheduleAudioChunk(m); if (p.rebuffering) maybeExitRebuffer() }
       }
     } else if (m.type === 'subText') {
       p.subCues.push({ kind: 'text', start: m.start, end: m.end, text: m.text })
     } else if (m.type === 'subBitmap') {
-      const now = currentMediaTime()
-      pruneExpiredSubCues(p, now)
+      const now = currentMediaTime(); pruneExpiredSubCues(p, now)
       const clearPts = typeof m.start === 'number' ? m.start : m.pts
       const isClear = !(m.w > 0 && m.h > 0) || (!m.bitmap && (!m.buf || m.buf.byteLength === 0))
-      if (isClear) {
-        try { m.bitmap?.close?.() } catch (err) { void err }
-        applyPgsClearCue(p, clearPts, now)
-        return
-      }
-      if (effectiveHidden() || (typeof m.end === 'number' && m.end < now - 2)) {
-        try { m.bitmap?.close?.() } catch (err) { void err }
-        return
-      }
-      if (m.bitmap) {
-        const cue = { kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: null, bitmap: m.bitmap, closed: false }
-        p.subCues.push(cue)
-        pruneExpiredSubCues(p, now)
-        return
-      }
-      if (!m.normalized) normalizeBitmapSubRgba(m.buf, (m.end || 0) - (m.start || 0))
-      const cue = { kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: m.buf, bitmap: null, closed: false }
-      if (m.w > 0 && m.h > 0 && m.buf && typeof createImageBitmap === 'function' && typeof ImageData === 'function') {
+      if (isClear) { closeMsgMedia(m); applyPgsClearCue(p, clearPts, now); return }
+      if (effectiveHidden() || (typeof m.end === 'number' && m.end < now - 2)) { closeMsgMedia(m); return }
+      if (!m.bitmap && !m.normalized) normalizeBitmapSubRgba(m.buf, (m.end || 0) - (m.start || 0))
+      const cue = { kind: 'bitmap', start: m.start, end: m.end, x: m.x, y: m.y, w: m.w, h: m.h, cw: m.cw, ch: m.ch, buf: m.bitmap ? null : m.buf, bitmap: m.bitmap || null, closed: false }
+      if (!m.bitmap && m.w > 0 && m.h > 0 && m.buf && typeof createImageBitmap === 'function' && typeof ImageData === 'function') {
         try {
           createImageBitmap(new ImageData(new Uint8ClampedArray(m.buf), m.w, m.h)).then(bmp => {
-            if (cue.closed || player !== p) { try { bmp.close() } catch (err) { void err } return }
-            cue.bitmap = bmp
-            cue.buf = null
+            if (cue.closed || player !== p) { try { bmp.close() } catch {} return }
+            cue.bitmap = bmp; cue.buf = null
           }).catch(() => {})
-        } catch (err) { void err }
+        } catch {}
       }
-      p.subCues.push(cue)
-      pruneExpiredSubCues(p, now)
+      p.subCues.push(cue); pruneExpiredSubCues(p, now)
     } else if (m.type === 'subNeedsFull') {
-      // The engine is fixed at open; this subtitle codec is not in it, so keep playing without subtitles.
-      p.subStream = -1
-      $('pSubSel').value = '-1'
-      showStatus('These subtitles cannot play here')
+      p.subStream = -1; $('pSubSel').value = '-1'; showStatus('These subtitles cannot play here')
     } else if (m.type === 'trackNeedsFull') {
-      // A track picked mid-stream needs a codec the engine chosen at open lacks: go back to the tracks that played.
-      const back = p.trackRevert
-      p.trackRevert = null
+      const back = p.trackRevert; p.trackRevert = null
       if (back && (back.audioStream !== p.audioStream || back.subStream !== p.subStream)) {
         const audioChanged = back.audioStream !== p.audioStream
-        p.audioStream = back.audioStream
-        p.subStream = back.subStream
+        p.audioStream = back.audioStream; p.subStream = back.subStream
         p.useMseAudio = Boolean(p.useMse && p.mseAudioSupported && p.audioStream >= 0)
-        $('pAudioSel').value = String(p.audioStream)
-        $('pSubSel').value = String(p.subStream)
+        $('pAudioSel').value = String(p.audioStream); $('pSubSel').value = String(p.subStream)
         seekTo(currentMediaTime(), { forceFull: true })
         showStatus(audioChanged ? 'This audio track can’t play here' : 'These subtitles cannot play here')
-      } else {
-        showStatus('Playback error: this video needs a codec the player did not load', true)
-        $('pBadge').textContent = 'Can’t play this file'
-      }
+      } else { showStatus('Playback error: this video needs a codec the player did not load', true); $('pBadge').textContent = 'Can’t play this file' }
     } else if (m.type === 'subReady') {
-      p.lastSubReadyAt = performance.now()
-      p.subBackfillPending = Boolean(m.backfillPending)
+      p.lastSubReadyAt = performance.now(); p.subBackfillPending = Boolean(m.backfillPending)
     } else if (m.type === 'readBlock') {
       p.lastReadBlock = m.block
       if (typeof m.endBlock === 'number') p.prefetchEndBlock = m.endBlock
       if (typeof m.evictBefore === 'number') p.prefetchEvictBefore = m.evictBefore
       if (typeof m.maxInFlight === 'number' && m.maxInFlight > 0) p.prefetchMaxInFlight = m.maxInFlight
-      // When force is true, the Worker's own sync XHR is already fetching m.block to blockEnd;
-      // mark m.block done here so pumpPrefetch puts full P2P bandwidth onto m.block + 1..N instead of duplicating it.
       if (m.force && !p.prefetchInFlight.has(m.block)) p.prefetchDone.add(m.block)
       if (!p.workerPrefetch) pumpPrefetch(p)
     } else if (m.type === 'cacheEvict') {
@@ -16315,22 +10583,13 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     } else if (m.type === 'videoCrop') {
       p.videoCrop = m.full ? null : { x: m.left, y: m.top, w: m.right - m.left, h: m.bottom - m.top, cw: m.w, ch: m.h }
     } else if (m.type === 'flushed') {
-      if (typeof m.time === 'number' && Number.isFinite(m.time) && Math.abs(m.time - p.mseStartAt) > 0.05) {
-        p.mseStartAt = m.time
-        p.freeBaseMedia = m.time
-        p.audioBaseMedia = m.time
-      }
-      // Only clear Seeking… if already primed; otherwise tryPrime() clears it once target audio+video land.
+      if (typeof m.time === 'number' && Number.isFinite(m.time) && Math.abs(m.time - p.mseStartAt) > 0.05) p.mseStartAt = p.freeBaseMedia = p.audioBaseMedia = m.time
       if (player === p && p.primed) $('pStatus').style.display = 'none'
     } else if (m.type === 'eof') {
-      p.eof = true
-      finalizeMsePrimeIfReady()
-      maybeExitRebuffer()
-      tryPrime()
+      p.eof = true; finalizeMsePrimeIfReady(); maybeExitRebuffer(); tryPrime()
     }
   }
 
-  // Executes the block prefetch plan (block..endBlock, evictBefore, maxInFlight) computed by Rust's pt_ctrl_prefetch_plan.
   function pumpPrefetch (p) {
     if (!p || player !== p || !p.worker || !p.streamUrl || !streamBlockBytes) return
     if (effectiveHidden()) return
@@ -16382,101 +10641,7 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     p.lastDrawWall = performance.now()
     if (isResumeClearedStatus($('pStatus').textContent)) hideStatus()
     const r = (f.yuv || f.hwFrame) ? getYuvGl() : false
-    if (f.hwFrame) {
-      const fw = f.w || f.hwFrame.displayWidth || f.hwFrame.codedWidth || 0
-      const fh = f.h || f.hwFrame.displayHeight || f.hwFrame.codedHeight || 0
-      if (fw <= 0 || fh <= 0) return
-      const crop = p.videoCrop && p.videoCrop.w > 0 && p.videoCrop.cw === fw && p.videoCrop.ch === fh ? p.videoCrop : null
-      const ow = crop ? crop.w : fw, oh = crop ? crop.h : fh
-      if (r) {
-        if (glCanvas.style.display !== 'block') { glCanvas.style.display = 'block'; canvas.style.display = 'none' }
-        const { gl } = r
-        const framePrim = f.hwFrame.colorSpace?.primaries || p.manifest?.videoColor?.primaries || ''
-        const targetCs = (framePrim === 'bt2020' || framePrim === 'smpte432') ? 'display-p3' : 'srgb'
-        if (r.cs !== targetCs) {
-          r.cs = targetCs
-          try {
-            if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = targetCs
-            if ('unpackColorSpace' in gl) gl.unpackColorSpace = targetCs
-          } catch {}
-        }
-        if (r.w !== ow || r.h !== oh) {
-          r.w = ow; r.h = oh
-          glCanvas.width = ow; glCanvas.height = oh
-          gl.viewport(0, 0, ow, oh)
-        }
-        if (r.mode !== 1) { r.mode = 1; gl.uniform1i(r.modeLoc, 1) }
-        gl.uniform4f(r.cropLoc, crop ? crop.x / fw : 0, crop ? crop.y / fh : 0,
-          crop ? (crop.x + crop.w) / fw : 1, crop ? (crop.y + crop.h) / fh : 1)
-        gl.activeTexture(gl.TEXTURE0)
-        gl.bindTexture(gl.TEXTURE_2D, r.texY)
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, f.hwFrame)
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-      } else {
-        if (canvas.style.display !== 'block') { canvas.style.display = 'block'; glCanvas.style.display = 'none' }
-        if (canvas.width !== ow || canvas.height !== oh) { canvas.width = ow; canvas.height = oh }
-        ctx2d.drawImage(f.hwFrame, crop ? crop.x : 0, crop ? crop.y : 0, ow, oh, 0, 0, ow, oh)
-      }
-      p.drawnFrames++
-      return
-    }
-    const crop = p.videoCrop && p.videoCrop.w > 0 && p.videoCrop.cw === f.w && p.videoCrop.ch === f.h ? p.videoCrop : null
-    const ow = crop ? crop.w : f.w, oh = crop ? crop.h : f.h
-    if (r) {
-      if (glCanvas.style.display !== 'block') { glCanvas.style.display = 'block'; canvas.style.display = 'none' }
-      const { gl } = r
-      if (r.cs !== 'srgb') {
-        r.cs = 'srgb'
-        try {
-          if ('drawingBufferColorSpace' in gl) gl.drawingBufferColorSpace = 'srgb'
-          if ('unpackColorSpace' in gl) gl.unpackColorSpace = 'srgb'
-        } catch {}
-      }
-      const modeChanged = r.mode !== 0
-      if (modeChanged) { r.mode = 0; gl.uniform1i(r.modeLoc, 0) }
-      const nextMat = typeof f.matrix === 'number' ? f.matrix : (p.manifest?.videoColor?.matrix || 0)
-      const nextFull = (typeof f.full === 'boolean' ? f.full : Boolean(p.manifest?.videoColor?.fullRange)) ? 1 : 0
-      if (r.matrix !== nextMat) { r.matrix = nextMat; gl.uniform1i(r.matrixLoc, nextMat) }
-      if (r.full !== nextFull) { r.full = nextFull; gl.uniform1i(r.fullLoc, nextFull) }
-      const cw = (f.w + 1) >> 1, ch = (f.h + 1) >> 1
-      const u8 = new Uint8Array(f.buf, 0, f.byteLen || f.buf.byteLength)
-      const yLen = f.w * f.h, cLen = cw * ch
-      const ySub = u8.subarray(0, yLen)
-      const uSub = u8.subarray(yLen, yLen + cLen)
-      const vSub = u8.subarray(yLen + cLen, yLen + cLen * 2)
-      const resized = (r.w !== ow || r.h !== oh) || modeChanged
-      if (r.w !== ow || r.h !== oh) {
-        r.w = ow; r.h = oh
-        glCanvas.width = ow; glCanvas.height = oh
-        gl.viewport(0, 0, ow, oh)
-      }
-      const u0 = crop ? crop.x / f.w : 0, u1 = crop ? (crop.x + crop.w) / f.w : 1
-      const v0 = crop ? crop.y / f.h : 0, v1 = crop ? (crop.y + crop.h) / f.h : 1
-      gl.uniform4f(r.cropLoc, u0, v0, u1, v1)
-      const up = (unit, tex, tw, th, data) => {
-        gl.activeTexture(gl.TEXTURE0 + unit)
-        gl.bindTexture(gl.TEXTURE_2D, tex)
-        const intFmt = r.texInternalFmt ?? gl.LUMINANCE
-        const fmt = r.texFmt ?? gl.LUMINANCE
-        if (resized) gl.texImage2D(gl.TEXTURE_2D, 0, intFmt, tw, th, 0, fmt, gl.UNSIGNED_BYTE, data)
-        else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, tw, th, fmt, gl.UNSIGNED_BYTE, data)
-      }
-      up(0, r.texY, f.w, f.h, ySub)
-      up(1, r.texU, cw, ch, uSub)
-      up(2, r.texV, cw, ch, vSub)
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
-      p.drawnFrames++
-      return
-    }
-    if (canvas.style.display !== 'block') { canvas.style.display = 'block'; glCanvas.style.display = 'none' }
-    if (canvas.width !== f.w || canvas.height !== f.h || !p.imgData) {
-      canvas.width = f.w
-      canvas.height = f.h
-      p.imgData = ctx2d.createImageData(f.w, f.h)
-    }
-    p.imgData.data.set(new Uint8ClampedArray(f.buf, 0, f.w * f.h * 4))
-    ctx2d.putImageData(p.imgData, 0, 0)
-    p.drawnFrames++
+    if (drawVideoFrameOn({ glCanvas, canvas2d: canvas, ctx2d, imgCache: p }, r, f, { videoCrop: p.videoCrop, videoColor: p.manifest?.videoColor })) p.drawnFrames++
   }
   function tick () {
     if (player !== p) return
@@ -16484,262 +10649,145 @@ function openPlayer (entry, at = 0, savedOnly = false) {
     if (!p.primed) tryPrime()
     let now = currentMediaTime()
     const pf = performance.now()
-    // The demuxer has delivered everything: stop at the end instead of letting the free clock run past it.
-    if (p.eof && p.primed && !p.paused) {
-      const drained = p.audioNodes.length === 0 && p.swFrames.length === 0
-      if (p.duration > 0 ? now >= p.duration - 0.25 : drained) {
-        now = p.duration > 0 ? p.duration : now
-        p.paused = true
-        p.ended = true
-        p.freeBaseMedia = now
-        rampAndSuspendAudio(p)
-        if (p.useMse) video.pause()
-        syncWorkerClock(now, false)
-        $('pPlayBtn').textContent = 'Replay'
-        $('pMiniPlay').textContent = 'Replay'
-        hideSkipPrompt()
-        hideStatus()
-        showPlayerChrome()
-        const next = nextQueuedVideo()
-        if (next) startVideoAutoAdvance(p, next.title || 'Next episode')
-      }
+    if (p.eof && p.primed && !p.paused && (p.duration > 0 ? now >= p.duration - 0.25 : (p.audioNodes.length === 0 && p.swFrames.length === 0))) {
+      now = p.duration > 0 ? p.duration : now
+      p.paused = p.ended = true; p.freeBaseMedia = now
+      rampAndSuspendAudio(p)
+      if (p.useMse) video.pause()
+      syncWorkerClock(now, false)
+      $('pPlayBtn').textContent = $('pMiniPlay').textContent = 'Replay'
+      hideSkipPrompt(); hideStatus(); showPlayerChrome()
+      const next = nextQueuedVideo()
+      if (next) startVideoAutoAdvance(p, next.title || 'Next episode')
     }
-
-    if (p.rebuffering && pf - (p.lastRebufCheckWall || 0) >= 100) {
-      p.lastRebufCheckWall = pf
-      maybeExitRebuffer()
-    }
+    if (p.rebuffering && pf - (p.lastRebufCheckWall || 0) >= 100) { p.lastRebufCheckWall = pf; maybeExitRebuffer() }
     if (p.primed && p.useMse && p.mseReady && !p.paused && !p.rebuffering) {
       const vt = video.currentTime
       if (vt > p.lastMseTime) {
         const dt = Math.min(1.0, vt - p.lastMseTime)
         p.consumedVideoSec += dt
         if (p.useMseAudio) p.consumedAudioSec += dt
-        p.lastMseTime = vt
-        p.lastMseAdvanceWall = pf
-        if (p.rebufStreak > 0 && p.rebufLastExitWall > 0 && (pf - p.rebufLastExitWall) >= 30000) {
-          p.rebufStreak = 0
-        }
-        if (!video.seeking && video.readyState >= 2 && domStatus.textContent === 'Buffering…') {
-          domStatus.style.display = 'none'
-        }
+        p.lastMseTime = vt; p.lastMseAdvanceWall = pf
+        if (p.rebufStreak > 0 && p.rebufLastExitWall > 0 && (pf - p.rebufLastExitWall) >= 30000) p.rebufStreak = 0
+        if (!video.seeking && video.readyState >= 2 && domStatus.textContent === 'Buffering…') domStatus.style.display = 'none'
       }
-    } else if (p.primed && !p.useMse && p.swFrames.length > 0 && !p.paused) {
-      stepCanvasFrames(now, true)
-    }
+    } else if (p.primed && !p.useMse && p.swFrames.length > 0 && !p.paused) stepCanvasFrames(now, true)
     let activeBmp = null
     if (p.subCues.length > 0) {
       pruneExpiredSubCues(p, now)
       let activeTexts = null
-      for (let i = 0; i < p.subCues.length; i++) {
-        const c = p.subCues[i]
+      for (const c of p.subCues) {
         if (now >= c.start && now <= c.end) {
-          if (c.kind === 'text') {
-            if (!activeTexts) activeTexts = [c.text]
-            else activeTexts.push(c.text)
-          } else {
-            activeBmp = c
-          }
+          if (c.kind === 'text') (activeTexts || (activeTexts = [])).push(c.text)
+          else activeBmp = c
         }
       }
       const joined = activeTexts ? activeTexts.join('\\n') : ''
       if (domSubText.textContent !== joined) domSubText.textContent = joined
-    } else if (domSubText.textContent) {
-      domSubText.textContent = ''
-    }
+    } else if (domSubText.textContent) domSubText.textContent = ''
     if (activeBmp !== p.lastSubBmp) {
       p.lastSubBmp = activeBmp
-      const hasPixels = Boolean(activeBmp && activeBmp.w > 0 && activeBmp.h > 0)
-      if (hasPixels) {
+      if (activeBmp && activeBmp.w > 0 && activeBmp.h > 0) {
         p.subIdleSinceMs = 0
         const dims = clampSubCanvasDims(activeBmp.cw, activeBmp.ch)
         let resized = false
-        if (subCanvas.width !== dims.w || subCanvas.height !== dims.h) {
-          subCanvas.width = dims.w
-          subCanvas.height = dims.h
-          p.lastSubRect = null
-          resized = true
-        }
-        if (!resized && p.lastSubRect) {
-          subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
-        }
+        if (subCanvas.width !== dims.w || subCanvas.height !== dims.h) { subCanvas.width = dims.w; subCanvas.height = dims.h; p.lastSubRect = null; resized = true }
+        if (!resized && p.lastSubRect) subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
         const scaled = dims.scale < 1
-        const dx = scaled ? Math.round(activeBmp.x * dims.scale) : activeBmp.x
-        const dy = scaled ? Math.round(activeBmp.y * dims.scale) : activeBmp.y
-        const dw = scaled ? Math.max(1, Math.round(activeBmp.w * dims.scale)) : activeBmp.w
-        const dh = scaled ? Math.max(1, Math.round(activeBmp.h * dims.scale)) : activeBmp.h
-        if (scaled && activeBmp.bitmap) {
-          subCtx.drawImage(activeBmp.bitmap, dx, dy, dw, dh)
-        } else if (activeBmp.bitmap) {
-          subCtx.drawImage(activeBmp.bitmap, activeBmp.x, activeBmp.y)
-        } else if (activeBmp.buf) {
+        const dx = scaled ? Math.round(activeBmp.x * dims.scale) : activeBmp.x, dy = scaled ? Math.round(activeBmp.y * dims.scale) : activeBmp.y
+        const dw = scaled ? Math.max(1, Math.round(activeBmp.w * dims.scale)) : activeBmp.w, dh = scaled ? Math.max(1, Math.round(activeBmp.h * dims.scale)) : activeBmp.h
+        if (scaled && activeBmp.bitmap) subCtx.drawImage(activeBmp.bitmap, dx, dy, dw, dh)
+        else if (activeBmp.bitmap) { subCtx.drawImage(activeBmp.bitmap, activeBmp.x, activeBmp.y) }
+        else if (activeBmp.buf) {
           const imgData = new ImageData(new Uint8ClampedArray(activeBmp.buf), activeBmp.w, activeBmp.h)
           if (scaled && typeof document !== 'undefined' && typeof document.createElement === 'function') {
-            const tmp = document.createElement('canvas')
-            tmp.width = activeBmp.w
-            tmp.height = activeBmp.h
-            tmp.getContext('2d')?.putImageData(imgData, 0, 0)
-            subCtx.drawImage(tmp, dx, dy, dw, dh)
-            tmp.width = 0
-            tmp.height = 0
-          } else {
-            subCtx.putImageData(imgData, activeBmp.x, activeBmp.y)
-          }
+            const tmp = document.createElement('canvas'); tmp.width = activeBmp.w; tmp.height = activeBmp.h
+            tmp.getContext('2d')?.putImageData(imgData, 0, 0); subCtx.drawImage(tmp, dx, dy, dw, dh); tmp.width = tmp.height = 0
+          } else subCtx.putImageData(imgData, activeBmp.x, activeBmp.y)
         }
         p.lastSubRect = { x: dx, y: dy, w: dw, h: dh }
         if (subCanvas.style && subCanvas.style.visibility !== 'visible') subCanvas.style.visibility = 'visible'
       } else {
-        if (p.lastSubRect && subCanvas.width > 0 && subCanvas.height > 0) {
-          subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
-        }
+        if (p.lastSubRect && subCanvas.width > 0 && subCanvas.height > 0) subCtx.clearRect(p.lastSubRect.x, p.lastSubRect.y, p.lastSubRect.w, p.lastSubRect.h)
         p.lastSubRect = null
         if (subCanvas.style && subCanvas.style.visibility !== 'hidden') subCanvas.style.visibility = 'hidden'
-        if (typeof performance !== 'undefined' && subCanvas.width > 0 && subCanvas.height > 0) {
-          p.subIdleSinceMs = performance.now()
-        }
+        if (typeof performance !== 'undefined' && subCanvas.width > 0 && subCanvas.height > 0) p.subIdleSinceMs = performance.now()
       }
-    } else if (!activeBmp && p.subIdleSinceMs > 0 && subCanvas.width > 0 && subCanvas.height > 0) {
-      if (typeof performance !== 'undefined' && (performance.now() - p.subIdleSinceMs) > 2000) {
-        subCanvas.width = 0
-        subCanvas.height = 0
-        p.lastSubRect = null
-        p.subIdleSinceMs = 0
-      }
+    } else if (!activeBmp && p.subIdleSinceMs > 0 && subCanvas.width > 0 && subCanvas.height > 0 && typeof performance !== 'undefined' && (performance.now() - p.subIdleSinceMs) > 2000) {
+      subCanvas.width = subCanvas.height = 0; p.lastSubRect = null; p.subIdleSinceMs = 0
     }
-
     if (!p.seeking && p.duration > 0) {
-      // The furthest position is captured every frame; the resume write below only stores it.
       if (now > (p.furthest || 0)) p.furthest = now
       const seekVal = String(Math.min(1000, Math.round((now / p.duration) * 1000)))
-      if (seekVal !== p.lastSeekVal) { p.lastSeekVal = seekVal; domSeek.value = seekVal; domMiniSeek.value = seekVal }
+      if (seekVal !== p.lastSeekVal) { p.lastSeekVal = domSeek.value = domMiniSeek.value = seekVal }
     }
-    // Rewriting the same text node every frame makes the clock shimmer; only recompute clock/skip
-    // UI when the whole second changes (1 Hz instead of 120 Hz).
     const clockSec = Math.floor(now)
     if (clockSec !== p.lastClockSec || p.duration !== p.lastClockDur) {
-      p.lastClockSec = clockSec
-      p.lastClockDur = p.duration
+      p.lastClockSec = clockSec; p.lastClockDur = p.duration
       const clockText = fmtClock(now) + ' / ' + fmtClock(p.duration)
-      if (clockText !== p.lastClockText) {
-        p.lastClockText = clockText
-        domClock.textContent = clockText
-        domMiniClock.textContent = clockText
-        updateChapterUi(p, now)
-      }
+      if (clockText !== p.lastClockText) { p.lastClockText = domClock.textContent = domMiniClock.textContent = clockText; updateChapterUi(p, now) }
       updateSkipPrompt(p, now)
     }
-    if (domStatus && domStatus.style.display !== 'none' && domStatus.dataset.persistent !== '1' &&
-        p.primed && !p.buffering && !p.rebuffering && !p.ended && !p.paused &&
-        Date.now() - Number(domStatus.dataset.shownAt || 0) >= 4500) {
-      hideStatus()
-    }
-    if (p.duration > 0 && playerEntry && Date.now() - lastResumeSave > 4000) {
-      lastResumeSave = Date.now()
-      saveResume(playerEntry, now, p.duration, p.furthest)
-    }
+    if (domStatus && domStatus.style.display !== 'none' && domStatus.dataset.persistent !== '1' && p.primed && !p.buffering && !p.rebuffering && !p.ended && !p.paused && Date.now() - Number(domStatus.dataset.shownAt || 0) >= 4500) hideStatus()
+    if (p.duration > 0 && playerEntry && Date.now() - lastResumeSave > 4000) { lastResumeSave = Date.now(); saveResume(playerEntry, now, p.duration, p.furthest) }
     const prevTickGap = p.lastTickWall ? (pf - p.lastTickWall) : 0
-    if (prevTickGap > 200) {
-      p.lastDrawWall = pf
-    }
+    if (prevTickGap > 200) p.lastDrawWall = pf
     p.lastTickWall = pf
-    // macOS throttles covered windows to ~0.5 Hz rAF (~1.8 s gap); only clear occlusion on real 60 Hz cadence or focus.
-    if (p.windowOccluded && (document.hasFocus() || (prevTickGap > 0 && prevTickGap < (p.useMse ? 60 : 250)))) {
-      resyncOnReturn(true)
-    }
-    if (p.primed && !p.paused && !p.seeking && !p.useMse && !p.eof && p.swFrames.length === 0 &&
-        document.visibilityState === 'visible' && !p.windowOccluded &&
-        p.lastDrawWall && pf - p.lastDrawWall > 1500 &&
-        domStatus.style.display === 'none') {
-      showStatus('Buffering…')
-    }
+    if (p.windowOccluded && (document.hasFocus() || (prevTickGap > 0 && prevTickGap < (p.useMse ? 60 : 250)))) resyncOnReturn(true)
+    if (p.primed && !p.paused && !p.seeking && !p.useMse && !p.eof && p.swFrames.length === 0 && document.visibilityState === 'visible' && !p.windowOccluded && p.lastDrawWall && pf - p.lastDrawWall > 1500 && domStatus.style.display === 'none') showStatus('Buffering…')
   }
   function stepCanvasFrames (now, draw) {
     let pick = null
     while (p.swFrames.length > 0 && p.swFrames[0].pts <= now + 0.015) {
       const f = p.swFrames.shift()
       if (pick) releaseFrame(pick)
-      const step = p.lastSwPts !== null ? Math.max(0.01, Math.min(0.2, f.pts - p.lastSwPts)) : (1 / 30)
-      p.lastSwPts = f.pts
-      p.consumedVideoSec += step
-      pick = f
+      p.consumedVideoSec += p.lastSwPts !== null ? Math.max(0.01, Math.min(0.2, f.pts - p.lastSwPts)) : (1 / 30)
+      p.lastSwPts = f.pts; pick = f
     }
-    if (pick) {
-      if (draw) drawSwFrame(pick)
-      releaseFrame(pick)
-    }
+    if (pick) { if (draw) drawSwFrame(pick); releaseFrame(pick) }
   }
   p.lastTickWall = performance.now()
   p.raf = requestAnimationFrame(tick)
-  // Backup 50 ms frame stepper ONLY for non-MSE (WebCodecs/WASM) canvas playback during macOS window drags.
-  // MSE paints natively via the browser compositor; creditTimer (250 ms) handles occlusion, PGS pruning, and clock sync.
   function syncFrameTimer () {
-    if (p.useMse) {
-      if (p.frameTimer) {
-        clearInterval(p.frameTimer)
-        p.frameTimer = 0
-      }
-      return
-    }
+    if (p.useMse) { if (p.frameTimer) { clearInterval(p.frameTimer); p.frameTimer = 0 } return }
     if (p.frameTimer) return
     p.frameTimer = setInterval(() => {
       if (player !== p) { clearInterval(p.frameTimer); p.frameTimer = 0; return }
       if (!p.primed || p.paused) return
-      const pf = performance.now()
-      const rafGap = pf - (p.lastTickWall || pf)
+      const pf = performance.now(), rafGap = pf - (p.lastTickWall || pf)
       if (rafGap <= 65) return
       p.lastDrawWall = pf
       const now = currentMediaTime()
-      if (!p.useMse && p.swFrames.length > 0) {
-        const shouldDraw = document.visibilityState === 'visible' && rafGap < 1500
-        stepCanvasFrames(now, shouldDraw)
-      }
-      if (rafGap >= 1500 && !p.windowOccluded) {
-        p.windowOccluded = true
-        syncWorkerClock(now, true)
-      }
+      if (!p.useMse && p.swFrames.length > 0) stepCanvasFrames(now, document.visibilityState === 'visible' && rafGap < 1500)
+      if (rafGap >= 1500 && !p.windowOccluded) { p.windowOccluded = true; syncWorkerClock(now, true) }
     }, 50)
   }
   p.syncFrameTimer = syncFrameTimer
   p.creditTimer = setInterval(() => {
     if (player !== p) { clearInterval(p.creditTimer); return }
     if (!p.primed || !p.worker) return
-    const now = currentMediaTime()
+    const now = currentMediaTime(), pf = performance.now()
     pruneExpiredSubCues(p, now)
-    const pf = performance.now()
-    if (!p.paused && p.lastTickWall && (pf - p.lastTickWall) >= 1500 && !p.windowOccluded) {
-      p.windowOccluded = true
-    }
+    if (!p.paused && p.lastTickWall && (pf - p.lastTickWall) >= 1500 && !p.windowOccluded) p.windowOccluded = true
     const holdVideoCredit = Boolean(p.mseQuotaBackpressure || p.mseQueue.length >= 16)
-    const vSec = holdVideoCredit ? 0 : p.consumedVideoSec
-    const aSec = p.consumedAudioSec
+    const vSec = holdVideoCredit ? 0 : p.consumedVideoSec, aSec = p.consumedAudioSec
     if (!holdVideoCredit) p.consumedVideoSec = 0
     p.consumedAudioSec = 0
-    syncWorkerClock(now, !p.paused, {
-      cmd: 'consumed',
-      videoSec: vSec,
-      audioSec: aSec,
-      ...(holdVideoCredit ? { credit: 0 } : {})
-    })
+    syncWorkerClock(now, !p.paused, { cmd: 'consumed', videoSec: vSec, audioSec: aSec, ...(holdVideoCredit ? { credit: 0 } : {}) })
     enforceMseAvSync()
   }, 250)
 
   const vid = $('pVideo')
   if (vid) {
+    const mseIdleForRebuf = () => !(p.mseQueue.length > 0 || p.sb?.updating || p.mseInFlightItem || (p.useMseAudio && (p.mseAudioQueue.length > 0 || p.audioSb?.updating || p.mseAudioInFlightItem)))
     vid.addEventListener('waiting', () => {
-      if (player !== p || !p.useMse || document.hidden || effectiveHidden() || vid.seeking || p.mseQueue.length > 0 || p.sb?.updating || p.mseInFlightItem) return
-      if (p.useMseAudio && (p.mseAudioQueue.length > 0 || p.audioSb?.updating || p.mseAudioInFlightItem)) return
-      if (p.primedAt && (performance.now() - p.primedAt) < 350) return
-      if (p.lastTickWall && performance.now() - p.lastTickWall > 200) return
-      const checkAt = video.currentTime > 0 ? video.currentTime : currentMediaTime()
-      if (mseBufferedAhead(checkAt) >= 0.06) return
-      if (p.rebufferDebounceTimer) return
+      if (player !== p || !p.useMse || document.hidden || effectiveHidden() || vid.seeking || !mseIdleForRebuf()) return
+      if ((p.primedAt && (performance.now() - p.primedAt) < 350) || (p.lastTickWall && performance.now() - p.lastTickWall > 200)) return
+      if (mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.06 || p.rebufferDebounceTimer) return
       p.rebufferDebounceTimer = setTimeout(() => {
         p.rebufferDebounceTimer = 0
-        if (player !== p || !p.useMse || p.paused || p.rebuffering || p.seeking || p.eof || document.hidden || effectiveHidden() || vid.seeking) return
-        if (p.mseQueue.length > 0 || p.sb?.updating || p.mseInFlightItem) return
-        if (p.useMseAudio && (p.mseAudioQueue.length > 0 || p.audioSb?.updating || p.mseAudioInFlightItem)) return
-        const nowAt = video.currentTime > 0 ? video.currentTime : currentMediaTime()
-        if (mseBufferedAhead(nowAt) >= 0.08 || video.readyState >= 3) return
+        if (player !== p || !p.useMse || p.paused || p.rebuffering || p.seeking || p.eof || document.hidden || effectiveHidden() || vid.seeking || !mseIdleForRebuf()) return
+        if (mseBufferedAhead(video.currentTime > 0 ? video.currentTime : currentMediaTime()) >= 0.08 || video.readyState >= 3) return
         enterRebuffer()
       }, 180)
     }, { signal: p.domAbort.signal })
@@ -16825,8 +10873,7 @@ function seekTo (targetSecs, opts = {}) {
   showStatus('Seeking…')
   player.drawnFrames = 0
   player.videoCrop = null
-  for (const ctl of player.prefetchInFlight.values()) { try { ctl.abort() } catch {} }
-  player.prefetchInFlight.clear()
+  abortPrefetch(player)
   player.prefetchDone.clear()
   player.lastReadBlock = -1
   player.updateBadge?.()
@@ -16866,17 +10913,11 @@ $('pStage').onclick = () => {
   togglePlay()
 }
 $('pStage').ondblclick = () => $('pFsBtn').click()
-if ($('pAudioUnlockBtn')) {
-  $('pAudioUnlockBtn').onclick = ev => {
-    ev.stopPropagation()
-    ensureAudioRunning(player)
-  }
-  $('pAudioUnlockBtn').ondblclick = ev => ev.stopPropagation()
+for (const id of ['pAudioUnlockBtn', 'pSkipPrompt', 'pUpNext']) {
+  const el = $(id)
+  if (el) { el.onclick = ev => ev.stopPropagation(); el.ondblclick = ev => ev.stopPropagation() }
 }
-if ($('pSkipPrompt')) {
-  $('pSkipPrompt').onclick = ev => ev.stopPropagation()
-  $('pSkipPrompt').ondblclick = ev => ev.stopPropagation()
-}
+if ($('pAudioUnlockBtn')) $('pAudioUnlockBtn').onclick = ev => { ev.stopPropagation(); ensureAudioRunning(player) }
 if ($('pSkipActBtn')) {
   $('pSkipActBtn').onclick = ev => {
     ev.stopPropagation()
@@ -16884,11 +10925,8 @@ if ($('pSkipActBtn')) {
     const prompt = player.activeSkipPrompt
     player.dismissedSkipKeys?.add(prompt.key)
     hideSkipPrompt()
-    if (prompt.kind === 'credits') {
-      playNextQueuedVideo()
-    } else if (Number.isFinite(prompt.targetSec)) {
-      seekTo(prompt.targetSec)
-    }
+    if (prompt.kind === 'credits') playNextQueuedVideo()
+    else if (Number.isFinite(prompt.targetSec)) seekTo(prompt.targetSec)
   }
 }
 if ($('pSkipDismissBtn')) {
@@ -16898,23 +10936,8 @@ if ($('pSkipDismissBtn')) {
     hideSkipPrompt()
   }
 }
-if ($('pUpNext')) {
-  $('pUpNext').onclick = ev => ev.stopPropagation()
-  $('pUpNext').ondblclick = ev => ev.stopPropagation()
-}
-if ($('pUpNextPlayBtn')) {
-  $('pUpNextPlayBtn').onclick = ev => {
-    ev.stopPropagation()
-    cancelVideoAutoAdvance()
-    playNextQueuedVideo()
-  }
-}
-if ($('pUpNextCancelBtn')) {
-  $('pUpNextCancelBtn').onclick = ev => {
-    ev.stopPropagation()
-    cancelVideoAutoAdvance()
-  }
-}
+if ($('pUpNextPlayBtn')) $('pUpNextPlayBtn').onclick = ev => { ev.stopPropagation(); cancelVideoAutoAdvance(); playNextQueuedVideo() }
+if ($('pUpNextCancelBtn')) $('pUpNextCancelBtn').onclick = ev => { ev.stopPropagation(); cancelVideoAutoAdvance() }
 // Repeated ±10 s presses add up into one seek: each seek restarts the demuxer and its range reads.
 let seekTimer = 0
 let seekTarget = null
@@ -16942,45 +10965,15 @@ $('pFsBtn').onclick = () => {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {})
   else m.requestFullscreen?.().catch(() => {})
 }
-$('pSeek').onpointermove = ev => {
-  const t = pointerSeekTime($('pSeek'), ev)
-  if (t >= 0) prewarmSeek(t, false)
-}
-$('pSeek').onpointerdown = ev => {
-  if (player) player.seeking = true
-  const t = pointerSeekTime($('pSeek'), ev)
-  if (t >= 0) prewarmSeek(t, true)
-}
-$('pSeek').onpointerup = () => {
-  if (player) player.seeking = false
-}
-$('pSeek').onpointercancel = () => {
-  if (player) player.seeking = false
-}
-$('pSeek').onchange = () => {
-  if (!player) return
-  player.seeking = false
-  if (player.duration > 0) seekTo((Number($('pSeek').value) / 1000) * player.duration)
-}
-$('pMiniSeek').onpointermove = ev => {
-  const t = pointerSeekTime($('pMiniSeek'), ev)
-  if (t >= 0) prewarmSeek(t, false)
-}
-$('pMiniSeek').onpointerdown = ev => {
-  if (player) player.seeking = true
-  const t = pointerSeekTime($('pMiniSeek'), ev)
-  if (t >= 0) prewarmSeek(t, true)
-}
-$('pMiniSeek').onpointerup = () => {
-  if (player) player.seeking = false
-}
-$('pMiniSeek').onpointercancel = () => {
-  if (player) player.seeking = false
-}
-$('pMiniSeek').onchange = () => {
-  if (!player) return
-  player.seeking = false
-  if (player.duration > 0) seekTo((Number($('pMiniSeek').value) / 1000) * player.duration)
+$('pSeek').onpointerup = () => { if (player) player.seeking = false }
+$('pSeek').onpointercancel = () => { if (player) player.seeking = false }
+$('pMiniSeek').onpointerup = () => { if (player) player.seeking = false }
+$('pMiniSeek').onpointercancel = () => { if (player) player.seeking = false }
+for (const id of ['pSeek', 'pMiniSeek']) {
+  const s = $(id)
+  s.onpointermove = ev => { const t = pointerSeekTime(s, ev); if (t >= 0) prewarmSeek(t, false) }
+  s.onpointerdown = ev => { if (player) player.seeking = true; const t = pointerSeekTime(s, ev); if (t >= 0) prewarmSeek(t, true) }
+  s.onchange = () => { if (!player) return; player.seeking = false; if (player.duration > 0) seekTo((Number(s.value) / 1000) * player.duration) }
 }
 if ($('pQualSel')) {
   $('pQualSel').onchange = () => {
@@ -17010,21 +11003,11 @@ $('pAudioSel').onchange = () => {
 }
 $('pSubSel').onchange = () => {
   if (!player) return
-  player.subBackfillPending = false
   const prevSub = player.subStream
   player.subStream = Number($('pSubSel').value)
-  for (const c of player.subCues) { c.closed = true; try { c.bitmap?.close?.() } catch {} }
-  player.subCues.length = 0
-  player.lastSubBmp = null
-  player.lastSubRect = null
-  $('pSubText').textContent = ''
+  clearPlayerSubs(player)
   const sc = $('pSubCanvas')
-  if (sc && sc.width > 0 && sc.height > 0) sc.getContext('2d')?.clearRect(0, 0, sc.width, sc.height)
-  if (sc?.style) sc.style.visibility = 'hidden'
-  if (sc) {
-    sc.width = 0
-    sc.height = 0
-  }
+  if (sc) { sc.width = 0; sc.height = 0 }
   const now = player.currentMediaTime ? player.currentMediaTime() : (player.freeBaseMedia || 0)
   if (player.manifest && player.primed && player.worker) {
     player.worker.postMessage({ cmd: 'setSub', seq: player.seq, subStream: player.subStream, time: now })
@@ -17047,7 +11030,6 @@ $('pVol').oninput = () => {
   ensureAudioRunning(player)
 }
 addEventListener('popstate', e => { if (player && !$('playerModal').classList.contains('mini') && !(e.state && e.state.player === playerState)) closePlayer({ keepEntry: true }) })
-// The player covers the page like a dialog: Tab walks its controls and comes round, never the page behind.
 addEventListener('keydown', ev => {
   if (ev.key !== 'Tab' || !player || overlay) return
   const m = $('playerModal')
@@ -17076,9 +11058,7 @@ addEventListener('keydown', ev => {
   else if (ev.key === 'f' || ev.key === 'F') { ev.preventDefault(); $('pFsBtn').click() }
   else if (ev.key === 'm' || ev.key === 'M') { ev.preventDefault(); $('pMuteBtn').click() }
 })
-// A hidden tab has no picture to show, but the player keeps its timeline (the Worker owns decode and
-// the clock). On return, make the browser's video element play again if it paused it in the
-// background; the GL path restarts its render loop from the first clock message of the next frame.
+// The worker clock keeps running in the background even if the browser pauses video.
 function resyncOnReturn (fromHidden = false) {
   if (!player) return
   const p = player
@@ -17126,7 +11106,6 @@ addEventListener('focus', () => {
 })
 
 
-// Theme follows the device until someone picks dark or light; the choice sticks per browser.
 const THEME_KEY = 'peartube-theme'
 const THEME_ORDER = ['system', 'dark', 'light']
 const themeLabel = mode => mode === 'system' ? 'Theme: follow this device' : 'Theme: ' + mode

@@ -31,6 +31,7 @@ import {
 } from './account-flush.js'
 import { applied } from './channel.js'
 import { dryRunAccountOp } from './dry-run.js'
+import { closeQuiet, logQuiet, reconcileWriterCores } from './runtime-guards.js'
 
 export async function createAccountSync(ctx) {
   const {
@@ -57,7 +58,7 @@ export async function createAccountSync(ctx) {
 
   function serial(fn) {
     const next = lifecycle.then(fn)
-    lifecycle = next.catch(() => {})
+    lifecycle = next.catch(logQuiet('account lifecycle queue failed:'))
     return next
   }
 
@@ -68,8 +69,9 @@ export async function createAccountSync(ctx) {
     for (const fn of changeListeners) {
       try {
         fn()
-        // ast-grep-ignore: js-no-empty-catch -- listener errors must not disrupt account sync
-      } catch {}
+      } catch (err) {
+        logger.debug('account change listener failed:', err?.message || err)
+      }
     }
     if (flushScheduler && canFlush() && (ctx.identity.vaultStatus?.().pendingCount || 0) > 0) {
       void flushScheduler()
@@ -93,29 +95,14 @@ export async function createAccountSync(ctx) {
   )
   ctx.net.connListeners.add(onPeerConnection)
 
-  async function syncWriterCores() {
-    if (!accountBee || !accountStore || ctx.life.closing) return
-    const wanted = new Set()
-    for await (const n of accountBee.view.createReadStream({
-      gte: b4a.from('writer/'),
-      lt: b4a.from('writer/\xff')
-    })) {
-      const wHex = b4a.toString(n.key).slice(7)
-      if (HEX64.test(wHex) && wHex !== currentAccountKey) wanted.add(wHex)
-    }
-    for (const [hex, c] of [...writerCores]) {
-      if (!wanted.has(hex)) {
-        writerCores.delete(hex)
-        await c.close().catch(() => {})
-      }
-    }
-    for (const hex of wanted) {
-      if (writerCores.has(hex)) continue
-      const c = accountStore.get({ key: b4a.from(hex, 'hex'), active: false })
-      writerCores.set(hex, c)
-      await c.ready().catch(() => {})
-    }
-  }
+  const syncWriterCores = () =>
+    reconcileWriterCores({
+      bee: accountBee,
+      store: accountStore,
+      writerCores,
+      selfKey: currentAccountKey,
+      isClosing: () => ctx.life.closing
+    })
 
   async function leaveTopic() {
     const sess = topicSession
@@ -126,7 +113,7 @@ export async function createAccountSync(ctx) {
     if (sess && !ctx.life.closing) {
       let timer
       await Promise.race([
-        sess.destroy?.().catch(() => {}),
+        sess.destroy?.().catch(logQuiet('account topic destroy failed:')),
         new Promise((resolve) => {
           timer = setTimeout(resolve, 2_000)
         })
@@ -137,7 +124,7 @@ export async function createAccountSync(ctx) {
   async function closeUnlocked() {
     await leaveTopic()
     authPeers.clear()
-    for (const c of writerCores.values()) await c.close().catch(() => {})
+    for (const c of writerCores.values()) await closeQuiet(c, 'account writer core close failed:')
     writerCores.clear()
     const bee = accountBee
     const wk = accountWakeup
@@ -149,8 +136,8 @@ export async function createAccountSync(ctx) {
     blindMirror = false
     ctx.replication.detachSecondaryStore(st, wk)
     if (wk) wk.destroy()
-    if (bee) await bee.close().catch(() => {})
-    if (st) await st.close().catch(() => {})
+    await closeQuiet(bee, 'account bee close failed:')
+    await closeQuiet(st, 'account store close failed:')
   }
 
   async function openUnlocked({ resuming = false, join = false } = {}) {
@@ -236,7 +223,7 @@ export async function createAccountSync(ctx) {
       ...(useFounder ? { keyPair: idVault.accountKeyPair } : {}),
       apply: makeAccountApply(() => currentAccountKey),
       update: () => {
-        syncWriterCores().catch(() => {})
+        syncWriterCores().catch(logQuiet('account update syncWriterCores failed:'))
         notifyChange()
         if (accountBee?.writable) scheduleFlush()
       },
@@ -261,7 +248,7 @@ export async function createAccountSync(ctx) {
     ctx.net.joinLanTopic('account:sync', currentTopic)
     for (const conn of ctx.net.peerConns) {
       serveAuthOnConn(conn)
-      initiateAuthOnConn(conn, true).catch(() => {})
+      initiateAuthOnConn(conn, true).catch(logQuiet('account initiateAuthOnConn failed:'))
     }
     notifyChange()
   }
@@ -358,14 +345,31 @@ export async function createAccountSync(ctx) {
       : { key, value: cleanValue, slotKey, rev, ts }
   }
 
-  async function claimDevice(alias = '') {
+  async function requireOpenAccount() {
     if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
     await serial(() => openUnlocked())
     const idVault = ctx.identity.idVault
     if (ctx.identity.isVaultLocked() || !idVault || !accountBee)
       throw new Error('Account sync unavailable while locked or suspended')
-    const writerHex = b4a.toString(accountBee.local.key, 'hex')
-    if (accountBee.writable) return { claimed: true, writer: writerHex }
+    return { idVault, bee: accountBee }
+  }
+
+  function decodeSlotRecord(buf, slotKey, encKey) {
+    let rec = null
+    try {
+      rec = JSON.parse(b4a.toString(buf))
+    } catch (err) {
+      logger.debug('account slot JSON decode failed:', err?.message || err)
+      return null
+    }
+    const opened = decryptAccountValue(encKey, currentAccountKey, { ...rec, slotKey })
+    return opened ? { rec, opened } : null
+  }
+
+  async function claimDevice(alias = '') {
+    const { idVault, bee } = await requireOpenAccount()
+    const writerHex = b4a.toString(bee.local.key, 'hex')
+    if (bee.writable) return { claimed: true, writer: writerHex }
     await appendOp({
       type: 'claim',
       sig: idVault.signClaim(currentAccountKey, writerHex),
@@ -388,30 +392,21 @@ export async function createAccountSync(ctx) {
   }
 
   async function readStateMaps() {
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
-    await serial(() => openUnlocked())
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee)
-      throw new Error('Account sync unavailable while locked or suspended')
-    await applied(accountBee)
-    const idVault = ctx.identity.idVault
+    const { idVault, bee } = await requireOpenAccount()
+    await applied(bee)
     const decrypted = new Map()
     const tombstones = new Map()
-    for await (const node of accountBee.view.createReadStream({
+    for await (const node of bee.view.createReadStream({
       gte: b4a.from('a/'),
       lt: b4a.from('a/\xff')
     })) {
-      const slotKey = b4a.toString(node.key).slice(2)
-      let rec = null
-      try {
-        rec = JSON.parse(b4a.toString(node.value))
-      } catch {
-        continue
-      }
-      const opened = decryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, {
-        ...rec,
-        slotKey
-      })
-      if (!opened) continue
+      const dec = decodeSlotRecord(
+        node.value,
+        b4a.toString(node.key).slice(2),
+        idVault.accountEncryptionKey
+      )
+      if (!dec) continue
+      const { rec, opened } = dec
       if (opened.d) {
         tombstones.set(opened.k, { rev: rec.rev, ts: rec.ts, writer: rec.writer })
         continue
@@ -428,26 +423,14 @@ export async function createAccountSync(ctx) {
 
   async function get(logicalKey) {
     const key = canonicalizeAccountKey(logicalKey)
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault) throw new Error('Vault is locked')
-    await serial(() => openUnlocked())
-    if (ctx.identity.isVaultLocked() || !ctx.identity.idVault || !accountBee)
-      throw new Error('Account sync unavailable while locked or suspended')
-    await applied(accountBee)
-    const idVault = ctx.identity.idVault
+    const { idVault, bee } = await requireOpenAccount()
+    await applied(bee)
     const slotKey = deriveAccountSlotKey(idVault.accountEncryptionKey, key)
-    const node = await accountBee.view.get(b4a.from(`a/${slotKey}`))
+    const node = await bee.view.get(b4a.from(`a/${slotKey}`))
     if (!node) return null
-    let rec = null
-    try {
-      rec = JSON.parse(b4a.toString(node.value))
-    } catch {
-      return null
-    }
-    const opened = decryptAccountValue(idVault.accountEncryptionKey, currentAccountKey, {
-      ...rec,
-      slotKey
-    })
-    if (!opened || opened.d) return null
+    const dec = decodeSlotRecord(node.value, slotKey, idVault.accountEncryptionKey)
+    if (!dec || dec.opened.d) return null
+    const { rec, opened } = dec
     const canon = canonicalizeAccountWrite(opened.k, opened.v, rec.ts || 0)
     return { key: canon.key, value: canon.value, rev: rec.rev, ts: rec.ts, writer: rec.writer }
   }
@@ -462,7 +445,7 @@ export async function createAccountSync(ctx) {
     let recordCount = 0
     const bee = accountBee
     if (bee) {
-      await applied(bee).catch(() => {})
+      await applied(bee).catch(logQuiet('account status applied failed:'))
       if (bee === accountBee) {
         try {
           for await (const _ of bee.view.createReadStream({

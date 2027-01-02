@@ -11,16 +11,7 @@ import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
-
-const until = async (fn, ms, what) => {
-  const end = Date.now() + ms
-  for (;;) {
-    const got = await fn()
-    if (got) return got
-    if (Date.now() > end) throw new Error(`timed out: ${what}`)
-    await new Promise((resolve) => setTimeout(resolve, 250))
-  }
-}
+import { until } from './helpers/common.mjs'
 
 const PUBLISHER = fileURLToPath(new URL('../scripts/publish-fixture.mjs', import.meta.url))
 const publishFixture = (...args) =>

@@ -12,22 +12,13 @@ import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createAcquirer } from '../src/acquire.js'
+import { until } from './helpers/common.mjs'
 
 // The source is a loopback HTTP server: opt in to private URLs (src/ssrf.js).
 process.env.PEARTUBE_ALLOW_PRIVATE_URLS = '1'
 
 const FILE = randomBytes(600 * 1024 + 13)
 const SHA256 = createHash('sha256').update(FILE).digest('hex')
-
-async function until(fn, ms, label) {
-  const end = Date.now() + ms
-  for (;;) {
-    const val = await fn()
-    if (val) return val
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise((resolve) => setTimeout(resolve, 50))
-  }
-}
 
 // A node on a local testnet with an acquirer, and a source that serves FILE. `onDone` runs when a job turns done.
 async function engine(t, onDone) {

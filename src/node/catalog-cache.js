@@ -146,15 +146,23 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     savedPrimary = plain.primary
   }
 
-  function hydrateSource(src, cached = savedCatalog[src.key]) {
-    if (!cached || !Array.isArray(cached.entries)) return false
+  function decodeAnnounceEntries(rawEntries, onOp = null) {
     const entriesList = []
-    for (const pair of cached.entries) {
+    for (const pair of rawEntries) {
       if (Array.isArray(pair) && typeof pair[0] === 'string' && pair[1]?.type === 'announce') {
         const op = decodeOp(JSON.stringify(pair[1]))
-        if (isStreamableAnnounce(op)) entriesList.push({ sub: pair[0], entry: op })
+        if (isStreamableAnnounce(op)) {
+          entriesList.push({ sub: pair[0], entry: op })
+          onOp?.(op)
+        }
       }
     }
+    return entriesList
+  }
+
+  function hydrateSource(src, cached = savedCatalog[src.key]) {
+    if (!cached || !Array.isArray(cached.entries)) return false
+    const entriesList = decodeAnnounceEntries(cached.entries)
     indexChannelRecords(src, entriesList, Array.isArray(cached.discovered) ? cached.discovered : [])
     src.hydrated = true
     src.cachedRev = 0
@@ -178,16 +186,9 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     if (!Array.isArray(primarySnap.entries) || ctx.channel.primaryCache.entries.length > 0) {
       return false
     }
-    const entriesList = []
-    for (const pair of primarySnap.entries) {
-      if (Array.isArray(pair) && typeof pair[0] === 'string' && pair[1]?.type === 'announce') {
-        const op = decodeOp(JSON.stringify(pair[1]))
-        if (isStreamableAnnounce(op)) {
-          entriesList.push({ sub: pair[0], entry: op })
-          ctx.replication.registerKey(op.blobs, `channel:${ctx.channel.primaryKey}`)
-        }
-      }
-    }
+    const entriesList = decodeAnnounceEntries(primarySnap.entries, (op) => {
+      ctx.replication.registerKey(op.blobs, `channel:${ctx.channel.primaryKey}`)
+    })
     if (entriesList.length === 0) return false
     indexChannelRecords(
       ctx.channel.primaryCache,
@@ -279,6 +280,17 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     return { raw: JSON.stringify(env), env }
   }
 
+  function buildPrimarySnapshot() {
+    const primaryEntries = ctx.channel.primaryCache.entries
+    if (primaryEntries.length === 0) return savedPrimary
+    return {
+      key: ctx.channel.primaryKey,
+      syncedAt: Date.now(),
+      entries: primaryEntries.map((it) => [it.sub, it.entry]),
+      discovered: ctx.channel.primaryCache.discovered || []
+    }
+  }
+
   function collectBatchOps({ forceAll = false } = {}) {
     const useVault = ctx.identity.isVaultConfigured()
     if (useVault) {
@@ -327,16 +339,7 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
     }
 
     if (dirtyPrimary || rewriteAll) {
-      const primaryEntries = ctx.channel.primaryCache.entries
-      const primary =
-        primaryEntries.length > 0
-          ? {
-              key: ctx.channel.primaryKey,
-              syncedAt: Date.now(),
-              entries: primaryEntries.map((it) => [it.sub, it.entry]),
-              discovered: ctx.channel.primaryCache.discovered || []
-            }
-          : savedPrimary
+      const primary = buildPrimarySnapshot()
       if (primary) {
         const encoded = serializeRecord(primary, useVault)
         if (!encoded) return []
@@ -385,16 +388,7 @@ export function createCatalogCache(ctx, { storage, extraSources, registerCachedK
         if (!s.hydrated) continue
         channels[k] = buildChannelSnapshot(s)
       }
-      const primaryEntries = ctx.channel.primaryCache.entries
-      const primary =
-        primaryEntries.length > 0
-          ? {
-              key: ctx.channel.primaryKey,
-              syncedAt: Date.now(),
-              entries: primaryEntries.map((it) => [it.sub, it.entry]),
-              discovered: ctx.channel.primaryCache.discovered || []
-            }
-          : savedPrimary
+      const primary = buildPrimarySnapshot()
       const payload = primary ? { version: 1, channels, primary } : { version: 1, channels }
       if (useVault) {
         const enc = ctx.identity.encryptAtRest?.(payload)

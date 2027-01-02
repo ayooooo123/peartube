@@ -2,50 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { WORKER_SRC, createWorkerSandbox as makeSandbox } from './helpers/web-player.mjs'
 
-const WORKER_SRC = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
 const CONTROLLER_RS = readFileSync(new URL('../web/src/controller.rs', import.meta.url), 'utf8')
 const ABI_RS = readFileSync(new URL('../web/src/abi.rs', import.meta.url), 'utf8')
 const LIB_RS = readFileSync(new URL('../web/src/lib.rs', import.meta.url), 'utf8')
 
-function createWorkerSandbox() {
-  const selfObj = {
-    performance: { timeOrigin: 0, now: () => 0 },
-    postMessage: () => {},
-    onmessage: null
-  }
-  const ctx = vm.createContext({
-    self: selfObj,
-    performance: selfObj.performance,
-    TextDecoder,
-    TextEncoder,
-    AbortController,
-    AbortSignal,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    Uint8Array,
-    Uint8ClampedArray,
-    Uint32Array,
-    Int32Array,
-    Float64Array,
-    ArrayBuffer,
-    BigInt,
-    Map,
-    Set,
-    Promise,
-    Math,
-    Number,
-    JSON,
-    Error,
-    fetch: async () => ({ ok: false, status: 404 }),
-    WebAssembly,
-    XMLHttpRequest: function MockXhr() {}
-  })
-  vm.runInContext(WORKER_SRC, ctx)
-  return (code) => vm.runInContext(code, ctx)
-}
+const createWorkerSandbox = () => makeSandbox({ perfNow: () => 0 }).evalInWorker
 
 test('netEst.recordBytes excludes backpressure pauses so healthy LAN stays above 1.35x media_bps while true slow links decay accurately', () => {
   const run = createWorkerSandbox()

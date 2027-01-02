@@ -34,7 +34,6 @@ pub(crate) use peartube::{
 };
 
 use std::borrow::Cow;
-use std::path::PathBuf;
 
 use gpui_kit::assets::{Assets, icon_assets};
 use gpui_kit::base::Root;
@@ -70,45 +69,8 @@ impl AssetSource for AppAssets {
     }
 }
 
-/// The one lock every launch takes before the worklet can open the Corestore. A second launch
-/// fails here, raises the running app through LaunchServices, and exits without touching the
-/// store (otherwise rocksdb reports "file descriptor could not be locked").
-fn app_data_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("PEARTUBE_STORAGE")
-        && !dir.is_empty()
-    {
-        return Some(PathBuf::from(dir));
-    }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/PearTube"))
-}
-
-fn hold_single_instance() -> Option<std::fs::File> {
-    let dir = app_data_dir()?;
-    let _ = std::fs::create_dir_all(&dir);
-    let lock_path = dir.join("instance.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)
-        .ok()?;
-    match file.try_lock() {
-        Ok(()) => Some(file),
-        Err(_) => {
-            // Another PearTube owns the store: raise it, do not start a second worklet.
-            if let Ok(exe) = std::env::current_exe()
-                && let Some(bundle) = peartube::update::bundle_of(&exe)
-            {
-                let _ = std::process::Command::new("open").arg("-a").arg(bundle).status();
-            }
-            None
-        }
-    }
-}
-
 fn main() {
-    let _instance_lock = match hold_single_instance() {
+    let _instance_lock = match peartube::update::hold_single_instance("PearTube") {
         Some(lock) => lock,
         None => return,
     };

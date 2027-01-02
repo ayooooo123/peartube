@@ -6,8 +6,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,7 +15,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -39,7 +36,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,6 +44,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -56,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -68,7 +66,7 @@ import com.peartube.app.ExternalDebridConfig
 import com.peartube.app.ExternalGlobalHit
 import com.peartube.app.ExternalIndexerConfig
 import com.peartube.app.ExternalStreamingConfig
-import com.peartube.app.ExternalTorrentConfig
+import com.peartube.app.ExternalTestResult
 import com.peartube.app.ExternalUsenetServerConfig
 import com.peartube.app.IndexerProviderType
 import com.peartube.app.Screen
@@ -101,9 +99,7 @@ private fun candidateResolutionShort(c: ExternalCandidate): String {
 }
 
 private fun candidateDynamicRange(c: ExternalCandidate): String? {
-    val hdr = c.hdr.uppercase(Locale.ROOT)
-    val badges = c.badges.joinToString(" ").uppercase(Locale.ROOT)
-    val combined = "$hdr $badges"
+    val combined = "${c.hdr} ${c.badges.joinToString(" ")}".uppercase(Locale.ROOT)
     return when {
         "DV" in combined || "DOLBY VISION" in combined -> "DV"
         "HDR10+" in combined -> "HDR10+"
@@ -114,12 +110,13 @@ private fun candidateDynamicRange(c: ExternalCandidate): String? {
 }
 
 private fun synthesizeEditionHeadline(c: ExternalCandidate): String {
+    val q = c.quality.uppercase(Locale.ROOT)
     val src = c.source.trim().ifBlank {
         when {
-            "REMUX" in c.quality.uppercase(Locale.ROOT) -> "Blu-ray Remux"
-            "BLURAY" in c.quality.uppercase(Locale.ROOT) || "BLU-RAY" in c.quality.uppercase(Locale.ROOT) -> "Blu-ray"
-            "WEB-DL" in c.quality.uppercase(Locale.ROOT) -> "WEB-DL"
-            "WEBRIP" in c.quality.uppercase(Locale.ROOT) -> "WEBRip"
+            "REMUX" in q -> "Blu-ray Remux"
+            "BLURAY" in q || "BLU-RAY" in q -> "Blu-ray"
+            "WEB-DL" in q -> "WEB-DL"
+            "WEBRIP" in q -> "WEBRip"
             c.quality.isNotBlank() -> c.quality.trim()
             c.kind.equals("direct", ignoreCase = true) -> "Direct Stream"
             c.kind.equals("nzb", ignoreCase = true) -> "Usenet Release"
@@ -127,9 +124,7 @@ private fun synthesizeEditionHeadline(c: ExternalCandidate): String {
             else -> "Release"
         }
     }
-    val audioPart = listOf(c.audio.trim(), c.channels.trim())
-        .filter { it.isNotBlank() }
-        .joinToString(" ")
+    val audioPart = listOf(c.audio.trim(), c.channels.trim()).filter { it.isNotBlank() }.joinToString(" ")
     return listOf(src, audioPart).filter { it.isNotBlank() }.joinToString(" · ")
 }
 
@@ -145,26 +140,23 @@ private fun extractHostLabel(rawUrl: String): String {
     }
 }
 
-// ============================================================================
-// LUXURY EDITIONS SOURCES DECK (Infuse / Omni / MediaStorm)
-// ============================================================================
+private fun <T> buildPatchArray(items: List<T>, overrideSecret: Pair<Int, String>?, toJson: (T, String?) -> JSONObject): JSONArray =
+    JSONArray().apply {
+        items.forEachIndexed { idx, item ->
+            put(toJson(item, if (overrideSecret?.first == idx) overrideSecret.second else null))
+        }
+    }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ExternalSourcesSheet(
-    model: AppModel,
-) {
+fun ExternalSourcesSheet(model: AppModel) {
     val searchState by model.externalSearchState.collectAsState()
     val externalConfig by model.externalConfig.collectAsState()
     val target = searchState.target ?: return
     val result = searchState.result
     val debridCount = externalConfig?.capabilities?.debridCount ?: 0
-    val playableCandidates = remember(result) {
-        result?.candidates.orEmpty().filterNot { it.rejected }
-    }
-    val rejectedCandidates = remember(result) {
-        result?.candidates.orEmpty().filter { it.rejected }
-    }
+    val playableCandidates = remember(result) { result?.candidates.orEmpty().filterNot { it.rejected } }
+    val rejectedCandidates = remember(result) { result?.candidates.orEmpty().filter { it.rejected } }
     var activeFilter by remember(target) { mutableStateOf(EditionFilter.All) }
     var showRejected by remember(target) { mutableStateOf(false) }
 
@@ -183,6 +175,27 @@ fun ExternalSourcesSheet(
             ?: playableCandidates.firstOrNull()
     }
 
+    @Composable
+    fun CandidateRowBound(candidate: ExternalCandidate, recommended: Boolean = false) {
+        val res = result ?: return
+        val localTorrentOnly = candidate.kind.equals("magnet", ignoreCase = true) && !candidate.cached && debridCount == 0
+        val canSaveRelay = res.homeRelayConfigured && !localTorrentOnly
+        ExternalCandidateRow(
+            candidate = candidate,
+            homeRelayConfigured = canSaveRelay,
+            resolving = searchState.resolvingCandidateId == candidate.id,
+            saving = searchState.savingCandidateId == candidate.id,
+            anyBusy = searchState.resolvingCandidateId != null || searchState.savingCandidateId != null,
+            onPlay = { model.playExternalCandidate(candidate) },
+            onCast = { model.castExternalCandidate(candidate) },
+            onSaveDefault = { model.saveExternalCandidate(candidate, target = if (canSaveRelay) "relay" else "local") },
+            onSaveLocal = if (canSaveRelay) {
+                { model.saveExternalCandidate(candidate, target = "local") }
+            } else null,
+            recommended = recommended,
+        )
+    }
+
     ModalBottomSheet(
         onDismissRequest = { model.closeSourcesPicker() },
         containerColor = Bg,
@@ -199,7 +212,6 @@ fun ExternalSourcesSheet(
                 .padding(horizontal = 18.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // Sheet header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -224,37 +236,13 @@ fun ExternalSourcesSheet(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(CardBg)
-                        .semantics { contentDescription = "Refresh sources" }
-                        .tactilePress(enabled = !searchState.busy) { model.refreshSourcesPicker() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(ReplayIcon, null, tint = Ink, modifier = Modifier.size(16.dp))
-                }
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(CardBg)
-                        .semantics { contentDescription = "Close sources" }
-                        .tactilePress { model.closeSourcesPicker() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(CloseIcon, null, tint = Ink, modifier = Modifier.size(16.dp))
-                }
+                SheetCircleAction(ReplayIcon, "Refresh sources", enabled = !searchState.busy) { model.refreshSourcesPicker() }
+                SheetCircleAction(CloseIcon, "Close sources") { model.closeSourcesPicker() }
             }
 
             if (searchState.busy) {
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(CardShape)
-                        .background(CardBg)
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    modifier = Modifier.fillMaxWidth().clip(CardShape).background(CardBg).padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -265,21 +253,14 @@ fun ExternalSourcesSheet(
 
             searchState.error?.takeIf { it.isNotBlank() }?.let { err ->
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(CardShape)
-                        .background(Danger.copy(alpha = 0.14f))
-                        .padding(14.dp),
+                    modifier = Modifier.fillMaxWidth().clip(CardShape).background(Danger.copy(alpha = 0.14f)).padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(text = err, color = Danger, fontSize = 13.sp)
-                    CompactGlassPill(
-                        text = "Open Patch Bay",
-                        onClick = {
-                            model.closeSourcesPicker()
-                            model.pushScreen(Screen.Settings)
-                        },
-                    )
+                    Text(err, color = Danger, fontSize = 13.sp)
+                    CompactGlassPill("Open Patch Bay") {
+                        model.closeSourcesPicker()
+                        model.pushScreen(Screen.Settings)
+                    }
                 }
             }
 
@@ -294,29 +275,19 @@ fun ExternalSourcesSheet(
                             statusColor = Accent,
                         )
                         result.peartube.library.forEach { entry ->
-                            PearTubeLibrarySourceRow(
-                                entry = entry,
-                                onPlay = {
-                                    model.closeSourcesPicker()
-                                    model.playEntry(entry)
-                                },
-                            )
+                            PearTubeLibrarySourceRow(entry) {
+                                model.closeSourcesPicker()
+                                model.playEntry(entry)
+                            }
                         }
                         result.peartube.global.forEach { hit ->
-                            PearTubeGlobalSourceRow(
-                                hit = hit,
-                                onPlay = { model.playExternalGlobalHit(hit) },
-                            )
+                            PearTubeGlobalSourceRow(hit) { model.playExternalGlobalHit(hit) }
                         }
                     }
                 }
 
                 if (playableCandidates.isNotEmpty()) {
-                    // Sticky Quality Filter Rail
-                    LazyRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
+                    LazyRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         items(EditionFilter.entries) { filter ->
                             val selected = activeFilter == filter
                             Box(
@@ -336,31 +307,8 @@ fun ExternalSourcesSheet(
                         }
                     }
 
-                    // Recommended Edition Hero Card when viewing All
                     val topPick = if (activeFilter == EditionFilter.All) recommended else null
-                    if (topPick != null) {
-                        val localTorrentOnly = topPick.kind.equals("magnet", ignoreCase = true) &&
-                            !topPick.cached && debridCount == 0
-                        val canSaveRelay = result.homeRelayConfigured && !localTorrentOnly
-                        ExternalCandidateRow(
-                            candidate = topPick,
-                            homeRelayConfigured = canSaveRelay,
-                            resolving = searchState.resolvingCandidateId == topPick.id,
-                            saving = searchState.savingCandidateId == topPick.id,
-                            anyBusy = searchState.resolvingCandidateId != null || searchState.savingCandidateId != null,
-                            onPlay = { model.playExternalCandidate(topPick) },
-                            onCast = { model.castExternalCandidate(topPick) },
-                            onSaveDefault = {
-                                model.saveExternalCandidate(topPick, target = if (canSaveRelay) "relay" else "local")
-                            },
-                            onSaveLocal = if (canSaveRelay) {
-                                { model.saveExternalCandidate(topPick, target = "local") }
-                            } else {
-                                null
-                            },
-                            recommended = true,
-                        )
-                    }
+                    if (topPick != null) CandidateRowBound(topPick, recommended = true)
 
                     val rest = if (topPick != null) filteredCandidates.filterNot { it.id == topPick.id } else filteredCandidates
                     if (rest.isNotEmpty()) {
@@ -371,52 +319,22 @@ fun ExternalSourcesSheet(
                             statusColor = Dim,
                         )
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            rest.forEach { candidate ->
-                                val localTorrentOnly = candidate.kind.equals("magnet", ignoreCase = true) &&
-                                    !candidate.cached && debridCount == 0
-                                val canSaveRelay = result.homeRelayConfigured && !localTorrentOnly
-                                ExternalCandidateRow(
-                                    candidate = candidate,
-                                    homeRelayConfigured = canSaveRelay,
-                                    resolving = searchState.resolvingCandidateId == candidate.id,
-                                    saving = searchState.savingCandidateId == candidate.id,
-                                    anyBusy = searchState.resolvingCandidateId != null || searchState.savingCandidateId != null,
-                                    onPlay = { model.playExternalCandidate(candidate) },
-                                    onCast = { model.castExternalCandidate(candidate) },
-                                    onSaveDefault = {
-                                        model.saveExternalCandidate(candidate, target = if (canSaveRelay) "relay" else "local")
-                                    },
-                                    onSaveLocal = if (canSaveRelay) {
-                                        { model.saveExternalCandidate(candidate, target = "local") }
-                                    } else {
-                                        null
-                                    },
-                                )
-                            }
+                            rest.forEach { CandidateRowBound(it) }
                         }
                     } else if (topPick == null) {
-                        Text(
-                            text = "No releases match ${activeFilter.label}. Tap All to see every source.",
-                            color = Dim,
-                            fontSize = 13.sp,
-                        )
+                        Text("No releases match ${activeFilter.label}. Tap All to see every source.", color = Dim, fontSize = 13.sp)
                     }
                 }
 
                 if (!searchState.busy && !hasPearTube && playableCandidates.isEmpty()) {
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .cardSurface(CardShape)
-                            .padding(16.dp),
+                        modifier = Modifier.fillMaxWidth().cardSurface(CardShape).padding(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text("No playable editions found", color = Ink, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
                         Text(
-                            text = "Patch a Debrid provider or Stremio, Torznab, Newznab, Zilean, or Nyaa indexer in Settings for instant streams.",
-                            color = Dim,
-                            fontSize = 13.sp,
-                            lineHeight = 18.sp,
+                            "Patch a Debrid provider or Stremio, Torznab, Newznab, Zilean, or Nyaa indexer in Settings for instant streams.",
+                            color = Dim, fontSize = 13.sp, lineHeight = 18.sp,
                         )
                         HeroPrimaryButton(
                             text = "Open Streaming Patch Bay",
@@ -434,67 +352,25 @@ fun ExternalSourcesSheet(
                 if (rejectedCandidates.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(ControlShape)
-                                .clickable { showRejected = !showRejected }
-                                .padding(vertical = 4.dp),
+                            modifier = Modifier.fillMaxWidth().clip(ControlShape).clickable { showRejected = !showRejected }.padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = "Filtered out (${rejectedCandidates.size})",
-                                color = Dim,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Icon(
-                                imageVector = if (showRejected) ChevronDownIcon else ChevronRightIcon,
-                                contentDescription = null,
-                                tint = Dim,
-                                modifier = Modifier.size(17.dp),
-                            )
+                            Text("Filtered out (${rejectedCandidates.size})", color = Dim, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                            Icon(if (showRejected) ChevronDownIcon else ChevronRightIcon, null, tint = Dim, modifier = Modifier.size(17.dp))
                         }
-                        if (showRejected) {
-                            rejectedCandidates.forEach { candidate ->
-                                val localTorrentOnly = candidate.kind.equals("magnet", ignoreCase = true) &&
-                                    !candidate.cached && debridCount == 0
-                                val canSaveRelay = result.homeRelayConfigured && !localTorrentOnly
-                                ExternalCandidateRow(
-                                    candidate = candidate,
-                                    homeRelayConfigured = canSaveRelay,
-                                    resolving = searchState.resolvingCandidateId == candidate.id,
-                                    saving = searchState.savingCandidateId == candidate.id,
-                                    anyBusy = searchState.resolvingCandidateId != null || searchState.savingCandidateId != null,
-                                    onPlay = { model.playExternalCandidate(candidate) },
-                                    onCast = { model.castExternalCandidate(candidate) },
-                                    onSaveDefault = {
-                                        model.saveExternalCandidate(candidate, target = if (canSaveRelay) "relay" else "local")
-                                    },
-                                    onSaveLocal = if (canSaveRelay) {
-                                        { model.saveExternalCandidate(candidate, target = "local") }
-                                    } else {
-                                        null
-                                    },
-                                )
-                            }
-                        }
+                        if (showRejected) rejectedCandidates.forEach { CandidateRowBound(it) }
                     }
                 }
 
                 if (result.errors.isNotEmpty()) {
                     Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(CardShape)
-                            .background(CardBg)
-                            .padding(12.dp),
+                        modifier = Modifier.fillMaxWidth().clip(CardShape).background(CardBg).padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text("INDEXER NOTICES", color = Warn, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
                         result.errors.take(4).forEach { err ->
                             val line = listOfNotNull(err.indexer.takeIf { it.isNotBlank() }, err.message.takeIf { it.isNotBlank() }).joinToString(": ")
-                            Text(text = line, color = Dim, fontSize = 11.5.sp)
+                            Text(line, color = Dim, fontSize = 11.5.sp)
                         }
                     }
                 }
@@ -504,79 +380,69 @@ fun ExternalSourcesSheet(
 }
 
 @Composable
-internal fun PearTubeLibrarySourceRow(
-    entry: Entry,
+private fun SheetCircleAction(icon: ImageVector, description: String, enabled: Boolean = true, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(CardBg)
+            .semantics { contentDescription = description }
+            .tactilePress(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, null, tint = Ink, modifier = Modifier.size(16.dp))
+    }
+}
+
+@Composable
+private fun PearTubeSourceRowShell(
+    code: String,
+    tint: Color,
+    title: String,
+    meta: String,
+    metaColor: Color,
+    metaWeight: FontWeight = FontWeight.Normal,
+    enabled: Boolean = true,
     onPlay: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .cardSurface(CardShape)
-            .tactilePress(onClick = onPlay)
+            .tactilePress(enabled = enabled, onClick = onPlay)
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        ProviderMonogramBadge(code = "P2P", tint = Accent, size = 44.dp)
+        ProviderMonogramBadge(code = code, tint = tint, size = 44.dp)
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(entry.title, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val meta = buildList {
-                add(if (entry.local) "On Device" else "PearTube Swarm")
-                if (entry.size > 0L) add(formatBytes(entry.size))
-            }.joinToString(" · ")
-            Text(meta, color = Accent, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+            Text(title, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(meta, color = metaColor, fontSize = 11.5.sp, fontWeight = metaWeight)
         }
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(CircleShape)
-                .background(Pearl),
-            contentAlignment = Alignment.Center,
-        ) {
+        Box(modifier = Modifier.size(34.dp).clip(CircleShape).background(Pearl), contentAlignment = Alignment.Center) {
             Icon(PlayIcon, "Play", tint = PearlInk, modifier = Modifier.size(18.dp))
         }
     }
 }
 
 @Composable
-internal fun PearTubeGlobalSourceRow(
-    hit: ExternalGlobalHit,
-    onPlay: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .cardSurface(CardShape)
-            .tactilePress(enabled = hit.magnetUrl.isNotBlank(), onClick = onPlay)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        ProviderMonogramBadge(code = "SWM", tint = BrandHover, size = 44.dp)
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(hit.title.ifBlank { "PearTube Relay Hit" }, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            val meta = buildList {
-                add("Global Relay")
-                if (hit.size > 0L) add(formatBytes(hit.size))
-            }.joinToString(" · ")
-            Text(meta, color = Dim, fontSize = 11.5.sp)
-        }
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(CircleShape)
-                .background(Pearl),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(PlayIcon, "Play", tint = PearlInk, modifier = Modifier.size(18.dp))
-        }
-    }
+internal fun PearTubeLibrarySourceRow(entry: Entry, onPlay: () -> Unit) {
+    val meta = listOfNotNull(
+        if (entry.local) "On Device" else "PearTube Swarm",
+        entry.size.takeIf { it > 0L }?.let { formatBytes(it) },
+    ).joinToString(" · ")
+    PearTubeSourceRowShell("P2P", Accent, entry.title, meta, Accent, FontWeight.Medium, onPlay = onPlay)
 }
 
-/**
- * Luxury Editions Card: 54x54dp engraved quality pillar (4K / DV) + synthesized human edition headline
- * + instant/P2P delivery signal, demoting raw release filename to a quiet monospace subline.
- */
+@Composable
+internal fun PearTubeGlobalSourceRow(hit: ExternalGlobalHit, onPlay: () -> Unit) {
+    val meta = listOfNotNull("Global Relay", hit.size.takeIf { it > 0L }?.let { formatBytes(it) }).joinToString(" · ")
+    PearTubeSourceRowShell(
+        "SWM", BrandHover, hit.title.ifBlank { "PearTube Relay Hit" }, meta, Dim,
+        enabled = hit.magnetUrl.isNotBlank(), onPlay = onPlay,
+    )
+}
+
 @Composable
 internal fun ExternalCandidateRow(
     candidate: ExternalCandidate,
@@ -614,8 +480,7 @@ internal fun ExternalCandidateRow(
         buildList {
             if (candidate.sizeBytes > 0L) add(formatBytes(candidate.sizeBytes))
             if (candidate.codec.isNotBlank()) add(candidate.codec.uppercase(Locale.ROOT))
-            val idx = candidate.indexers.firstOrNull { !it.equals("PearTube P2P", ignoreCase = true) }
-            if (!idx.isNullOrBlank()) add(idx)
+            candidate.indexers.firstOrNull { !it.equals("PearTube P2P", ignoreCase = true) }?.takeIf { it.isNotBlank() }?.let(::add)
         }.joinToString(" · ")
     }
 
@@ -624,18 +489,9 @@ internal fun ExternalCandidateRow(
         modifier = Modifier
             .fillMaxWidth()
             .cardSurface(shape)
-            .then(
-                if (recommended) Modifier.border(1.dp, Pearl.copy(alpha = 0.35f), shape)
-                else Modifier,
-            )
+            .then(if (recommended) Modifier.border(1.dp, Pearl.copy(alpha = 0.35f), shape) else Modifier)
             .drawBehind {
-                if (recommended) {
-                    drawRect(
-                        color = Accent,
-                        topLeft = Offset.Zero,
-                        size = Size(3.dp.toPx(), size.height),
-                    )
-                }
+                if (recommended) drawRect(color = Accent, topLeft = Offset.Zero, size = Size(3.dp.toPx(), size.height))
             }
             .tactilePress(enabled = !anyBusy, onClick = onPlay)
             .padding(12.dp),
@@ -656,120 +512,46 @@ internal fun ExternalCandidateRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Engraved 54x54dp architectural quality pillar
             Column(
                 modifier = Modifier
                     .size(54.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(Bg)
-                    .then(
-                        if (resShort == "4K") Modifier.border(0.75.dp, Pearl.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
-                        else Modifier,
-                    ),
+                    .then(if (resShort == "4K") Modifier.border(0.75.dp, Pearl.copy(alpha = 0.28f), RoundedCornerShape(12.dp)) else Modifier),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
-                Text(
-                    text = resShort,
-                    color = if (candidate.rejected) Dim else Ink,
-                    fontSize = if (resShort.length <= 2) 15.sp else 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                )
-                if (hdrTag != null) {
-                    Text(
-                        text = hdrTag,
-                        color = Warn,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
+                Text(resShort, color = if (candidate.rejected) Dim else Ink, fontSize = if (resShort.length <= 2) 15.sp else 12.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                if (hdrTag != null) Text(hdrTag, color = Warn, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
             }
-
-            // Center Edition Story
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(
-                    text = headline,
-                    color = if (candidate.rejected) Dim else Ink,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
+                Text(headline, color = if (candidate.rejected) Dim else Ink, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Box(Modifier.size(5.dp).clip(CircleShape).background(deliveryColor))
-                    Text(
-                        text = deliverySignal,
-                        color = deliveryColor,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
-                    if (specsLine.isNotBlank()) {
-                        Text(
-                            text = "· $specsLine",
-                            color = Dim,
-                            fontSize = 11.5.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Text(deliverySignal, color = deliveryColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    if (specsLine.isNotBlank()) Text("· $specsLine", color = Dim, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                Text(
-                    text = candidate.displayTitle,
-                    color = Dim.copy(alpha = 0.70f),
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Text(candidate.displayTitle, color = Dim.copy(alpha = 0.70f), fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (candidate.rejected && candidate.rejectedReason.isNotBlank()) {
                     Text("Filtered: ${candidate.rejectedReason}", color = Warn, fontSize = 11.sp)
                 }
             }
-
-            // Trailing Play/Resolving indicator + More actions toggle
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(if (recommended) Pearl else CardBg),
+                    modifier = Modifier.size(34.dp).clip(CircleShape).background(if (recommended) Pearl else CardBg),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (resolving) {
-                        CircularProgressIndicator(
-                            color = if (recommended) PearlInk else Pearl,
-                            strokeWidth = 1.75.dp,
-                            modifier = Modifier.size(15.dp),
-                        )
+                        CircularProgressIndicator(color = if (recommended) PearlInk else Pearl, strokeWidth = 1.75.dp, modifier = Modifier.size(15.dp))
                     } else {
-                        Icon(
-                            PlayIcon,
-                            "Play",
-                            tint = if (recommended) PearlInk else Pearl,
-                            modifier = Modifier.size(17.dp),
-                        )
+                        Icon(PlayIcon, "Play", tint = if (recommended) PearlInk else Pearl, modifier = Modifier.size(17.dp))
                     }
                 }
-                Box(
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .clickable { showRawActions = !showRawActions }
-                        .padding(horizontal = 4.dp, vertical = 2.dp),
-                ) {
+                Box(modifier = Modifier.clip(PillShape).clickable { showRawActions = !showRawActions }.padding(horizontal = 4.dp, vertical = 2.dp)) {
                     Icon(MoreVertIcon, "More options", tint = Dim, modifier = Modifier.size(16.dp))
                 }
             }
         }
-
         if (showRawActions) {
             HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
             Row(
@@ -777,9 +559,7 @@ internal fun ExternalCandidateRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (onCast != null) {
-                    CompactGlassPill(text = "Cast", icon = CastIcon, enabled = !anyBusy, onClick = onCast)
-                }
+                if (onCast != null) CompactGlassPill("Cast", CastIcon, enabled = !anyBusy, onClick = onCast)
                 CompactGlassPill(
                     text = when {
                         saving -> "Saving…"
@@ -791,17 +571,11 @@ internal fun ExternalCandidateRow(
                     enabled = !anyBusy,
                     onClick = onSaveDefault,
                 )
-                if (onSaveLocal != null) {
-                    CompactGlassPill(text = "Local", enabled = !anyBusy, onClick = onSaveLocal)
-                }
+                if (onSaveLocal != null) CompactGlassPill("Local", enabled = !anyBusy, onClick = onSaveLocal)
             }
         }
     }
 }
-
-// ============================================================================
-// MODULAR PATCH BAY SETTINGS + FAMILY DYNAMIC TRAYS
-// ============================================================================
 
 private sealed interface StreamingTrayState {
     data object PickDebrid : StreamingTrayState
@@ -816,9 +590,109 @@ private sealed interface StreamingTrayState {
 }
 
 @Composable
-fun ExternalStreamingSettingsSection(
-    model: AppModel,
+private fun TrayTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    modifier: Modifier = Modifier.fillMaxWidth(),
+    placeholder: String? = null,
+    supportingText: String? = null,
+    password: Boolean = false,
+    keyboardType: KeyboardType = if (password) KeyboardType.Password else KeyboardType.Text,
+    noAutoCorrect: Boolean = password || keyboardType == KeyboardType.Uri,
 ) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        singleLine = true,
+        label = { Text(label) },
+        placeholder = placeholder?.let { { Text(it) } },
+        supportingText = supportingText?.let { { Text(it) } },
+        visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
+        keyboardOptions = if (noAutoCorrect) {
+            KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = keyboardType)
+        } else {
+            KeyboardOptions(keyboardType = keyboardType)
+        },
+        shape = CardShape,
+        colors = fieldColors(),
+        modifier = modifier,
+    )
+}
+
+@Composable
+private fun <T> ProviderPickerTray(
+    eyebrow: String,
+    title: String,
+    items: List<T>,
+    code: (T) -> String,
+    label: (T) -> String,
+    badgeHint: (T) -> String? = { null },
+    onDismiss: () -> Unit,
+    onSelect: (T) -> Unit,
+) {
+    DynamicInstrumentTray(eyebrow = eyebrow, title = title, onDismiss = onDismiss) {
+        items.chunked(2).forEach { pair ->
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                pair.forEach { entry ->
+                    UnpatchedCartridgeSlot(
+                        code = code(entry),
+                        label = label(entry),
+                        badgeHint = badgeHint(entry),
+                        onClick = { onSelect(entry) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                if (pair.size == 1) Spacer(Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProviderEditTray(
+    eyebrow: String,
+    title: String,
+    monoSubtitle: String,
+    rowTest: ExternalTestResult?,
+    isTesting: Boolean,
+    testBusy: Boolean,
+    busy: Boolean,
+    testLabel: String,
+    onTest: () -> Unit,
+    onRemove: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    DynamicInstrumentTray(eyebrow = eyebrow, title = title, onDismiss = onDismiss) {
+        Text(monoSubtitle, color = Dim, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        rowTest?.let { res ->
+            Text(res.detail, color = if (res.ok) Accent else Danger, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            HeroPrimaryButton(
+                text = if (isTesting) "Testing…" else testLabel,
+                enabled = !testBusy && !busy,
+                shape = PillShape,
+                onClick = onTest,
+                modifier = Modifier.weight(1f),
+            )
+            CompactDangerPill("Remove", enabled = !busy, onClick = onRemove)
+        }
+    }
+}
+
+@Composable
+private fun ConfigStatusBanner(text: String, tint: Color, bgAlpha: Float) {
+    Text(
+        text = text,
+        color = tint,
+        fontSize = 12.5.sp,
+        modifier = Modifier.fillMaxWidth().clip(ControlShape).background(tint.copy(alpha = bgAlpha)).padding(horizontal = 14.dp, vertical = 10.dp),
+    )
+}
+
+@Composable
+fun ExternalStreamingSettingsSection(model: AppModel) {
     val config by model.externalConfig.collectAsState()
     val appSettings by model.settings.collectAsState()
     val busy by model.externalConfigBusy.collectAsState()
@@ -834,9 +708,7 @@ fun ExternalStreamingSettingsSection(
 
     var activeTray by remember { mutableStateOf<StreamingTrayState?>(null) }
     var testingKey by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(testBusy) {
-        if (!testBusy) testingKey = null
-    }
+    LaunchedEffect(testBusy) { if (!testBusy) testingKey = null }
 
     fun runTest(targetKey: String, kind: String, id: String? = null, cfg: JSONObject? = null) {
         testingKey = targetKey
@@ -844,65 +716,33 @@ fun ExternalStreamingSettingsSection(
     }
 
     fun saveDebridList(updated: List<ExternalDebridConfig>, addedNewKey: Pair<Int, String>? = null, msg: String) {
-        val arr = JSONArray()
-        updated.forEachIndexed { idx, item ->
-            val overrideKey = if (addedNewKey?.first == idx) addedNewKey.second else null
-            arr.put(item.toPatchJson(apiKey = overrideKey))
-        }
+        val arr = buildPatchArray(updated, addedNewKey) { item, key -> item.toPatchJson(apiKey = key) }
         model.updateExternalConfig(JSONObject().put("debrid", arr), successMessage = msg)
     }
 
     fun saveIndexerList(updated: List<ExternalIndexerConfig>, addedNewKey: Pair<Int, String>? = null, msg: String) {
-        val arr = JSONArray()
-        updated.forEachIndexed { idx, item ->
-            val overrideKey = if (addedNewKey?.first == idx) addedNewKey.second else null
-            arr.put(item.toPatchJson(apiKey = overrideKey))
-        }
+        val arr = buildPatchArray(updated, addedNewKey) { item, key -> item.toPatchJson(apiKey = key) }
         model.updateExternalConfig(JSONObject().put("indexers", arr), successMessage = msg)
     }
 
     fun saveUsenetServers(updated: List<ExternalUsenetServerConfig>, addedPass: Pair<Int, String>? = null, msg: String) {
-        val arr = JSONArray()
-        updated.forEachIndexed { idx, srv ->
-            val overridePass = if (addedPass?.first == idx) addedPass.second else null
-            arr.put(srv.toPatchJson(password = overridePass))
-        }
-        val usenetPatch = JSONObject()
-            .put("servers", arr)
-            .put("bridge", current.usenet.bridge.toPatchJson())
+        val arr = buildPatchArray(updated, addedPass) { srv, pass -> srv.toPatchJson(password = pass) }
+        val usenetPatch = JSONObject().put("servers", arr).put("bridge", current.usenet.bridge.toPatchJson())
         model.updateExternalConfig(JSONObject().put("usenet", usenetPatch), successMessage = msg)
     }
 
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(28.dp),
-    ) {
-        configError?.let {
-            Text(
-                text = it,
-                color = Danger,
-                fontSize = 12.5.sp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(ControlShape)
-                    .background(Danger.copy(alpha = 0.14f))
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-            )
+    fun enableNyaaOneTap() {
+        val hasNyaa = current.indexers.any { it.type.equals(IndexerProviderType.Nyaa.id, ignoreCase = true) }
+        if (!hasNyaa) {
+            val nextItem = ExternalIndexerConfig(type = IndexerProviderType.Nyaa.id, name = "Nyaa", enabled = true, priority = current.indexers.size)
+            saveIndexerList(current.indexers + nextItem, msg = "Enabled Nyaa indexer.")
         }
-        configMessage?.let {
-            Text(
-                text = it,
-                color = Accent,
-                fontSize = 12.5.sp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(ControlShape)
-                    .background(Accent.copy(alpha = 0.12f))
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-            )
-        }
+    }
 
-        // --- 01 · DEBRID (Calm 1-Card Prompt when empty -> Illuminated Rack Modules + Header Add when populated) ---
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(28.dp)) {
+        configError?.let { ConfigStatusBanner(it, Danger, 0.14f) }
+        configMessage?.let { ConfigStatusBanner(it, Accent, 0.12f) }
+
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             EngravedSectionHeader(
                 index = "01",
@@ -910,37 +750,15 @@ fun ExternalStreamingSettingsSection(
                 statusText = if (current.debrid.isNotEmpty()) "${current.debrid.size} ACTIVE" else null,
                 statusColor = Accent,
                 trailing = if (current.debrid.isNotEmpty()) {
-                    {
-                        CompactAddHeaderPill(label = "+ Add") {
-                            activeTray = StreamingTrayState.PickDebrid
-                        }
-                    }
-                } else {
-                    null
-                },
+                    { CompactAddHeaderPill("+ Add") { activeTray = StreamingTrayState.PickDebrid } }
+                } else null,
             )
 
             if (current.debrid.isEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .cardSurface(CardShape)
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
+                Column(modifier = Modifier.fillMaxWidth().cardSurface(CardShape).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = "Connect a Debrid Service",
-                            color = Ink,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = "Instant 4K cached streams via Real-Debrid, TorBox, AllDebrid, and more.",
-                            color = Dim,
-                            fontSize = 12.5.sp,
-                            lineHeight = 17.5.sp,
-                        )
+                        Text("Connect a Debrid Service", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Instant 4K cached streams via Real-Debrid, TorBox, AllDebrid, and more.", color = Dim, fontSize = 12.5.sp, lineHeight = 17.5.sp)
                     }
                     HeroPrimaryButton(
                         text = "Connect Service",
@@ -976,7 +794,6 @@ fun ExternalStreamingSettingsSection(
             }
         }
 
-        // --- 02 · INDEXERS (Clean P2P Row + Active Modules + Single Add Action) ---
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             EngravedSectionHeader(
                 index = "02",
@@ -984,22 +801,12 @@ fun ExternalStreamingSettingsSection(
                 statusText = if (current.indexers.isNotEmpty()) "${current.indexers.size} + P2P" else "P2P",
                 statusColor = Accent,
                 trailing = if (current.indexers.isNotEmpty()) {
-                    {
-                        CompactAddHeaderPill(label = "+ Add") {
-                            activeTray = StreamingTrayState.PickIndexer
-                        }
-                    }
-                } else {
-                    null
-                },
+                    { CompactAddHeaderPill("+ Add") { activeTray = StreamingTrayState.PickIndexer } }
+                } else null,
             )
 
-            val effectiveShareMagnet = if (privateRouting) false else current.shareMagnetIndex
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .cardSurface(CardShape)
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                modifier = Modifier.fillMaxWidth().cardSurface(CardShape).padding(horizontal = 16.dp, vertical = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -1013,7 +820,7 @@ fun ExternalStreamingSettingsSection(
                     )
                 }
                 HardwareSwitch(
-                    checked = effectiveShareMagnet,
+                    checked = if (privateRouting) false else current.shareMagnetIndex,
                     enabled = !busy && !privateRouting,
                     onCheckedChange = { next ->
                         model.updateExternalConfig(
@@ -1025,10 +832,7 @@ fun ExternalStreamingSettingsSection(
             }
 
             if (current.indexers.isEmpty()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier
                             .weight(1f)
@@ -1046,19 +850,7 @@ fun ExternalStreamingSettingsSection(
                         modifier = Modifier
                             .heightIn(min = 44.dp)
                             .cardSurface(PillShape)
-                            .tactilePress(enabled = !busy) {
-                                val hasNyaa = current.indexers.any { it.type.equals(IndexerProviderType.Nyaa.id, ignoreCase = true) }
-                                if (!hasNyaa) {
-                                    val nextItem = ExternalIndexerConfig(
-                                        type = IndexerProviderType.Nyaa.id,
-                                        name = "Nyaa",
-                                        enabled = true,
-                                        priority = current.indexers.size,
-                                        url = "",
-                                    )
-                                    saveIndexerList(current.indexers + nextItem, msg = "Enabled Nyaa indexer.")
-                                }
-                            }
+                            .tactilePress(enabled = !busy) { enableNyaaOneTap() }
                             .padding(horizontal = 12.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1075,10 +867,7 @@ fun ExternalStreamingSettingsSection(
                         val hostLine = extractHostLabel(indexer.url).ifBlank {
                             if (indexer.type.equals(IndexerProviderType.Nyaa.id, ignoreCase = true)) "nyaa.si" else IndexerProviderType.labelFor(indexer.type)
                         }
-                        val detail = listOfNotNull(
-                            hostLine.takeIf { it.isNotBlank() },
-                            if (indexer.hasApiKey) "KEY" else null,
-                        ).joinToString(" · ")
+                        val detail = listOfNotNull(hostLine.takeIf { it.isNotBlank() }, if (indexer.hasApiKey) "KEY" else null).joinToString(" · ")
                         ActiveRackModule(
                             index = idx,
                             code = indexerMonogram(indexer.type),
@@ -1096,79 +885,48 @@ fun ExternalStreamingSettingsSection(
             }
         }
 
-        // --- 03 · ENGINES & HANDOFF (Control Center 2-Up Hardware Tiles + Home Relay Strip) ---
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val btReady = caps.torrent.available || caps.torrentAvailable
             EngravedSectionHeader(
                 index = "03",
                 title = "Engines & Handoff",
-                statusText = if (caps.torrent.available || caps.torrentAvailable) "READY" else "STANDBY",
-                statusColor = if (caps.torrent.available || caps.torrentAvailable) Accent else Dim,
+                statusText = if (btReady) "READY" else "STANDBY",
+                statusColor = if (btReady) Accent else Dim,
             )
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                // BitTorrent Hardware Tile (with direct master toggle!)
-                val btReady = caps.torrent.available || caps.torrentAvailable
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .cardSurface(CardShape)
-                        .tactilePress { activeTray = StreamingTrayState.BitTorrent }
-                        .padding(14.dp),
+                    modifier = Modifier.weight(1f).cardSurface(CardShape).tactilePress { activeTray = StreamingTrayState.BitTorrent }.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         ProviderMonogramBadge(code = "BT", tint = if (btReady) Accent else Dim, size = 32.dp)
                         HardwareSwitch(
                             checked = current.torrent.enabled,
                             enabled = !busy,
                             activeTrackColor = Accent,
                             onCheckedChange = { next ->
-                                val patch = JSONObject().put("torrent", current.torrent.copy(enabled = next).toPatchJson())
-                                model.updateExternalConfig(patch, successMessage = if (next) "BitTorrent enabled." else "BitTorrent paused.")
+                                model.updateExternalConfig(
+                                    JSONObject().put("torrent", current.torrent.copy(enabled = next).toPatchJson()),
+                                    successMessage = if (next) "BitTorrent enabled." else "BitTorrent paused.",
+                                )
                             },
                         )
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("BitTorrent", color = Ink, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            text = "${caps.torrent.activeTorrents} active · ${current.torrent.cacheMaxMb}M",
-                            color = if (btReady) Accent else Dim,
-                            fontSize = 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            style = TabularNumStyle,
-                        )
+                        Text("${caps.torrent.activeTorrents} active · ${current.torrent.cacheMaxMb}M", color = if (btReady) Accent else Dim, fontSize = 11.5.sp, fontFamily = FontFamily.Monospace, style = TabularNumStyle)
                         Text("Tap to tune ›", color = Dim, fontSize = 11.sp)
                     }
                 }
 
-                // Usenet Hardware Tile
                 Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .cardSurface(CardShape)
-                        .tactilePress { activeTray = StreamingTrayState.Usenet }
-                        .padding(14.dp),
+                    modifier = Modifier.weight(1f).cardSurface(CardShape).tactilePress { activeTray = StreamingTrayState.Usenet }.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                         ProviderMonogramBadge(code = "NZB", tint = if (caps.usenetReady) BrandHover else Dim, size = 32.dp)
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(if (caps.usenetReady) Accent else Line),
-                        )
+                        Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(if (caps.usenetReady) Accent else Line))
                     }
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("Usenet", color = Ink, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
@@ -1188,22 +946,12 @@ fun ExternalStreamingSettingsSection(
                 }
             }
 
-            // Full-width Home Relay Handoff bar
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .cardSurface(CardShape)
-                    .tactilePress { activeTray = StreamingTrayState.HomeRelay }
-                    .padding(horizontal = 14.dp, vertical = 13.dp),
+                modifier = Modifier.fillMaxWidth().cardSurface(CardShape).tactilePress { activeTray = StreamingTrayState.HomeRelay }.padding(horizontal = 14.dp, vertical = 13.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(if (caps.homeRelayConfigured) Accent else Line),
-                )
+                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(if (caps.homeRelayConfigured) Accent else Line))
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Text("Home Relay Handoff", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Text(
@@ -1222,7 +970,6 @@ fun ExternalStreamingSettingsSection(
             }
         }
 
-        // --- 04 · PLAYBACK RANKING ---
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             EngravedSectionHeader(
                 index = "04",
@@ -1236,135 +983,65 @@ fun ExternalStreamingSettingsSection(
                 selectedIndex = resIndex,
                 onSelect = { idx ->
                     val chosen = EXTERNAL_MAX_RESOLUTIONS[idx]
-                    val updatedRanking = current.ranking.copy(maxResolution = chosen).toPatchJson()
-                    model.updateExternalConfig(JSONObject().put("ranking", updatedRanking), successMessage = "Max resolution set to $chosen.")
+                    model.updateExternalConfig(JSONObject().put("ranking", current.ranking.copy(maxResolution = chosen).toPatchJson()), successMessage = "Max resolution set to $chosen.")
                 },
                 subtle = true,
             )
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .cardSurface(CardShape)
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-            ) {
-                HardwareToggleLine(
-                    title = "Prefer instant cached releases",
-                    checked = current.ranking.preferCached,
-                    enabled = !busy,
-                    onToggle = { next ->
-                        model.updateExternalConfig(JSONObject().put("ranking", current.ranking.copy(preferCached = next).toPatchJson()), null)
-                    },
-                )
+            Column(modifier = Modifier.fillMaxWidth().cardSurface(CardShape).padding(horizontal = 16.dp, vertical = 4.dp)) {
+                HardwareToggleLine("Prefer instant cached releases", current.ranking.preferCached, !busy) {
+                    model.updateExternalConfig(JSONObject().put("ranking", current.ranking.copy(preferCached = it).toPatchJson()), null)
+                }
                 HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
-                HardwareToggleLine(
-                    title = "Prefer HDR / Dolby Vision",
-                    checked = current.ranking.preferHdr,
-                    enabled = !busy,
-                    onToggle = { next ->
-                        model.updateExternalConfig(JSONObject().put("ranking", current.ranking.copy(preferHdr = next).toPatchJson()), null)
-                    },
-                )
+                HardwareToggleLine("Prefer HDR / Dolby Vision", current.ranking.preferHdr, !busy) {
+                    model.updateExternalConfig(JSONObject().put("ranking", current.ranking.copy(preferHdr = it).toPatchJson()), null)
+                }
                 HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
-                HardwareToggleLine(
-                    title = "Exclude CAM / TS releases",
-                    checked = current.ranking.excludeCam,
-                    enabled = !busy,
-                    onToggle = { next ->
-                        model.updateExternalConfig(JSONObject().put("ranking", current.ranking.copy(excludeCam = next).toPatchJson()), null)
-                    },
-                )
+                HardwareToggleLine("Exclude CAM / TS releases", current.ranking.excludeCam, !busy) {
+                    model.updateExternalConfig(JSONObject().put("ranking", current.ranking.copy(excludeCam = it).toPatchJson()), null)
+                }
                 if (privateRouting || current.allowExternalOverClearnet) {
                     HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
-                    HardwareToggleLine(
-                        title = "Allow external providers on Private Routing",
-                        checked = current.allowExternalOverClearnet,
-                        enabled = !busy,
-                        onToggle = { next ->
-                            model.updateExternalConfig(JSONObject().put("allowExternalOverClearnet", next), null)
-                        },
-                    )
+                    HardwareToggleLine("Allow external providers on Private Routing", current.allowExternalOverClearnet, !busy) {
+                        model.updateExternalConfig(JSONObject().put("allowExternalOverClearnet", it), null)
+                    }
                 }
             }
         }
     }
 
-    // ========================================================================
-    // FAMILY-STYLE DYNAMIC INSTRUMENT TRAYS (1-tap Clipboard Paste + Live Test)
-    // ========================================================================
     when (val tray = activeTray) {
-        StreamingTrayState.PickDebrid -> {
-            DynamicInstrumentTray(
-                eyebrow = "DEBRID RESOLVER",
-                title = "Choose a Service",
-                onDismiss = { activeTray = null },
-            ) {
-                DebridProviderType.entries.chunked(2).forEach { pair ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        pair.forEach { pt ->
-                            UnpatchedCartridgeSlot(
-                                code = debridMonogram(pt.id),
-                                label = pt.label,
-                                onClick = { activeTray = StreamingTrayState.AddDebrid(pt.id) },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        if (pair.size == 1) Spacer(Modifier.weight(1f))
-                    }
-                }
-            }
-        }
+        StreamingTrayState.PickDebrid -> ProviderPickerTray(
+            eyebrow = "DEBRID RESOLVER",
+            title = "Choose a Service",
+            items = DebridProviderType.entries,
+            code = { debridMonogram(it.id) },
+            label = { it.label },
+            onDismiss = { activeTray = null },
+            onSelect = { activeTray = StreamingTrayState.AddDebrid(it.id) },
+        )
 
-        StreamingTrayState.PickIndexer -> {
-            DynamicInstrumentTray(
-                eyebrow = "SIGNAL SOURCE",
-                title = "Add an Indexer",
-                onDismiss = { activeTray = null },
-            ) {
-                IndexerProviderType.entries.chunked(2).forEach { pair ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        pair.forEach { itype ->
-                            val isNyaa = itype == IndexerProviderType.Nyaa
-                            UnpatchedCartridgeSlot(
-                                code = indexerMonogram(itype.id),
-                                label = itype.label,
-                                badgeHint = if (isNyaa) "1-TAP" else null,
-                                onClick = {
-                                    if (isNyaa) {
-                                        if (!busy) {
-                                            val hasNyaa = current.indexers.any { it.type.equals(IndexerProviderType.Nyaa.id, ignoreCase = true) }
-                                            if (!hasNyaa) {
-                                                val nextItem = ExternalIndexerConfig(
-                                                    type = IndexerProviderType.Nyaa.id,
-                                                    name = "Nyaa",
-                                                    enabled = true,
-                                                    priority = current.indexers.size,
-                                                    url = "",
-                                                )
-                                                saveIndexerList(current.indexers + nextItem, msg = "Enabled Nyaa indexer.")
-                                            }
-                                            activeTray = null
-                                        }
-                                    } else {
-                                        activeTray = StreamingTrayState.AddIndexer(itype.id)
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                        }
-                        if (pair.size == 1) Spacer(Modifier.weight(1f))
+        StreamingTrayState.PickIndexer -> ProviderPickerTray(
+            eyebrow = "SIGNAL SOURCE",
+            title = "Add an Indexer",
+            items = IndexerProviderType.entries,
+            code = { indexerMonogram(it.id) },
+            label = { it.label },
+            badgeHint = { if (it == IndexerProviderType.Nyaa) "1-TAP" else null },
+            onDismiss = { activeTray = null },
+            onSelect = { itype ->
+                if (itype == IndexerProviderType.Nyaa) {
+                    if (!busy) {
+                        enableNyaaOneTap()
+                        activeTray = null
                     }
+                } else {
+                    activeTray = StreamingTrayState.AddIndexer(itype.id)
                 }
-            }
-        }
+            },
+        )
 
         is StreamingTrayState.AddDebrid -> {
-            var selectedType by remember(tray) { mutableStateOf(tray.type) }
+            val selectedType = tray.type
             var keyDraft by remember(tray) { mutableStateOf("") }
             var nameDraft by remember(tray) { mutableStateOf("") }
             var baseUrlDraft by remember(tray) { mutableStateOf("") }
@@ -1372,70 +1049,28 @@ fun ExternalStreamingSettingsSection(
             val formTest = testResult?.takeIf { it.first == debridTestKey }?.second
             val isTesting = testBusy && testingKey == debridTestKey
 
-            DynamicInstrumentTray(
-                eyebrow = "DEBRID RESOLVER",
-                title = "Patch ${DebridProviderType.labelFor(selectedType)}",
-                onDismiss = { activeTray = null },
-            ) {
-                OutlinedTextField(
-                    value = keyDraft,
-                    onValueChange = { keyDraft = it },
-                    singleLine = true,
-                    label = { Text("API Key / Token") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
-                    shape = CardShape,
-                    colors = fieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CompactGlassPill(
-                        text = "Paste key",
-                        onClick = {
-                            clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let { keyDraft = it }
-                        },
-                    )
+            DynamicInstrumentTray("DEBRID RESOLVER", "Patch ${DebridProviderType.labelFor(selectedType)}", onDismiss = { activeTray = null }) {
+                TrayTextField(keyDraft, { keyDraft = it }, "API Key / Token", password = true)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CompactGlassPill("Paste key") {
+                        clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let { keyDraft = it }
+                    }
                     CompactGlassPill(
                         text = if (isTesting) "Testing…" else "Test key",
                         busy = isTesting,
                         enabled = !testBusy && keyDraft.isNotBlank(),
-                        onClick = {
-                            val cfg = JSONObject().put("type", selectedType).put("apiKey", keyDraft.trim()).apply {
-                                if (baseUrlDraft.isNotBlank()) put("baseUrl", baseUrlDraft.trim())
-                            }
-                            runTest(debridTestKey, "debrid", cfg = cfg)
-                        },
-                    )
+                    ) {
+                        val cfg = JSONObject().put("type", selectedType).put("apiKey", keyDraft.trim()).apply {
+                            if (baseUrlDraft.isNotBlank()) put("baseUrl", baseUrlDraft.trim())
+                        }
+                        runTest(debridTestKey, "debrid", cfg = cfg)
+                    }
                 }
-                OutlinedTextField(
-                    value = nameDraft,
-                    onValueChange = { nameDraft = it },
-                    singleLine = true,
-                    label = { Text("Label (optional)") },
-                    placeholder = { Text(DebridProviderType.labelFor(selectedType)) },
-                    shape = CardShape,
-                    colors = fieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                TrayTextField(nameDraft, { nameDraft = it }, "Label (optional)", placeholder = DebridProviderType.labelFor(selectedType))
                 if (selectedType == DebridProviderType.Torrin.id) {
-                    OutlinedTextField(
-                        value = baseUrlDraft,
-                        onValueChange = { baseUrlDraft = it },
-                        singleLine = true,
-                        label = { Text("Base URL (optional)") },
-                        placeholder = { Text("https://torrin.example.com") },
-                        shape = CardShape,
-                        colors = fieldColors(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    TrayTextField(baseUrlDraft, { baseUrlDraft = it }, "Base URL (optional)", placeholder = "https://torrin.example.com")
                 }
-                formTest?.let { res ->
-                    Text(res.detail, color = if (res.ok) Accent else Danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                }
+                formTest?.let { Text(it.detail, color = if (it.ok) Accent else Danger, fontSize = 12.sp, fontWeight = FontWeight.Medium) }
                 HeroPrimaryButton(
                     text = if (busy) "Saving…" else "Save ${DebridProviderType.labelFor(selectedType)}",
                     enabled = !busy && keyDraft.isNotBlank(),
@@ -1460,43 +1095,25 @@ fun ExternalStreamingSettingsSection(
         is StreamingTrayState.EditDebrid -> {
             val item = tray.item
             val targetKey = "debrid:${item.id.ifBlank { tray.index.toString() }}"
-            val rowTest = testResult?.takeIf { it.first == targetKey }?.second
-            val isTesting = testBusy && testingKey == targetKey
-            DynamicInstrumentTray(
+            ProviderEditTray(
                 eyebrow = DebridProviderType.labelFor(item.type),
                 title = item.displayName,
+                monoSubtitle = item.apiKeyPreview.ifBlank { if (item.hasApiKey) "API Key saved" else "No key" },
+                rowTest = testResult?.takeIf { it.first == targetKey }?.second,
+                isTesting = testBusy && testingKey == targetKey,
+                testBusy = testBusy,
+                busy = busy,
+                testLabel = "Test Connection",
+                onTest = { runTest(targetKey, "debrid", id = item.id.ifBlank { null }) },
+                onRemove = {
+                    val next = current.debrid.filterIndexed { i, existing ->
+                        if (item.id.isNotBlank()) existing.id != item.id else i != tray.index
+                    }
+                    saveDebridList(next, msg = "Removed ${item.displayName}.")
+                    activeTray = null
+                },
                 onDismiss = { activeTray = null },
-            ) {
-                Text(
-                    text = item.apiKeyPreview.ifBlank { if (item.hasApiKey) "API Key saved" else "No key" },
-                    color = Dim,
-                    fontSize = 13.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
-                rowTest?.let { res ->
-                    Text(res.detail, color = if (res.ok) Accent else Danger, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    HeroPrimaryButton(
-                        text = if (isTesting) "Testing…" else "Test Connection",
-                        enabled = !testBusy && !busy,
-                        shape = PillShape,
-                        onClick = { runTest(targetKey, "debrid", id = item.id.ifBlank { null }) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    CompactDangerPill(
-                        text = "Remove",
-                        enabled = !busy,
-                        onClick = {
-                            val next = current.debrid.filterIndexed { i, existing ->
-                                if (item.id.isNotBlank()) existing.id != item.id else i != tray.index
-                            }
-                            saveDebridList(next, msg = "Removed ${item.displayName}.")
-                            activeTray = null
-                        },
-                    )
-                }
-            }
+            )
         }
 
         is StreamingTrayState.AddIndexer -> {
@@ -1510,72 +1127,30 @@ fun ExternalStreamingSettingsSection(
             val isTesting = testBusy && testingKey == indexerTestKey
             val canSave = !needsUrl || urlDraft.isNotBlank()
 
-            DynamicInstrumentTray(
-                eyebrow = "SIGNAL INDEXER",
-                title = "Patch ${typeObj.label}",
-                onDismiss = { activeTray = null },
-            ) {
-                OutlinedTextField(
-                    value = urlDraft,
-                    onValueChange = { urlDraft = it },
-                    singleLine = true,
-                    label = { Text(if (needsUrl) "Endpoint / Manifest URL" else "URL (optional, defaults to nyaa.si)") },
-                    placeholder = { Text(typeObj.urlPlaceholder) },
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Uri),
-                    shape = CardShape,
-                    colors = fieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
+            DynamicInstrumentTray("SIGNAL INDEXER", "Patch ${typeObj.label}", onDismiss = { activeTray = null }) {
+                TrayTextField(
+                    urlDraft, { urlDraft = it },
+                    label = if (needsUrl) "Endpoint / Manifest URL" else "URL (optional, defaults to nyaa.si)",
+                    placeholder = typeObj.urlPlaceholder,
+                    keyboardType = KeyboardType.Uri,
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    CompactGlassPill(
-                        text = "Paste URL",
-                        onClick = {
-                            clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let { urlDraft = it }
-                        },
-                    )
-                    CompactGlassPill(
-                        text = if (isTesting) "Testing…" else "Test URL",
-                        busy = isTesting,
-                        enabled = !testBusy && canSave,
-                        onClick = {
-                            val cfg = JSONObject()
-                                .put("type", typeObj.id)
-                                .put("url", urlDraft.trim().ifBlank { if (!needsUrl) "https://nyaa.si" else "" })
-                                .apply { if (keyDraft.isNotBlank()) put("apiKey", keyDraft.trim()) }
-                            runTest(indexerTestKey, "indexer", cfg = cfg)
-                        },
-                    )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CompactGlassPill("Paste URL") {
+                        clipboard.getText()?.text?.trim()?.takeIf { it.isNotEmpty() }?.let { urlDraft = it }
+                    }
+                    CompactGlassPill(if (isTesting) "Testing…" else "Test URL", busy = isTesting, enabled = !testBusy && canSave) {
+                        val cfg = JSONObject()
+                            .put("type", typeObj.id)
+                            .put("url", urlDraft.trim().ifBlank { if (!needsUrl) "https://nyaa.si" else "" })
+                            .apply { if (keyDraft.isNotBlank()) put("apiKey", keyDraft.trim()) }
+                        runTest(indexerTestKey, "indexer", cfg = cfg)
+                    }
                 }
-                OutlinedTextField(
-                    value = nameDraft,
-                    onValueChange = { nameDraft = it },
-                    singleLine = true,
-                    label = { Text("Name (optional)") },
-                    placeholder = { Text(typeObj.label) },
-                    shape = CardShape,
-                    colors = fieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                TrayTextField(nameDraft, { nameDraft = it }, "Name (optional)", placeholder = typeObj.label)
                 if (typeObj == IndexerProviderType.Torznab || typeObj == IndexerProviderType.Newznab || typeObj == IndexerProviderType.Zilean) {
-                    OutlinedTextField(
-                        value = keyDraft,
-                        onValueChange = { keyDraft = it },
-                        singleLine = true,
-                        label = { Text("API Key (optional)") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
-                        shape = CardShape,
-                        colors = fieldColors(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    TrayTextField(keyDraft, { keyDraft = it }, "API Key (optional)", password = true)
                 }
-                formTest?.let { res ->
-                    Text(res.detail, color = if (res.ok) Accent else Danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                }
+                formTest?.let { Text(it.detail, color = if (it.ok) Accent else Danger, fontSize = 12.sp, fontWeight = FontWeight.Medium) }
                 HeroPrimaryButton(
                     text = if (busy) "Saving…" else "Save ${typeObj.label}",
                     enabled = !busy && canSave,
@@ -1604,45 +1179,25 @@ fun ExternalStreamingSettingsSection(
         is StreamingTrayState.EditIndexer -> {
             val item = tray.item
             val targetKey = "indexer:${item.id.ifBlank { tray.index.toString() }}"
-            val rowTest = testResult?.takeIf { it.first == targetKey }?.second
-            val isTesting = testBusy && testingKey == targetKey
-            DynamicInstrumentTray(
+            ProviderEditTray(
                 eyebrow = IndexerProviderType.labelFor(item.type),
                 title = item.displayName,
+                monoSubtitle = item.url.ifBlank { "https://nyaa.si (default)" },
+                rowTest = testResult?.takeIf { it.first == targetKey }?.second,
+                isTesting = testBusy && testingKey == targetKey,
+                testBusy = testBusy,
+                busy = busy,
+                testLabel = "Test Indexer",
+                onTest = { runTest(targetKey, "indexer", id = item.id.ifBlank { null }) },
+                onRemove = {
+                    val next = current.indexers.filterIndexed { i, existing ->
+                        if (item.id.isNotBlank()) existing.id != item.id else i != tray.index
+                    }
+                    saveIndexerList(next, msg = "Removed ${item.displayName}.")
+                    activeTray = null
+                },
                 onDismiss = { activeTray = null },
-            ) {
-                Text(
-                    text = item.url.ifBlank { "https://nyaa.si (default)" },
-                    color = Dim,
-                    fontSize = 12.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                rowTest?.let { res ->
-                    Text(res.detail, color = if (res.ok) Accent else Danger, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    HeroPrimaryButton(
-                        text = if (isTesting) "Testing…" else "Test Indexer",
-                        enabled = !testBusy && !busy,
-                        shape = PillShape,
-                        onClick = { runTest(targetKey, "indexer", id = item.id.ifBlank { null }) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    CompactDangerPill(
-                        text = "Remove",
-                        enabled = !busy,
-                        onClick = {
-                            val next = current.indexers.filterIndexed { i, existing ->
-                                if (item.id.isNotBlank()) existing.id != item.id else i != tray.index
-                            }
-                            saveIndexerList(next, msg = "Removed ${item.displayName}.")
-                            activeTray = null
-                        },
-                    )
-                }
-            }
+            )
         }
 
         StreamingTrayState.BitTorrent -> {
@@ -1654,53 +1209,20 @@ fun ExternalStreamingSettingsSection(
             var engineUrl by remember(current.torrent) { mutableStateOf(current.torrent.engineUrl) }
             val btTest = testResult?.takeIf { it.first == "torrent" }?.second
 
-            DynamicInstrumentTray(
-                eyebrow = "ENGINE TUNER",
-                title = "Embedded BitTorrent",
-                onDismiss = { activeTray = null },
-            ) {
+            DynamicInstrumentTray("ENGINE TUNER", "Embedded BitTorrent", onDismiss = { activeTray = null }) {
                 HardwareToggleLine("Enable embedded engine", enabled, !busy) { enabled = it }
                 HardwareToggleLine(
                     title = if (privateRouting) "BitTorrent DHT (Paused by 2-Hop)" else "Enable BitTorrent DHT",
                     checked = if (privateRouting) false else dht,
                     enabled = !busy && !privateRouting,
-                    onToggle = { dht = it },
-                )
+                ) { dht = it }
                 HardwareToggleLine("Seed cached pieces", seeding, !busy) { seeding = it }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(
-                        value = cacheMb,
-                        onValueChange = { cacheMb = it.filter(Char::isDigit) },
-                        singleLine = true,
-                        label = { Text("Cache (MB)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        shape = CardShape,
-                        colors = fieldColors(),
-                        modifier = Modifier.weight(1f),
-                    )
-                    OutlinedTextField(
-                        value = maxConn,
-                        onValueChange = { maxConn = it.filter(Char::isDigit) },
-                        singleLine = true,
-                        label = { Text("Max Peers") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        shape = CardShape,
-                        colors = fieldColors(),
-                        modifier = Modifier.weight(1f),
-                    )
+                    TrayTextField(cacheMb, { cacheMb = it.filter(Char::isDigit) }, "Cache (MB)", Modifier.weight(1f), keyboardType = KeyboardType.Number)
+                    TrayTextField(maxConn, { maxConn = it.filter(Char::isDigit) }, "Max Peers", Modifier.weight(1f), keyboardType = KeyboardType.Number)
                 }
-                OutlinedTextField(
-                    value = engineUrl,
-                    onValueChange = { engineUrl = it },
-                    singleLine = true,
-                    label = { Text("External Engine URL (optional)") },
-                    shape = CardShape,
-                    colors = fieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                btTest?.let { res ->
-                    Text(res.detail, color = if (res.ok) Accent else Danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                }
+                TrayTextField(engineUrl, { engineUrl = it }, "External Engine URL (optional)")
+                btTest?.let { Text(it.detail, color = if (it.ok) Accent else Danger, fontSize = 12.sp, fontWeight = FontWeight.Medium) }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     HeroPrimaryButton(
                         text = if (busy) "Saving…" else "Save BitTorrent",
@@ -1724,16 +1246,15 @@ fun ExternalStreamingSettingsSection(
                         text = if (testBusy && testingKey == "torrent") "Testing…" else "Test",
                         busy = testBusy && testingKey == "torrent",
                         enabled = !testBusy,
-                        onClick = {
-                            runTest("torrent", "torrent", cfg = JSONObject().put("enabled", enabled).put("engineUrl", engineUrl.trim()))
-                        },
-                    )
+                    ) {
+                        runTest("torrent", "torrent", cfg = JSONObject().put("enabled", enabled).put("engineUrl", engineUrl.trim()))
+                    }
                 }
             }
         }
 
         StreamingTrayState.Usenet -> {
-            var modeTab by remember { mutableStateOf(0) } // 0 = NNTP, 1 = Bridge
+            var modeTab by remember { mutableStateOf(0) }
             var host by remember { mutableStateOf("") }
             var port by remember { mutableStateOf("563") }
             var user by remember { mutableStateOf("") }
@@ -1744,24 +1265,12 @@ fun ExternalStreamingSettingsSection(
             var bridgeUrl by remember(current.usenet.bridge) { mutableStateOf(current.usenet.bridge.url) }
             var bridgeKey by remember { mutableStateOf("") }
 
-            DynamicInstrumentTray(
-                eyebrow = "USENET ENGINE",
-                title = "NNTP & HTTP Bridge",
-                onDismiss = { activeTray = null },
-            ) {
-                GlidingSegmentedRail(
-                    labels = listOf("NNTP (${current.usenet.servers.size})", "HTTP Bridge"),
-                    selectedIndex = modeTab,
-                    onSelect = { modeTab = it },
-                )
+            DynamicInstrumentTray("USENET ENGINE", "NNTP & HTTP Bridge", onDismiss = { activeTray = null }) {
+                GlidingSegmentedRail(listOf("NNTP (${current.usenet.servers.size})", "HTTP Bridge"), modeTab, onSelect = { modeTab = it })
                 if (modeTab == 0) {
                     current.usenet.servers.forEachIndexed { idx, srv ->
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(ControlShape)
-                                .background(CardBg)
-                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            modifier = Modifier.fillMaxWidth().clip(ControlShape).background(CardBg).padding(horizontal = 12.dp, vertical = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Column(Modifier.weight(1f)) {
@@ -1773,12 +1282,12 @@ fun ExternalStreamingSettingsSection(
                             }
                         }
                     }
-                    OutlinedTextField(value = host, onValueChange = { host = it }, singleLine = true, label = { Text("NNTP Host") }, shape = CardShape, colors = fieldColors(), modifier = Modifier.fillMaxWidth())
+                    TrayTextField(host, { host = it }, "NNTP Host")
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(value = port, onValueChange = { port = it.filter(Char::isDigit) }, singleLine = true, label = { Text("Port") }, shape = CardShape, colors = fieldColors(), modifier = Modifier.weight(1f))
-                        OutlinedTextField(value = user, onValueChange = { user = it }, singleLine = true, label = { Text("Username") }, shape = CardShape, colors = fieldColors(), modifier = Modifier.weight(1f))
+                        TrayTextField(port, { port = it.filter(Char::isDigit) }, "Port", Modifier.weight(1f))
+                        TrayTextField(user, { user = it }, "Username", Modifier.weight(1f))
                     }
-                    OutlinedTextField(value = pass, onValueChange = { pass = it }, singleLine = true, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), shape = CardShape, colors = fieldColors(), modifier = Modifier.fillMaxWidth())
+                    TrayTextField(pass, { pass = it }, "Password", password = true)
                     HardwareToggleLine("Use TLS / SSL", tls, !busy) {
                         tls = it
                         if (port == "563" && !it) port = "119" else if (port == "119" && it) port = "563"
@@ -1806,21 +1315,15 @@ fun ExternalStreamingSettingsSection(
                 } else {
                     HardwareToggleLine("Enable HTTP Usenet bridge", bridgeEnabled, !busy) { bridgeEnabled = it }
                     GlidingSegmentedRail(
-                        labels = USENET_BRIDGE_TYPES.map { it.uppercase(Locale.ROOT) },
-                        selectedIndex = USENET_BRIDGE_TYPES.indexOf(bridgeType).coerceAtLeast(0),
+                        USENET_BRIDGE_TYPES.map { it.uppercase(Locale.ROOT) },
+                        USENET_BRIDGE_TYPES.indexOf(bridgeType).coerceAtLeast(0),
                         onSelect = { bridgeType = USENET_BRIDGE_TYPES[it] },
                     )
-                    OutlinedTextField(value = bridgeUrl, onValueChange = { bridgeUrl = it }, singleLine = true, label = { Text("Bridge URL") }, shape = CardShape, colors = fieldColors(), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(
-                        value = bridgeKey,
-                        onValueChange = { bridgeKey = it },
-                        singleLine = true,
-                        label = { Text("Bridge API Key") },
-                        placeholder = { Text(if (current.usenet.bridge.hasApiKey) "Saved on this device" else "Enter API key") },
-                        visualTransformation = PasswordVisualTransformation(),
-                        shape = CardShape,
-                        colors = fieldColors(),
-                        modifier = Modifier.fillMaxWidth(),
+                    TrayTextField(bridgeUrl, { bridgeUrl = it }, "Bridge URL")
+                    TrayTextField(
+                        bridgeKey, { bridgeKey = it }, "Bridge API Key",
+                        placeholder = if (current.usenet.bridge.hasApiKey) "Saved on this device" else "Enter API key",
+                        password = true,
                     )
                     HeroPrimaryButton(
                         text = if (busy) "Saving…" else "Save Bridge",
@@ -1845,39 +1348,19 @@ fun ExternalStreamingSettingsSection(
             var token by remember { mutableStateOf("") }
             val hrTest = testResult?.takeIf { it.first == "homeRelay" }?.second
 
-            DynamicInstrumentTray(
-                eyebrow = "REMOTE DOWNLOADS",
-                title = "Home Relay Handoff",
-                onDismiss = { activeTray = null },
-            ) {
+            DynamicInstrumentTray("REMOTE DOWNLOADS", "Home Relay Handoff", onDismiss = { activeTray = null }) {
                 HardwareToggleLine("Delegate saves to Home Relay", enabled, !busy) { enabled = it }
-                OutlinedTextField(
-                    value = url,
-                    onValueChange = { url = it },
-                    singleLine = true,
-                    label = { Text("Home Relay URL") },
-                    placeholder = { Text("http://192.168.1.20:8174") },
-                    supportingText = {
-                        Text("With a URL set, this device also connects directly to that relay when both are at home.")
-                    },
-                    shape = CardShape,
-                    colors = fieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
+                TrayTextField(
+                    url, { url = it }, "Home Relay URL",
+                    placeholder = "http://192.168.1.20:8174",
+                    supportingText = "With a URL set, this device also connects directly to that relay when both are at home.",
                 )
-                OutlinedTextField(
-                    value = token,
-                    onValueChange = { token = it },
-                    singleLine = true,
-                    label = { Text("Owner API Token (optional)") },
-                    placeholder = { Text(if (current.homeRelay.hasApiToken) "Saved on this device" else "Leave blank if local") },
-                    visualTransformation = PasswordVisualTransformation(),
-                    shape = CardShape,
-                    colors = fieldColors(),
-                    modifier = Modifier.fillMaxWidth(),
+                TrayTextField(
+                    token, { token = it }, "Owner API Token (optional)",
+                    placeholder = if (current.homeRelay.hasApiToken) "Saved on this device" else "Leave blank if local",
+                    password = true,
                 )
-                hrTest?.let { res ->
-                    Text(res.detail, color = if (res.ok) Accent else Danger, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                }
+                hrTest?.let { Text(it.detail, color = if (it.ok) Accent else Danger, fontSize = 12.sp, fontWeight = FontWeight.Medium) }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     HeroPrimaryButton(
                         text = if (busy) "Saving…" else "Save Home Relay",
@@ -1895,11 +1378,10 @@ fun ExternalStreamingSettingsSection(
                         text = if (testBusy && testingKey == "homeRelay") "Testing…" else "Test",
                         busy = testBusy && testingKey == "homeRelay",
                         enabled = !testBusy && url.isNotBlank(),
-                        onClick = {
-                            val cfg = JSONObject().put("url", url.trim()).apply { if (token.isNotBlank()) put("apiToken", token.trim()) }
-                            runTest("homeRelay", "homeRelay", cfg = cfg)
-                        },
-                    )
+                    ) {
+                        val cfg = JSONObject().put("url", url.trim()).apply { if (token.isNotBlank()) put("apiToken", token.trim()) }
+                        runTest("homeRelay", "homeRelay", cfg = cfg)
+                    }
                 }
             }
         }
@@ -1917,18 +1399,13 @@ internal fun HardwareToggleLine(
     onToggle: (Boolean) -> Unit,
 ) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(enabled = enabled) { onToggle(!checked) }
-            .padding(vertical = 11.dp),
+        modifier = Modifier.fillMaxWidth().clickable(enabled = enabled) { onToggle(!checked) }.padding(vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, color = if (enabled) Ink else Dim, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            if (!subtitle.isNullOrBlank()) {
-                Text(subtitle, color = Dim, fontSize = 12.sp, lineHeight = 16.sp)
-            }
+            if (!subtitle.isNullOrBlank()) Text(subtitle, color = Dim, fontSize = 12.sp, lineHeight = 16.sp)
         }
         HardwareSwitch(checked = checked, enabled = enabled, onCheckedChange = onToggle)
     }
@@ -1937,78 +1414,38 @@ internal fun HardwareToggleLine(
 @Composable
 private fun CompactGlassPill(
     text: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    icon: ImageVector? = null,
     busy: Boolean = false,
     enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     Row(
-        modifier = Modifier
-            .clip(PillShape)
-            .background(CardBg)
-            .tactilePress(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+        modifier = Modifier.clip(PillShape).background(CardBg).tactilePress(enabled = enabled, onClick = onClick).padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        if (busy) {
-            CircularProgressIndicator(color = Ink, strokeWidth = 1.75.dp, modifier = Modifier.size(13.dp))
-        } else if (icon != null) {
-            Icon(icon, null, tint = if (enabled) Ink else Dim, modifier = Modifier.size(14.dp))
-        }
-        Text(
-            text = text,
-            color = if (enabled) Ink else Dim,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-        )
+        if (busy) CircularProgressIndicator(color = Ink, strokeWidth = 1.75.dp, modifier = Modifier.size(13.dp))
+        else if (icon != null) Icon(icon, null, tint = if (enabled) Ink else Dim, modifier = Modifier.size(14.dp))
+        Text(text, color = if (enabled) Ink else Dim, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
 
 @Composable
-private fun CompactAddHeaderPill(
-    label: String,
-    onClick: () -> Unit,
-) {
+private fun CompactAddHeaderPill(label: String, onClick: () -> Unit) {
     Box(
-        modifier = Modifier
-            .clip(PillShape)
-            .background(CardElevated)
-            .tactilePress(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
+        modifier = Modifier.clip(PillShape).background(CardElevated).tactilePress(onClick = onClick).padding(horizontal = 10.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = label,
-            color = Ink,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-        )
+        Text(label, color = Ink, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
 }
 
 @Composable
-private fun CompactDangerPill(
-    text: String,
-    enabled: Boolean = true,
-    onClick: () -> Unit,
-) {
+private fun CompactDangerPill(text: String, enabled: Boolean = true, onClick: () -> Unit) {
     Box(
-        modifier = Modifier
-            .clip(PillShape)
-            .background(Danger.copy(alpha = 0.14f))
-            .tactilePress(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+        modifier = Modifier.clip(PillShape).background(Danger.copy(alpha = 0.14f)).tactilePress(enabled = enabled, onClick = onClick).padding(horizontal = 14.dp, vertical = 10.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = text,
-            color = if (enabled) Danger else Dim,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-        )
+        Text(text, color = Danger, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
 }

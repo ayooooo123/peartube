@@ -48,7 +48,6 @@ mod macos {
             err_buf: *mut c_char,
             err_cap: usize,
         ) -> c_int;
-        fn pt_bind_pip_window_to_app();
         fn pt_unbind_pip_windows();
         fn pt_configure_pip_window(bound_to_app: c_int, defer_for_fullscreen: c_int);
         fn pt_drag_bound_pip_window();
@@ -72,11 +71,6 @@ mod macos {
             out_bytes: *mut *mut u8,
             out_len: *mut usize,
         ) -> c_int;
-    }
-
-    pub fn bind_pip_window_to_app() {
-        // SAFETY: Dispatches safely to the AppKit main thread and only touches our app's NSWindows.
-        unsafe { pt_bind_pip_window_to_app() };
     }
 
     pub fn unbind_pip_windows() {
@@ -571,7 +565,7 @@ mod macos {
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    bind_pip_window_to_app, configure_main_window_metal_memory, configure_pip_window, delete_key,
+    configure_main_window_metal_memory, configure_pip_window, delete_key,
     downscale_image_bytes, drag_bound_pip_window, generate_vmk_hex, has_stored_key,
     http_get_image_bytes, is_main_window_occluded, load_key, reparent_video_view, save_key,
     set_video_view_in_app_mini, unbind_pip_windows,
@@ -594,9 +588,6 @@ pub fn http_get_image_bytes(_url: &str, _max_bytes: usize, _timeout_secs: f64) -
 pub fn downscale_image_bytes(bytes: Vec<u8>, _max_px: u32, _preserve_alpha: bool) -> Vec<u8> {
     bytes
 }
-
-#[cfg(not(target_os = "macos"))]
-pub fn bind_pip_window_to_app() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn unbind_pip_windows() {}

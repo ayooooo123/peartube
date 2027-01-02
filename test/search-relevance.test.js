@@ -1,65 +1,15 @@
-// What global search shows first for a title typed exactly, and how soon: the exact title leads (case, accents,
-// punctuation, a phone's curly apostrophe and a year do not hide it), noise never pushes it past a relay's limit,
-// and a fast relay's hits return without waiting for a slow one. Also: the apps' source-search bridge answer
-// (`search.sources` over HRPC) carries the rows, since LoopbackApi.kt/.swift and desktop api.rs read only `done`.
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
-import { Duplex } from 'streamx'
-import SecretStream from '@hyperswarm/secret-stream'
 import { createGlobalSearch } from '../src/search.js'
 import { formatWatchUri } from '../src/protocol.js'
 import { serveChannel } from '../src/control-channel.js'
 import { createPeerCommands } from '../src/peer-commands.js'
 import { SEARCH } from '../spec/protocols.js'
-
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-function fakeSwarm() {
-  const swarm = new EventEmitter()
-  swarm.join = () => ({ destroy: async () => {} })
-  return swarm
-}
-
-async function noisePair(t) {
-  let rawB
-  const rawA = new Duplex({
-    write(data, cb) {
-      rawB.push(data)
-      cb(null)
-    },
-    final(cb) {
-      rawB.push(null)
-      cb(null)
-    }
-  })
-  rawB = new Duplex({
-    write(data, cb) {
-      rawA.push(data)
-      cb(null)
-    },
-    final(cb) {
-      rawA.push(null)
-      cb(null)
-    }
-  })
-  const client = new SecretStream(true, rawA)
-  const server = new SecretStream(false, rawB)
-  await Promise.all(
-    [client, server].map(
-      (s) =>
-        new Promise((resolve, reject) => {
-          s.once('open', resolve)
-          s.once('error', reject)
-        })
-    )
-  )
-  t.after(() => {
-    client.destroy()
-    server.destroy()
-  })
-  return [client, server]
-}
+import {
+  createFakeSwarm as fakeSwarm,
+  createNoisePair as noisePair,
+  sleep
+} from './helpers/common.mjs'
 
 let nextFile = 1 // 0 would give an all-zero sha256, which checkHit refuses
 function entry(title, id = `t-${nextFile}`) {

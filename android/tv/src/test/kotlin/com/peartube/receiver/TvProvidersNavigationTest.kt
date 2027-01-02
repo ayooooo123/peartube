@@ -17,8 +17,6 @@ import androidx.compose.ui.test.performClick
 import androidx.test.core.app.ApplicationProvider
 import com.peartube.app.ExternalSearchResult
 import com.peartube.app.Settings
-import com.peartube.shared.EngineTransport
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -51,18 +49,31 @@ class TvProvidersNavigationTest {
         streamUrl = "http://127.0.0.1:8176/v1/external/stream/tok1",
     )
 
-    private fun fakeVideoController(onStop: () -> Unit): TvRemoteVideoController =
-        object : TvRemoteVideoController {
-            override fun play() {}
-            override fun pause() {}
-            override fun togglePlay() {}
-            override fun seekTo(positionMs: Long) {}
-            override fun skipBy(deltaMs: Long) {}
-            override fun selectAudio(stream: Int) {}
-            override fun selectSubtitle(stream: Int) {}
-            override fun stop() = onStop()
-            override fun showHud() {}
+    private fun fakeVideoController(onStop: () -> Unit): TvRemoteVideoController = FakeRemoteVideoController(onStop)
+
+    private fun pairedUsbTransport(
+        deviceId: String,
+        onInit: ((Int) -> FakeRpcError?)? = null,
+    ): FakeJsonRpcTransport {
+        var initCount = 0
+        return FakeJsonRpcTransport { method, _ ->
+            if (method == "init") {
+                initCount += 1
+                onInit?.invoke(initCount)?.let { return@FakeJsonRpcTransport it }
+            }
+            when (method) {
+                "init" -> JSONObject().put("ok", true)
+                "start" -> JSONObject()
+                    .put("tracker", "a".repeat(64))
+                    .put("channel", "a".repeat(64))
+                    .put("apiUrl", "http://127.0.0.1:18500")
+                "receiverStart" -> JSONObject()
+                    .put("deviceId", deviceId)
+                    .put("apiUrl", "http://127.0.0.1:18500")
+                else -> JSONObject()
+            }
         }
+    }
 
     @Test
     fun configureProvidersButtonStopsVideoOpensProvidersAndBackReturnsHome() {
@@ -259,36 +270,8 @@ class TvProvidersNavigationTest {
         val tempDir = Files.createTempDirectory("pt-tv-paired-usb-").toFile()
         val usbDir = File(tempDir, "usb-peer-seed").apply { mkdirs() }
         try {
-            val calls = mutableListOf<Pair<String, JSONObject>>()
-            val incoming = Channel<String>(Channel.UNLIMITED)
-            val transport = object : EngineTransport {
-                override suspend fun send(line: ByteArray) {
-                    val req = JSONObject(String(line, Charsets.UTF_8))
-                    val id = req.getInt("id")
-                    val method = req.getString("method")
-                    val params = req.optJSONObject("params") ?: JSONObject()
-                    calls += method to params
-                    val result = when (method) {
-                        "init" -> JSONObject().put("ok", true)
-                        "start" -> JSONObject()
-                            .put("tracker", "a".repeat(64))
-                            .put("channel", "a".repeat(64))
-                            .put("apiUrl", "http://127.0.0.1:18500")
-                        "receiverStart" -> JSONObject()
-                            .put("deviceId", "tv-usb")
-                            .put("apiUrl", "http://127.0.0.1:18500")
-                        else -> JSONObject()
-                    }
-                    incoming.trySend(JSONObject().put("id", id).put("result", result).toString())
-                }
-
-                override suspend fun read(onLine: (String) -> Unit) {
-                    for (line in incoming) onLine(line)
-                }
-
-                override fun suspend() {}
-                override fun resume() {}
-            }
+            val transport = pairedUsbTransport("tv-usb")
+            val calls = transport.calls
 
             val session = ReceiverWorkletSession(
                 storeDir = tempDir,
@@ -306,7 +289,7 @@ class TvProvidersNavigationTest {
             assertEquals(usbDir.path, calls[0].second.getString("peerStorage"))
             assertEquals(usbDir.path, calls[1].second.getString("peerStorage"))
             assertEquals(usbDir.path, calls[2].second.getString("peerStorage"))
-            incoming.close()
+            transport.close()
         } finally {
             tempDir.deleteRecursively()
         }
@@ -320,36 +303,8 @@ class TvProvidersNavigationTest {
         val usbDir2 = File(tempDir, "usb-peer-2").apply { mkdirs() }
         var mountedDir = castDir
         try {
-            val calls = mutableListOf<Pair<String, JSONObject>>()
-            val incoming = Channel<String>(Channel.UNLIMITED)
-            val transport = object : EngineTransport {
-                override suspend fun send(line: ByteArray) {
-                    val req = JSONObject(String(line, Charsets.UTF_8))
-                    val id = req.getInt("id")
-                    val method = req.getString("method")
-                    val params = req.optJSONObject("params") ?: JSONObject()
-                    calls += method to params
-                    val result = when (method) {
-                        "init" -> JSONObject().put("ok", true)
-                        "start" -> JSONObject()
-                            .put("tracker", "a".repeat(64))
-                            .put("channel", "a".repeat(64))
-                            .put("apiUrl", "http://127.0.0.1:18500")
-                        "receiverStart" -> JSONObject()
-                            .put("deviceId", "tv-late-usb")
-                            .put("apiUrl", "http://127.0.0.1:18500")
-                        else -> JSONObject()
-                    }
-                    incoming.trySend(JSONObject().put("id", id).put("result", result).toString())
-                }
-
-                override suspend fun read(onLine: (String) -> Unit) {
-                    for (line in incoming) onLine(line)
-                }
-
-                override fun suspend() {}
-                override fun resume() {}
-            }
+            val transport = pairedUsbTransport("tv-late-usb")
+            val calls = transport.calls
 
             val settings = Settings(tracker = "a".repeat(64))
             val session = ReceiverWorkletSession(
@@ -407,7 +362,7 @@ class TvProvidersNavigationTest {
             )
             assertEquals(usbDir2.path, calls[5].second.getString("peerStorage"))
             assertEquals(usbDir2.path, calls[6].second.getString("peerStorage"))
-            incoming.close()
+            transport.close()
         } finally {
             tempDir.deleteRecursively()
         }
@@ -419,51 +374,11 @@ class TvProvidersNavigationTest {
         val castDir = File(tempDir, "cast").apply { mkdirs() }
         val usbDir = File(tempDir, "usb-peer-retry").apply { mkdirs() }
         var mountedDir = castDir
-        var initCount = 0
         try {
-            val calls = mutableListOf<Pair<String, JSONObject>>()
-            val incoming = Channel<String>(Channel.UNLIMITED)
-            val transport = object : EngineTransport {
-                override suspend fun send(line: ByteArray) {
-                    val req = JSONObject(String(line, Charsets.UTF_8))
-                    val id = req.getInt("id")
-                    val method = req.getString("method")
-                    val params = req.optJSONObject("params") ?: JSONObject()
-                    calls += method to params
-                    if (method == "init") {
-                        initCount += 1
-                        if (initCount == 2) {
-                            // First late-USB recovery attempt fails (e.g. transient destination write error).
-                            incoming.trySend(
-                                JSONObject()
-                                    .put("id", id)
-                                    .put("error", "EACCES: read-only destination")
-                                    .toString(),
-                            )
-                            return
-                        }
-                    }
-                    val result = when (method) {
-                        "init" -> JSONObject().put("ok", true)
-                        "start" -> JSONObject()
-                            .put("tracker", "a".repeat(64))
-                            .put("channel", "a".repeat(64))
-                            .put("apiUrl", "http://127.0.0.1:18500")
-                        "receiverStart" -> JSONObject()
-                            .put("deviceId", "tv-retry-usb")
-                            .put("apiUrl", "http://127.0.0.1:18500")
-                        else -> JSONObject()
-                    }
-                    incoming.trySend(JSONObject().put("id", id).put("result", result).toString())
-                }
-
-                override suspend fun read(onLine: (String) -> Unit) {
-                    for (line in incoming) onLine(line)
-                }
-
-                override fun suspend() {}
-                override fun resume() {}
+            val transport = pairedUsbTransport("tv-retry-usb") { initCount ->
+                if (initCount == 2) FakeRpcError("EACCES: read-only destination") else null
             }
+            val calls = transport.calls
 
             val settings = Settings(tracker = "a".repeat(64))
             val session = ReceiverWorkletSession(
@@ -517,7 +432,7 @@ class TvProvidersNavigationTest {
             assertEquals(usbDir.path, calls[5].second.getString("peerStorage"))
             assertEquals(1, calls.count { it.first == "start" })
             assertEquals(1, calls.count { it.first == "receiverStart" })
-            incoming.close()
+            transport.close()
         } finally {
             tempDir.deleteRecursively()
         }

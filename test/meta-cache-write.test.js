@@ -9,6 +9,7 @@ import { createNode } from '../src/index.js'
 import { createApi } from '../src/http.js'
 import { openPeerApi } from '../src/peer-api.js'
 import { createPeerCommands } from '../src/peer-commands.js'
+import { until } from './helpers/common.mjs'
 
 const VALID_PNG = b4a.from(
   '89504e470d0a1a0a0000000d494844520000000200000003080600000072b60d240000000b49444154789c636000020000050001e226059b0000000049454e44ae426082',
@@ -26,16 +27,6 @@ const VALID_WEBP = (() => {
   buf.writeUInt32LE(bits >>> 0, 21)
   return buf
 })()
-
-async function until(fn, ms, label) {
-  const end = Date.now() + ms
-  while (Date.now() < end) {
-    const v = await fn()
-    if (v) return v
-    await new Promise((resolve) => setTimeout(resolve, 150))
-  }
-  throw new Error(`Timed out after ${ms}ms waiting for ${label}`)
-}
 
 test(
   'POST /v1/meta/cache stores downscaled poster/card on disk and serves connected peers over P2P',

@@ -1,11 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
-
-const UI_SRC = readFileSync(new URL('../src/ui.js', import.meta.url), 'utf8')
-const WORKER_SRC = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
-const STREAM_BLOCK = 2 * 1024 * 1024
+import {
+  UI_SRC,
+  STREAM_BLOCK,
+  createWorkerSandbox as makeSandbox,
+  findFunctionSource,
+  makeTimeRanges as makeRanges
+} from './helpers/web-player.mjs'
 
 function extractFn(src, name) {
   const start = src.indexOf(`function ${name} (`)
@@ -14,92 +16,16 @@ function extractFn(src, name) {
   assert.ok(paramsClose > start, `expected parameter list for ${name}`)
   const braceStart = src.indexOf('{', paramsClose)
   assert.ok(braceStart > paramsClose, `expected opening brace for ${name}`)
-  let depth = 0
-  let inStr = null
-  let esc = false
-  for (let i = braceStart; i < src.length; i++) {
-    const ch = src[i]
-    if (inStr) {
-      if (esc) {
-        esc = false
-      } else if (ch === '\\') {
-        esc = true
-      } else if (ch === inStr) {
-        inStr = null
-      }
-      continue
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      inStr = ch
-      continue
-    }
-    if (ch === '{') depth++
-    else if (ch === '}') {
-      depth--
-      if (depth === 0) return src.slice(start, i + 1)
-    }
-  }
+  const body = findFunctionSource(src, name)
+  if (body) return body
   assert.fail(`unterminated function ${name}`)
 }
 
-function createWorkerSandbox({
+const createWorkerSandbox = ({
   fetchImpl,
   extraGlobals = {},
   perfNow = () => performance.now()
-} = {}) {
-  const posted = []
-  const selfObj = {
-    performance: { timeOrigin: 0, now: perfNow },
-    postMessage: (msg, transfer) => {
-      posted.push({ msg, transfer: transfer || [] })
-    },
-    onmessage: null
-  }
-  const ctx = vm.createContext({
-    self: selfObj,
-    performance: selfObj.performance,
-    TextDecoder,
-    TextEncoder,
-    AbortController,
-    AbortSignal,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    Uint8Array,
-    Uint8ClampedArray,
-    Uint32Array,
-    Int32Array,
-    Float64Array,
-    ArrayBuffer,
-    BigInt,
-    Map,
-    Set,
-    Promise,
-    Math,
-    Number,
-    JSON,
-    Error,
-    fetch: fetchImpl || (async () => ({ ok: false, status: 404 })),
-    WebAssembly,
-    XMLHttpRequest: function MockXhr() {
-      this.open = () => {}
-      this.setRequestHeader = () => {}
-      this.send = () => {
-        this.status = 404
-        this.response = new ArrayBuffer(0)
-      }
-    },
-    ...extraGlobals
-  })
-  vm.runInContext(WORKER_SRC, ctx)
-  return {
-    selfObj,
-    ctx,
-    posted,
-    evalInWorker: (code) => vm.runInContext(code, ctx)
-  }
-}
+} = {}) => makeSandbox({ fetchImpl, perfNow, ctxExtras: extraGlobals, recordTransfer: true })
 
 function makeMockWasm({ tier = 'lite', maxCacheBlocks = 24, memBytes = 16 * 1024 * 1024 } = {}) {
   const mem = new WebAssembly.Memory({ initial: Math.ceil(memBytes / 65536) })
@@ -410,12 +336,6 @@ test('audioSb evicts continuously + clears stale range on QuotaExceeded, video n
   const evictAudioSrc = extractFn(UI_SRC, 'evictMseAudioRange')
   const drainVideoSrc = extractFn(UI_SRC, 'drainMseQueue')
   const drainAudioSrc = extractFn(UI_SRC, 'drainMseAudioQueue')
-
-  const makeRanges = (arr) => ({
-    length: arr.length,
-    start: (i) => arr[i][0],
-    end: (i) => arr[i][1]
-  })
 
   // 1. Video MSE batching concatenates consecutive same-seq contiguous segments into one appendBuffer()
   const vAppends = []

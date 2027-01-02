@@ -1,58 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import vm from 'node:vm'
+import { createWorkerSandbox as makeSandbox } from './helpers/web-player.mjs'
 
-const WORKER_SRC = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
+const createWorkerSandbox = (overrides = {}) =>
+  makeSandbox({ perfNow: () => 1000, ctxExtras: overrides }).evalInWorker
 
-function createWorkerSandbox (overrides = {}) {
-  const selfObj = {
-    performance: { timeOrigin: 0, now: () => 1000 },
-    postMessage: () => {},
-    onmessage: null
-  }
-  const ctx = vm.createContext({
-    self: selfObj,
-    performance: selfObj.performance,
-    TextDecoder,
-    TextEncoder,
-    AbortController,
-    AbortSignal,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    Uint8Array,
-    Uint8ClampedArray,
-    Uint32Array,
-    Int32Array,
-    Float64Array,
-    ArrayBuffer,
-    DataView,
-    BigInt,
-    Map,
-    Set,
-    Promise,
-    Math,
-    Number,
-    JSON,
-    Error,
-    fetch: async () => ({ ok: false, status: 404 }),
-    WebAssembly,
-    XMLHttpRequest: function MockXhr () {},
-    ...overrides
-  })
-  vm.runInContext(WORKER_SRC, ctx)
-  return (code) => vm.runInContext(code, ctx)
-}
-
-function mp4Box (type, body) {
+function mp4Box(type, body) {
   const hdr = Buffer.alloc(8)
   hdr.writeUInt32BE(8 + body.length, 0)
   hdr.write(type, 4, 4, 'ascii')
   return Buffer.concat([hdr, body])
 }
-function mp4FullBox (type, version, flags, body) {
+function mp4FullBox(type, version, flags, body) {
   const vf = Buffer.alloc(4)
   vf[0] = version & 0xff
   vf[1] = (flags >>> 16) & 0xff
@@ -63,7 +23,7 @@ function mp4FullBox (type, version, flags, body) {
 
 // Build a minimal valid front-moov MP4 with 4 samples (keyframes at sample 1 t=0s and sample 3 t=10s)
 // so we can test real WASM extract_mp4_seek_cues(), pt_seek_hint(), and pt_seek().
-function buildSeekableMp4 () {
+function buildSeekableMp4() {
   const ftypBody = Buffer.alloc(24)
   ftypBody.write('isom', 0, 4, 'ascii')
   ftypBody.writeUInt32BE(0x200, 4)
@@ -112,7 +72,13 @@ function buildSeekableMp4 () {
   drefCount.writeUInt32BE(1, 0)
   const dinf = mp4Box('dinf', mp4FullBox('dref', 0, 0, Buffer.concat([drefCount, drefUrl])))
 
-  const avcC = mp4Box('avcC', Buffer.from([1, 0x64, 0x00, 0x1f, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x1f, 0x01, 0x00, 0x02, 0x68, 0xee]))
+  const avcC = mp4Box(
+    'avcC',
+    Buffer.from([
+      1, 0x64, 0x00, 0x1f, 0xff, 0xe1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x1f, 0x01, 0x00, 0x02, 0x68,
+      0xee
+    ])
+  )
   const sampleEntry = Buffer.alloc(78)
   sampleEntry.writeUInt16BE(1, 6)
   sampleEntry.writeUInt16BE(1280, 24)
@@ -241,9 +207,17 @@ test('computeMkvFastTarget probes up to 768 KiB when cluster is unseen and stops
     }
   })()`)
 
-  assert.equal(res.noClusterZero, 768 * 1024, 'must read past 512 KiB so 549 KiB 4K MKV headers never trigger sync XHR')
+  assert.equal(
+    res.noClusterZero,
+    768 * 1024,
+    'must read past 512 KiB so 549 KiB 4K MKV headers never trigger sync XHR'
+  )
   assert.equal(res.noClusterMid, 768 * 1024)
-  assert.equal(res.clusterMid, 562_649 + 8192, 'mid-stream cold start stops right past Cluster 0 + 8 KiB BufIo margin')
+  assert.equal(
+    res.clusterMid,
+    562_649 + 8192,
+    'mid-stream cold start stops right past Cluster 0 + 8 KiB BufIo margin'
+  )
   assert.ok(res.clusterZero >= 562_649 + 256 * 1024, 't=0 cold start keeps first-frame padding')
 })
 
@@ -327,8 +301,16 @@ test('startContinuousStream adopts matching early preFetch without issuing a dup
   })()`)
 
   assert.equal(out.adoptedAborted, false, 'matching early preFetch must remain active')
-  assert.equal(out.adoptedCtlSame, true, 'startContinuousStream must adopt the exact preFetch AbortController')
-  assert.equal(out.mismatchedAborted, true, 'mismatched preFetch must be aborted cleanly to avoid leaking sockets')
+  assert.equal(
+    out.adoptedCtlSame,
+    true,
+    'startContinuousStream must adopt the exact preFetch AbortController'
+  )
+  assert.equal(
+    out.mismatchedAborted,
+    true,
+    'mismatched preFetch must be aborted cleanly to avoid leaking sockets'
+  )
   assert.equal(fetchCalls.length, 1, 'only the mismatched case may issue a new fetch()')
   assert.equal(fetchCalls[0].range, `bytes=${10 * 1024 * 1024}-`)
 })
@@ -372,14 +354,26 @@ test('real WASM extracts MP4 seek cues on pt_open so pt_seek_hint and pt_seek re
   assert.equal(hostReads.length, 0, 'front-moov MP4 pt_open must need zero host_read_at sync XHRs')
 
   assert.equal(wasm.pt_seek_hint(10.0), 1, 'pt_seek_hint returns 1 for MP4 keyframe at t=10s')
-  assert.equal(wasm.pt_out_dur(), kf1Off, 'pt_seek_hint exposes exact byte offset of MP4 keyframe #2')
+  assert.equal(
+    wasm.pt_out_dur(),
+    kf1Off,
+    'pt_seek_hint exposes exact byte offset of MP4 keyframe #2'
+  )
   assert.equal(wasm.pt_seek_hint(0.0), 1, 'pt_seek_hint returns 1 for MP4 keyframe at t=0s')
-  assert.equal(wasm.pt_out_dur(), kf0Off, 'pt_seek_hint exposes exact byte offset of MP4 keyframe #1')
+  assert.equal(
+    wasm.pt_out_dur(),
+    kf0Off,
+    'pt_seek_hint exposes exact byte offset of MP4 keyframe #1'
+  )
 
   const seekRc = wasm.pt_seek(10.0)
   assert.equal(seekRc, 0, 'pt_seek(10.0) succeeds purely in memory')
   assert.equal(hostReads.length, 0, 'MP4 pt_seek must perform zero host_read_at calls')
-  assert.equal(Number(wasm.pt_cache_seek_offset()), kf1Off, 'pt_cache_seek_offset reports exact MP4 keyframe byte offset')
+  assert.equal(
+    Number(wasm.pt_cache_seek_offset()),
+    kf1Off,
+    'pt_cache_seek_offset reports exact MP4 keyframe byte offset'
+  )
 
   wasm.pt_close()
 })

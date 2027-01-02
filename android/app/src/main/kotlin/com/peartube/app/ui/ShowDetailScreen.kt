@@ -57,6 +57,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
@@ -74,7 +75,6 @@ import com.peartube.app.CatalogEpisode
 import com.peartube.app.CatalogTitleDetail
 import com.peartube.app.CinemaDiscoverItem
 import com.peartube.app.CinemaTitleMeta
-import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ExternalImageCache
 import com.peartube.app.LibraryTile
 import com.peartube.app.VideoQueueItem
@@ -85,16 +85,73 @@ import com.peartube.app.imdbLogoUrl
 import com.peartube.app.imdbPosterUrl
 import java.util.Locale
 
-/**
- * Full-screen "Screening Room" Show & Film Detail experience (Apple TV x Infuse 8 x Netflix 2025).
- * Replaces the cramped modal bottom sheet:
- * - Edge-to-edge 50%-height parallax backdrop bleeding behind the status bar
- * - Zero-dep OLED-safe artwork ambient color wash (extractShowAtmosphere)
- * - ClearLogo title hierarchy + sticky morphing top bar with compact Play pill
- * - "Up Next" Episode Spotlight card for TV shows
- * - Sticky Season Header with Half-Height Season Progress Sheet + Spoiler Shield blur toggle
- * - Never destroys the show page when opening Luxury Editions Sources Sheet
- */
+internal fun mergeDetailEpisodes(
+    catalogDetail: CatalogTitleDetail?,
+    fullMeta: CinemaTitleMeta?,
+    imdbId: String,
+): List<CatalogEpisode> {
+    val fromApi = catalogDetail?.episodes.orEmpty()
+    val metaEps = fullMeta?.episodes.orEmpty()
+    return if (fromApi.isNotEmpty()) {
+        fromApi.map { ep ->
+            val metaEp = metaEps[ep.season to ep.episode]
+            ep.copy(
+                title = ep.title.ifBlank { metaEp?.name.orEmpty().ifBlank { "Episode ${ep.episode}" } },
+                overview = ep.overview.ifBlank { metaEp?.overview.orEmpty() },
+                thumbnail = ep.thumbnail.ifBlank { metaEp?.thumbnailUrl.orEmpty() },
+            )
+        }
+    } else {
+        metaEps.values
+            .sortedWith(compareBy({ it.season }, { it.episode }))
+            .map { ep ->
+                CatalogEpisode(
+                    id = "imdb:$imdbId:s%02de%02d".format(Locale.ROOT, ep.season, ep.episode),
+                    season = ep.season,
+                    episode = ep.episode,
+                    title = ep.name.ifBlank { "Episode ${ep.episode}" },
+                    overview = ep.overview,
+                    thumbnail = ep.thumbnailUrl,
+                    inLibrary = false,
+                )
+            }
+    }
+}
+
+@Composable
+internal fun rememberSimilarTitles(
+    model: AppModel,
+    key: String,
+    imdbId: String?,
+    isSeries: Boolean,
+    title: String,
+    genres: List<String>,
+    year: Int?,
+    enabled: Boolean = true,
+): Pair<List<CatalogBrowseItem>, Boolean> {
+    val state by produceState(
+        initialValue = emptyList<CatalogBrowseItem>() to enabled,
+        key1 = key,
+        key2 = genres,
+        key3 = year,
+    ) {
+        val cleanImdb = imdbId?.takeIf { it.isNotBlank() }
+        if (!enabled || (cleanImdb == null && genres.isEmpty())) {
+            value = emptyList<CatalogBrowseItem>() to false
+            return@produceState
+        }
+        value = value.first to true
+        value = model.loadSimilarTitles(
+            imdbId = cleanImdb.orEmpty(),
+            mediaType = if (isSeries) "series" else "movie",
+            title = title,
+            genres = genres,
+            year = year,
+        ) to false
+    }
+    return state
+}
+
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun ShowDetailScreen(
@@ -111,20 +168,10 @@ internal fun ShowDetailScreen(
     val haptics = LocalHapticFeedback.current
     val density = LocalDensity.current
 
-    val catalogDetail by produceState<CatalogTitleDetail?>(
-        initialValue = null,
-        key1 = item.imdbId,
-        key2 = isSeries,
-    ) {
+    val catalogDetail by produceState<CatalogTitleDetail?>(initialValue = null, key1 = item.imdbId, key2 = isSeries) {
         value = model.loopbackApi.getCatalogTitle(item.imdbId, type = item.kind).getOrNull()
     }
-    val fullMeta by produceState<CinemaTitleMeta?>(
-        initialValue = ExternalDiscoveryApi.cachedTitleMeta(item.imdbId, isSeries = isSeries),
-        key1 = item.imdbId,
-        key2 = isSeries,
-    ) {
-        value = ExternalDiscoveryApi.loadTitleMeta(item.imdbId, isSeries = isSeries)
-    }
+    val fullMeta = rememberTitleMeta(imdbId = item.imdbId, isSeries = isSeries)
 
     val backdropUrl = catalogDetail?.backdrop?.takeIf { it.isNotBlank() }
         ?: fullMeta?.backdropUrl?.takeIf { it.isNotBlank() }
@@ -135,175 +182,71 @@ internal fun ShowDetailScreen(
         ?: fullMeta?.posterUrl?.takeIf { it.isNotBlank() }
         ?: item.posterUrl.takeIf { it.isNotBlank() }
         ?: imdbPosterUrl(item.imdbId)
-    val logoUrl = remember(item.imdbId) { imdbLogoUrl(item.imdbId) }
 
     val externalPlayBusy by model.externalPlayBusy.collectAsState()
     val backdropArt by produceState<Pair<String, ImageBitmap>?>(
-        initialValue = backdropUrl?.let { url -> ExternalImageCache.get(url)?.let { url to it } }
-            ?: posterUrl?.let { url -> ExternalImageCache.get(url)?.let { url to it } },
+        initialValue = backdropUrl?.let { u -> ExternalImageCache.get(u)?.let { u to it } }
+            ?: posterUrl?.let { u -> ExternalImageCache.get(u)?.let { u to it } },
         key1 = backdropUrl,
         key2 = posterUrl,
     ) {
         value = when {
             backdropUrl != null -> ExternalImageCache.load(backdropUrl)?.let { backdropUrl to it }
-                ?: posterUrl?.let { url -> ExternalImageCache.load(url)?.let { url to it } }
+                ?: posterUrl?.let { u -> ExternalImageCache.load(u)?.let { u to it } }
             posterUrl != null -> ExternalImageCache.load(posterUrl)?.let { posterUrl to it }
             else -> null
         }
     }
     val backdropBitmap = backdropArt?.second
-    val logoBitmap by produceState<ImageBitmap?>(
-        initialValue = logoUrl?.let { ExternalImageCache.get(it) },
-        key1 = logoUrl,
-    ) {
-        value = if (!logoUrl.isNullOrBlank()) ExternalImageCache.load(logoUrl) else null
-    }
+    val logoBitmap = rememberExternalBitmap(remember(item.imdbId) { imdbLogoUrl(item.imdbId) })
 
-    // Dynamic OLED-safe ambient color wash keyed by the actual loaded image URL (prevents poster tint poisoning backdrop)
+    // Key ambient wash by the loaded image URL so a fallback poster never tints the backdrop.
     var atmosphere by remember(item.imdbId) { mutableStateOf(ShowAtmosphere()) }
     LaunchedEffect(item.imdbId, backdropArt?.first) {
         val loaded = backdropArt ?: return@LaunchedEffect
         atmosphere = extractShowAtmosphere(loaded.first, loaded.second)
     }
-    val canvasColor by animateColorAsState(
-        targetValue = atmosphere.tintedCanvas,
-        animationSpec = tween(420),
-        label = "showCanvasTint",
-    )
+    val canvasColor by animateColorAsState(atmosphere.tintedCanvas, tween(420), label = "showCanvasTint")
 
-    val year = catalogDetail?.year?.toString()?.takeIf { it.isNotBlank() }
-        ?: fullMeta?.year?.takeIf { it.isNotBlank() }
-        ?: item.year
+    val year = catalogDetail?.year?.toString()?.takeIf { it.isNotBlank() } ?: fullMeta?.year?.takeIf { it.isNotBlank() } ?: item.year
     val yearInt = remember(year) { year.take(4).toIntOrNull() }
-    val runtime = catalogDetail?.runtime?.takeIf { it.isNotBlank() }
-        ?: fullMeta?.runtime?.takeIf { it.isNotBlank() }
-        ?: item.runtime
-    val rating = catalogDetail?.rating?.takeIf { it.isNotBlank() }
-        ?: fullMeta?.rating?.takeIf { it.isNotBlank() }
-        ?: item.rating
-    val genres = catalogDetail?.genres?.takeIf { it.isNotEmpty() }
-        ?: fullMeta?.genres?.takeIf { it.isNotEmpty() }
-        ?: item.genres
-    val description = catalogDetail?.description?.takeIf { it.isNotBlank() }
-        ?: fullMeta?.description?.takeIf { it.isNotBlank() }
-        ?: item.description
-    val cast = catalogDetail?.cast?.takeIf { it.isNotEmpty() }
-        ?: fullMeta?.cast?.takeIf { it.isNotEmpty() }
-        ?: item.cast
+    val runtime = catalogDetail?.runtime?.takeIf { it.isNotBlank() } ?: fullMeta?.runtime?.takeIf { it.isNotBlank() } ?: item.runtime
+    val rating = catalogDetail?.rating?.takeIf { it.isNotBlank() } ?: fullMeta?.rating?.takeIf { it.isNotBlank() } ?: item.rating
+    val genres = catalogDetail?.genres?.takeIf { it.isNotEmpty() } ?: fullMeta?.genres?.takeIf { it.isNotEmpty() } ?: item.genres
+    val description = catalogDetail?.description?.takeIf { it.isNotBlank() } ?: fullMeta?.description?.takeIf { it.isNotBlank() } ?: item.description
+    val cast = catalogDetail?.cast?.takeIf { it.isNotEmpty() } ?: fullMeta?.cast?.takeIf { it.isNotEmpty() } ?: item.cast
 
-    val similarState by produceState(
-        initialValue = emptyList<CatalogBrowseItem>() to true,
-        key1 = "${item.imdbId}:$isSeries",
-        key2 = genres,
-        key3 = yearInt,
-    ) {
-        value = value.first to true
-        val loaded = model.loadSimilarTitles(
-            imdbId = item.imdbId,
-            mediaType = if (isSeries) "series" else "movie",
-            title = item.title,
-            genres = genres,
-            year = yearInt,
-        )
-        value = loaded to false
-    }
-
-    val allEpisodes = remember(catalogDetail, fullMeta, item.imdbId) {
-        val fromApi = catalogDetail?.episodes.orEmpty()
-        val metaEps = fullMeta?.episodes.orEmpty()
-        if (fromApi.isNotEmpty()) {
-            fromApi.map { ep ->
-                val metaEp = metaEps[ep.season to ep.episode]
-                ep.copy(
-                    title = ep.title.ifBlank { metaEp?.name.orEmpty().ifBlank { "Episode ${ep.episode}" } },
-                    overview = ep.overview.ifBlank { metaEp?.overview.orEmpty() },
-                    thumbnail = ep.thumbnail.ifBlank { metaEp?.thumbnailUrl.orEmpty() },
-                )
-            }
-        } else {
-            metaEps.values
-                .sortedWith(compareBy({ it.season }, { it.episode }))
-                .map { ep ->
-                    CatalogEpisode(
-                        id = "imdb:${item.imdbId}:s%02de%02d".format(Locale.ROOT, ep.season, ep.episode),
-                        season = ep.season,
-                        episode = ep.episode,
-                        title = ep.name.ifBlank { "Episode ${ep.episode}" },
-                        overview = ep.overview,
-                        thumbnail = ep.thumbnailUrl,
-                        inLibrary = false,
-                    )
-                }
-        }
-    }
+    val similarState = rememberSimilarTitles(model, "${item.imdbId}:$isSeries", item.imdbId, isSeries, item.title, genres, yearInt)
+    val allEpisodes = remember(catalogDetail, fullMeta, item.imdbId) { mergeDetailEpisodes(catalogDetail, fullMeta, item.imdbId) }
     val seasons = remember(allEpisodes) {
-        allEpisodes.map { it.season }.distinct().sortedWith(compareBy<Int> { if (it <= 0) Int.MAX_VALUE else it })
+        allEpisodes.map { it.season }.distinct().sortedWith(compareBy { if (it <= 0) Int.MAX_VALUE else it })
     }
-    var selectedSeason by remember(item.imdbId) {
-        mutableStateOf(seasons.firstOrNull { it > 0 } ?: seasons.firstOrNull() ?: 1)
-    }
+    var selectedSeason by remember(item.imdbId) { mutableStateOf(seasons.firstOrNull { it > 0 } ?: seasons.firstOrNull() ?: 1) }
     LaunchedEffect(item.imdbId, seasons) {
-        if (seasons.isNotEmpty() && selectedSeason !in seasons) {
-            selectedSeason = seasons.firstOrNull { it > 0 } ?: seasons.first()
-        }
+        if (seasons.isNotEmpty() && selectedSeason !in seasons) selectedSeason = seasons.firstOrNull { it > 0 } ?: seasons.first()
     }
-    val seasonEpisodes = remember(allEpisodes, selectedSeason) {
-        allEpisodes.filter { it.season == selectedSeason }
-    }
+    val seasonEpisodes = remember(allEpisodes, selectedSeason) { allEpisodes.filter { it.season == selectedSeason } }
     val defaultEpisode = seasonEpisodes.firstOrNull() ?: allEpisodes.firstOrNull()
     var hideSpoilers by rememberSaveable(item.imdbId) { mutableStateOf(false) }
     var showSeasonSheet by remember { mutableStateOf(false) }
     var expandSynopsis by remember(item.imdbId) { mutableStateOf(false) }
 
+    val primaryCanonicalId = if (isSeries && defaultEpisode != null) defaultEpisode.id else "imdb:${item.imdbId}"
+    val mediaType = if (isSeries) "series" else "movie"
+
     val primaryPlayAction: () -> Unit = {
-        if (inLibraryTile != null) {
-            onOpenInLibrary(inLibraryTile)
-        } else if (isSeries && allEpisodes.isNotEmpty()) {
-            val firstEp = defaultEpisode ?: allEpisodes.first()
-            model.startCatalogSeriesQueue(
-                imdbId = item.imdbId,
-                title = item.title,
-                year = yearInt,
-                posterUrl = posterUrl.orEmpty(),
-                episodes = allEpisodes,
-                startSeason = firstEp.season,
-                startEpisode = firstEp.episode,
-                shuffle = false,
-            )
-        } else {
-            val canonicalId = if (isSeries && defaultEpisode != null) {
-                defaultEpisode.id
-            } else {
-                "imdb:${item.imdbId}"
+        when {
+            inLibraryTile != null -> onOpenInLibrary(inLibraryTile)
+            isSeries && allEpisodes.isNotEmpty() -> {
+                val firstEp = defaultEpisode ?: allEpisodes.first()
+                model.startCatalogSeriesQueue(item.imdbId, item.title, yearInt, posterUrl.orEmpty(), allEpisodes, firstEp.season, firstEp.episode, shuffle = false)
             }
-            model.playAnyTitle(
-                id = canonicalId,
-                imdbId = item.imdbId,
-                type = if (isSeries) "series" else "movie",
-                title = item.title,
-                year = yearInt,
-                season = defaultEpisode?.season,
-                episode = defaultEpisode?.episode,
-            )
+            else -> model.playAnyTitle(primaryCanonicalId, item.imdbId, mediaType, item.title, yearInt, defaultEpisode?.season, defaultEpisode?.episode)
         }
     }
-
     val openPrimarySources: () -> Unit = {
-        val canonicalId = if (isSeries && defaultEpisode != null) {
-            defaultEpisode.id
-        } else {
-            "imdb:${item.imdbId}"
-        }
-        // Keep ShowDetailScreen alive behind the Luxury Editions Sources Deck!
-        model.openSourcesPicker(
-            id = canonicalId,
-            imdbId = item.imdbId,
-            type = if (isSeries) "series" else "movie",
-            title = item.title,
-            year = yearInt,
-            season = defaultEpisode?.season,
-            episode = defaultEpisode?.episode,
-        )
+        // Keep ShowDetailScreen mounted behind ExternalSourcesSheet.
+        model.openSourcesPicker(primaryCanonicalId, item.imdbId, mediaType, item.title, yearInt, defaultEpisode?.season, defaultEpisode?.episode)
     }
 
     val listState = rememberLazyListState()
@@ -320,80 +263,48 @@ internal fun ShowDetailScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(canvasColor)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = {},
-            ),
+            .clickable(remember { MutableInteractionSource() }, indication = null) {},
     ) {
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = 36.dp),
-        ) {
-            // 1. EDGE-TO-EDGE PARALLAX HERO STAGE + CLEARLOGO + AMBIENT DISSOLVE
+        LazyColumn(state = listState, modifier = Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 36.dp)) {
             item(key = "show-hero") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(heroHeight),
-                ) {
-                    val art = backdropBitmap
-                    if (art != null) {
+                Box(modifier = Modifier.fillMaxWidth().height(heroHeight)) {
+                    if (backdropBitmap != null) {
                         Image(
-                            bitmap = art,
+                            bitmap = backdropBitmap,
                             contentDescription = item.title,
                             contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .graphicsLayer {
-                                    val scrollY = if (listState.firstVisibleItemIndex == 0) {
-                                        listState.firstVisibleItemScrollOffset.toFloat()
-                                    } else {
-                                        heroHeightPx
-                                    }
-                                    translationY = scrollY * 0.42f
-                                    alpha = (1f - collapseFraction * 0.35f).coerceIn(0.4f, 1f)
-                                },
+                            modifier = Modifier.fillMaxSize().graphicsLayer {
+                                val scrollY = if (listState.firstVisibleItemIndex == 0) listState.firstVisibleItemScrollOffset.toFloat() else heroHeightPx
+                                translationY = scrollY * 0.42f
+                                alpha = (1f - collapseFraction * 0.35f).coerceIn(0.4f, 1f)
+                            },
                         )
                     } else {
                         Box(Modifier.fillMaxSize().background(CardBg))
                     }
-
-                    // Ambient radial bloom + 13-stop dithered cubic scrim melting invisibly into canvasColor
                     Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    0.0f to Bg.copy(alpha = 0.42f),
-                                    0.32f to Color.Transparent,
-                                    0.62f to canvasColor.copy(alpha = 0.55f),
-                                    0.86f to canvasColor.copy(alpha = 0.92f),
-                                    1.0f to canvasColor,
-                                ),
+                        Modifier.fillMaxSize().background(
+                            Brush.verticalGradient(
+                                0.0f to Bg.copy(alpha = 0.42f),
+                                0.32f to Color.Transparent,
+                                0.62f to canvasColor.copy(alpha = 0.55f),
+                                0.86f to canvasColor.copy(alpha = 0.92f),
+                                1.0f to canvasColor,
                             ),
+                        ),
                     )
-
                     Column(
-                        modifier = Modifier
-                            .align(Alignment.BottomStart)
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp)
-                            .padding(bottom = 12.dp),
+                        modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         WatchKindPill(if (isSeries) "Show" else "Film")
-                        val resolvedLogo = logoBitmap
-                        if (resolvedLogo != null) {
+                        if (logoBitmap != null) {
                             Image(
-                                bitmap = resolvedLogo,
+                                bitmap = logoBitmap,
                                 contentDescription = item.title,
                                 contentScale = ContentScale.Fit,
                                 alignment = Alignment.CenterStart,
-                                modifier = Modifier
-                                    .heightIn(max = 62.dp)
-                                    .widthIn(max = 260.dp),
+                                modifier = Modifier.heightIn(max = 62.dp).widthIn(max = 260.dp),
                             )
                         } else {
                             Text(
@@ -407,7 +318,6 @@ internal fun ShowDetailScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
-
                         val metaParts = buildList {
                             if (year.isNotBlank()) add(year)
                             if (isSeries && seasons.isNotEmpty()) {
@@ -418,26 +328,15 @@ internal fun ShowDetailScreen(
                             if (rating.isNotBlank()) add("★ $rating")
                         }
                         if (metaParts.isNotEmpty()) {
-                            Text(
-                                text = metaParts.joinToString(" · "),
-                                color = Ink.copy(alpha = 0.82f),
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Text(metaParts.joinToString(" · "), color = Ink.copy(alpha = 0.82f), fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                     }
                 }
             }
 
-            // 2. PRIMARY PLAY CTA + MONOCHROME ACTION STRIP + SYNOPSIS + GENRES/CAST
             item(key = "show-actions") {
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp)
-                        .padding(top = 6.dp, bottom = 14.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(top = 6.dp, bottom = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     HeroPrimaryButton(
@@ -453,85 +352,28 @@ internal fun ShowDetailScreen(
                         onClick = primaryPlayAction,
                         modifier = Modifier.fillMaxWidth().height(48.dp),
                     )
-
-                    // Bare monochrome secondary actions (Sources, Cast, Shuffle/Queue, Relays)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        ShowActionGlyph(
-                            icon = GlobeIcon,
-                            label = "Sources",
-                            onClick = openPrimarySources,
-                            modifier = Modifier.weight(1f),
-                        )
-                        ShowActionGlyph(
-                            icon = TvIcon,
-                            label = "Cast",
-                            onClick = {
-                                val canonicalId = if (isSeries && defaultEpisode != null) {
-                                    defaultEpisode.id
-                                } else {
-                                    "imdb:${item.imdbId}"
-                                }
-                                model.castAnyTitle(
-                                    id = canonicalId,
-                                    imdbId = item.imdbId,
-                                    type = if (isSeries) "series" else "movie",
-                                    title = item.title,
-                                    year = yearInt,
-                                    season = defaultEpisode?.season,
-                                    episode = defaultEpisode?.episode,
-                                )
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                        ShowActionGlyph(GlobeIcon, "Sources", openPrimarySources, Modifier.weight(1f))
+                        ShowActionGlyph(TvIcon, "Cast", {
+                            model.castAnyTitle(primaryCanonicalId, item.imdbId, mediaType, item.title, yearInt, defaultEpisode?.season, defaultEpisode?.episode)
+                        }, Modifier.weight(1f))
                         if (isSeries && allEpisodes.isNotEmpty()) {
-                            ShowActionGlyph(
-                                icon = ShuffleIcon,
-                                label = "Shuffle",
-                                onClick = {
-                                    if (!externalPlayBusy) {
-                                        model.startCatalogSeriesQueue(
-                                            imdbId = item.imdbId,
-                                            title = item.title,
-                                            year = yearInt,
-                                            posterUrl = posterUrl.orEmpty(),
-                                            episodes = allEpisodes,
-                                            startSeason = defaultEpisode?.season ?: 1,
-                                            startEpisode = defaultEpisode?.episode ?: 1,
-                                            shuffle = true,
-                                        )
-                                    }
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
-                        } else {
-                            ShowActionGlyph(
-                                icon = QueueMusicIcon,
-                                label = "Queue",
-                                onClick = {
-                                    val q = VideoQueueItem.fromCatalogMovie(
-                                        imdbId = item.imdbId,
-                                        title = item.title,
-                                        year = yearInt,
-                                        posterUrl = posterUrl.orEmpty(),
+                            ShowActionGlyph(ShuffleIcon, "Shuffle", {
+                                if (!externalPlayBusy) {
+                                    model.startCatalogSeriesQueue(
+                                        item.imdbId, item.title, yearInt, posterUrl.orEmpty(), allEpisodes,
+                                        defaultEpisode?.season ?: 1, defaultEpisode?.episode ?: 1, shuffle = true,
                                     )
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    model.enqueueVideo(q)
-                                },
-                                modifier = Modifier.weight(1f),
-                            )
+                                }
+                            }, Modifier.weight(1f))
+                        } else {
+                            ShowActionGlyph(QueueMusicIcon, "Queue", {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                model.enqueueVideo(VideoQueueItem.fromCatalogMovie(item.imdbId, item.title, yearInt, posterUrl.orEmpty()))
+                            }, Modifier.weight(1f))
                         }
-                        ShowActionGlyph(
-                            icon = SearchIcon,
-                            label = "Relays",
-                            onClick = onFindOnPearTube,
-                            modifier = Modifier.weight(1f),
-                        )
+                        ShowActionGlyph(SearchIcon, "Relays", onFindOnPearTube, Modifier.weight(1f))
                     }
-
                     if (description.isNotBlank()) {
                         Text(
                             text = description,
@@ -543,46 +385,26 @@ internal fun ShowDetailScreen(
                             modifier = Modifier.clickable { expandSynopsis = !expandSynopsis },
                         )
                     }
-
-                    // Clickable editorial genre + cast metadata lines (no decorative pill clutter)
                     if (genres.isNotEmpty()) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             genres.take(4).forEachIndexed { idx, g ->
                                 if (idx > 0) Text("·", color = Dim, fontSize = 12.5.sp)
-                                Text(
-                                    text = g,
-                                    color = atmosphere.subtleAccent,
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.clickable { onSelectGenre(g) },
-                                )
+                                Text(g, color = atmosphere.subtleAccent, fontSize = 12.5.sp, fontWeight = FontWeight.Medium, modifier = Modifier.clickable { onSelectGenre(g) })
                             }
                         }
                     }
                     if (cast.isNotEmpty()) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text("Starring:", color = Dim, fontSize = 12.sp)
                             cast.take(5).forEachIndexed { idx, actor ->
                                 if (idx > 0) Text("·", color = Dim, fontSize = 12.sp)
-                                Text(
-                                    text = actor,
-                                    color = Ink.copy(alpha = 0.80f),
-                                    fontSize = 12.sp,
-                                    modifier = Modifier.clickable { onSearchCast(actor) },
-                                )
+                                Text(actor, color = Ink.copy(alpha = 0.80f), fontSize = 12.sp, modifier = Modifier.clickable { onSearchCast(actor) })
                             }
                         }
                     }
                 }
             }
 
-            // 3. "UP NEXT" EPISODE SPOTLIGHT CARD (for TV Series)
             if (isSeries && defaultEpisode != null) {
                 item(key = "show-up-next") {
                     UpNextSpotlightCard(
@@ -591,129 +413,67 @@ internal fun ShowDetailScreen(
                         fallbackBackdrop = backdropBitmap,
                         onPlay = primaryPlayAction,
                         onSources = openPrimarySources,
-                        modifier = Modifier
-                            .padding(horizontal = 20.dp)
-                            .padding(bottom = 16.dp),
+                        modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = 16.dp),
                     )
                 }
             }
 
-            // 4. SEASON HEADER + SPOILER SHIELD TOGGLE (rendered inline so it never hides behind Top Bar)
             if (isSeries && seasons.isNotEmpty()) {
                 item(key = "show-season-header") {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 20.dp, vertical = 10.dp),
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                        val seasonLabel = if (selectedSeason == 0) "Specials" else "Season $selectedSeason"
-                        Row(
-                            modifier = Modifier
-                                .cardSurface(PillShape)
-                                .then(
-                                    if (seasons.size > 1) Modifier.tactilePress { showSeasonSheet = true }
-                                    else Modifier,
-                                )
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = seasonLabel,
-                                color = Ink,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = "· ${seasonEpisodes.size}",
-                                color = Dim,
-                                fontSize = 12.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                style = TabularNumStyle,
-                            )
-                            if (seasons.size > 1) {
-                                Icon(ChevronDownIcon, null, tint = Pearl, modifier = Modifier.size(16.dp))
-                            }
-                        }
-
-                        Spacer(Modifier.weight(1f))
-
-                        // Infuse 8-inspired Spoiler Shield toggle
-                        Row(
-                            modifier = Modifier
-                                .clip(PillShape)
-                                .background(if (hideSpoilers) Pearl else CardBg)
-                                .tactilePress { hideSpoilers = !hideSpoilers }
-                                .padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            Box(
+                            Row(
                                 modifier = Modifier
-                                    .size(6.dp)
-                                    .clip(CircleShape)
-                                    .background(if (hideSpoilers) PearlInk else Dim),
-                            )
-                            Text(
-                                text = if (hideSpoilers) "Spoilers hidden" else "Hide spoilers",
-                                color = if (hideSpoilers) PearlInk else Dim,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
+                                    .cardSurface(PillShape)
+                                    .then(if (seasons.size > 1) Modifier.tactilePress { showSeasonSheet = true } else Modifier)
+                                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(if (selectedSeason == 0) "Specials" else "Season $selectedSeason", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                                Text("· ${seasonEpisodes.size}", color = Dim, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, style = TabularNumStyle)
+                                if (seasons.size > 1) Icon(ChevronDownIcon, null, tint = Pearl, modifier = Modifier.size(16.dp))
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Row(
+                                modifier = Modifier
+                                    .clip(PillShape)
+                                    .background(if (hideSpoilers) Pearl else CardBg)
+                                    .tactilePress { hideSpoilers = !hideSpoilers }
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Box(Modifier.size(6.dp).clip(CircleShape).background(if (hideSpoilers) PearlInk else Dim))
+                                Text(if (hideSpoilers) "Spoilers hidden" else "Hide spoilers", color = if (hideSpoilers) PearlInk else Dim, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                            }
                         }
                         HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                     }
                 }
 
-                // 5. FULL-WIDTH NETFLIX / MEDIASTORM EPISODE CARDS (with Spoiler Shield support)
                 itemsIndexed(seasonEpisodes, key = { _, ep -> "show-ep-${ep.season}-${ep.episode}" }) { idx, ep ->
-                    val epQueueItem = VideoQueueItem.fromCatalogEpisode(
-                        imdbId = item.imdbId,
-                        showTitle = item.title,
-                        year = yearInt,
-                        ep = ep,
-                        posterUrl = ep.thumbnail.ifBlank { posterUrl.orEmpty() },
-                    )
-                    val startFromEp: () -> Unit = {
-                        model.startCatalogSeriesQueue(
-                            imdbId = item.imdbId,
-                            title = item.title,
-                            year = yearInt,
-                            posterUrl = posterUrl.orEmpty(),
-                            episodes = allEpisodes,
-                            startSeason = ep.season,
-                            startEpisode = ep.episode,
-                            shuffle = false,
-                        )
-                    }
+                    val epQueueItem = VideoQueueItem.fromCatalogEpisode(item.imdbId, item.title, yearInt, ep, ep.thumbnail.ifBlank { posterUrl.orEmpty() })
                     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
-                        if (idx > 0) {
-                            HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
-                        }
+                        if (idx > 0) HorizontalDivider(thickness = 0.5.dp, color = ListDivider)
                         ScreeningRoomEpisodeCard(
                             ep = ep,
                             showRuntime = runtime,
                             fallbackBackdrop = backdropBitmap,
                             spoilerShield = hideSpoilers && !ep.inLibrary,
-                            onPlay = startFromEp,
+                            onPlay = {
+                                model.startCatalogSeriesQueue(item.imdbId, item.title, yearInt, posterUrl.orEmpty(), allEpisodes, ep.season, ep.episode, shuffle = false)
+                            },
                             onQueue = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                 model.enqueueVideo(epQueueItem)
                             },
                             onSources = {
-                                model.openSourcesPicker(
-                                    id = ep.id,
-                                    imdbId = item.imdbId,
-                                    type = "series",
-                                    title = item.title,
-                                    year = yearInt,
-                                    season = ep.season,
-                                    episode = ep.episode,
-                                )
+                                model.openSourcesPicker(ep.id, item.imdbId, "series", item.title, yearInt, ep.season, ep.episode)
                             },
                         )
                     }
@@ -732,7 +492,6 @@ internal fun ShowDetailScreen(
             }
         }
 
-        // 6. STICKY MORPHING TOP BAR (fades in Title + compact Play pill as hero scrolls out)
         val topBarAlpha = ((collapseFraction - 0.50f) / 0.35f).coerceIn(0f, 1f)
         Row(
             modifier = Modifier
@@ -745,32 +504,15 @@ internal fun ShowDetailScreen(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(Bg.copy(alpha = 0.65f))
-                    .semantics { contentDescription = "Back" }
-                    .tactilePress(onClick = onDismiss),
+                modifier = Modifier.size(38.dp).clip(CircleShape).background(Bg.copy(alpha = 0.65f)).semantics { contentDescription = "Back" }.tactilePress(onClick = onDismiss),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(BackIcon, null, tint = Ink, modifier = Modifier.size(19.dp))
             }
-            Text(
-                text = item.title,
-                color = Ink.copy(alpha = topBarAlpha),
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
+            Text(item.title, color = Ink.copy(alpha = topBarAlpha), fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             if (topBarAlpha > 0.65f) {
                 Row(
-                    modifier = Modifier
-                        .clip(PillShape)
-                        .background(Pearl)
-                        .tactilePress(enabled = !externalPlayBusy, onClick = primaryPlayAction)
-                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                    modifier = Modifier.clip(PillShape).background(Pearl).tactilePress(enabled = !externalPlayBusy, onClick = primaryPlayAction).padding(horizontal = 14.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
@@ -781,7 +523,6 @@ internal fun ShowDetailScreen(
         }
     }
 
-    // Half-Height Season Progress Sheet (scrollable for long-running shows like Simpsons/Doctor Who)
     if (showSeasonSheet) {
         ModalBottomSheet(
             onDismissRequest = { showSeasonSheet = false },
@@ -792,19 +533,10 @@ internal fun ShowDetailScreen(
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         ) {
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 16.dp),
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                EngravedSectionHeader(
-                    index = "SEASONS",
-                    title = item.title,
-                    statusText = "${seasons.size} AVAILABLE",
-                    statusColor = Pearl,
-                )
+                EngravedSectionHeader("SEASONS", item.title, "${seasons.size} AVAILABLE", Pearl)
                 seasons.forEach { seasonNum ->
                     val eps = allEpisodes.filter { it.season == seasonNum }
                     val savedCount = eps.count { it.inLibrary }
@@ -814,21 +546,13 @@ internal fun ShowDetailScreen(
                             .fillMaxWidth()
                             .clip(CardShape)
                             .background(if (isSel) Pearl else CardBg)
-                            .tactilePress {
-                                selectedSeason = seasonNum
-                                showSeasonSheet = false
-                            }
+                            .tactilePress { selectedSeason = seasonNum; showSeasonSheet = false }
                             .padding(horizontal = 16.dp, vertical = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(
-                                text = if (seasonNum == 0) "Specials" else "Season $seasonNum",
-                                color = if (isSel) PearlInk else Ink,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                            Text(if (seasonNum == 0) "Specials" else "Season $seasonNum", color = if (isSel) PearlInk else Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
                             Text(
                                 text = buildString {
                                     append("${eps.size} ${if (eps.size == 1) "episode" else "episodes"}")
@@ -838,9 +562,7 @@ internal fun ShowDetailScreen(
                                 fontSize = 12.sp,
                             )
                         }
-                        if (isSel) {
-                            Icon(CheckIcon, null, tint = PearlInk, modifier = Modifier.size(18.dp))
-                        }
+                        if (isSel) Icon(CheckIcon, null, tint = PearlInk, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -849,28 +571,14 @@ internal fun ShowDetailScreen(
 }
 
 @Composable
-private fun ShowActionGlyph(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
+private fun ShowActionGlyph(icon: ImageVector, label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     Column(
-        modifier = modifier
-            .clip(ControlShape)
-            .tactilePress(onClick = onClick)
-            .padding(vertical = 8.dp),
+        modifier = modifier.clip(ControlShape).tactilePress(onClick = onClick).padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Icon(icon, label, tint = Ink, modifier = Modifier.size(20.dp))
-        Text(
-            text = label,
-            color = Dim,
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-        )
+        Text(label, color = Dim, fontSize = 11.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
 
@@ -883,79 +591,29 @@ private fun UpNextSpotlightCard(
     onSources: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val thumbUrl = ep.thumbnail.takeIf { it.isNotBlank() }
-    val thumbBitmap by produceState<ImageBitmap?>(
-        initialValue = thumbUrl?.let { ExternalImageCache.get(it) },
-        key1 = thumbUrl,
-    ) {
-        value = if (thumbUrl != null) ExternalImageCache.load(thumbUrl) else null
-    }
-    val shape = RoundedCornerShape(16.dp)
+    val thumbBitmap = rememberExternalBitmap(ep.thumbnail)
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .cardSurface(shape)
-            .tactilePress(onClick = onPlay)
-            .padding(12.dp),
+        modifier = modifier.fillMaxWidth().cardSurface(RoundedCornerShape(16.dp)).tactilePress(onClick = onPlay).padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Box(
-            modifier = Modifier
-                .width(108.dp)
-                .height(62.dp)
-                .clip(RoundedCornerShape(9.dp))
-                .background(CardBg)
-                .opticalFrame(RoundedCornerShape(9.dp)),
+            modifier = Modifier.width(108.dp).height(62.dp).clip(RoundedCornerShape(9.dp)).background(CardBg).opticalFrame(RoundedCornerShape(9.dp)),
             contentAlignment = Alignment.Center,
         ) {
-            val art = thumbBitmap ?: fallbackBackdrop
-            if (art != null) {
-                Image(
-                    bitmap = art,
-                    contentDescription = ep.title,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
+            (thumbBitmap ?: fallbackBackdrop)?.let { art ->
+                Image(art, ep.title, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
             }
-            Box(
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(CircleShape)
-                    .background(Pearl),
-                contentAlignment = Alignment.Center,
-            ) {
+            Box(Modifier.size(28.dp).clip(CircleShape).background(Pearl), contentAlignment = Alignment.Center) {
                 Icon(PlayIcon, null, tint = PearlInk, modifier = Modifier.size(16.dp))
             }
         }
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                text = "UP NEXT · ${ep.codeLabel}",
-                color = Pearl.copy(alpha = 0.78f),
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.9.sp,
-            )
-            Text(
-                text = ep.title.ifBlank { "Episode ${ep.episode}" },
-                color = Ink,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (showRuntime.isNotBlank()) {
-                Text(text = showRuntime, color = Dim, fontSize = 11.5.sp, maxLines = 1)
-            }
+            Text("UP NEXT · ${ep.codeLabel}", color = Pearl.copy(alpha = 0.78f), fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, letterSpacing = 0.9.sp)
+            Text(ep.title.ifBlank { "Episode ${ep.episode}" }, color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (showRuntime.isNotBlank()) Text(showRuntime, color = Dim, fontSize = 11.5.sp, maxLines = 1)
         }
-        Box(
-            modifier = Modifier
-                .clip(PillShape)
-                .background(CardBg)
-                .tactilePress(onClick = onSources)
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-        ) {
+        Box(modifier = Modifier.clip(PillShape).background(CardBg).tactilePress(onClick = onSources).padding(horizontal = 10.dp, vertical = 6.dp)) {
             Text("Sources", color = Ink, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
         }
     }
@@ -972,197 +630,14 @@ private fun ScreeningRoomEpisodeCard(
     onSources: () -> Unit,
 ) {
     var revealSpoiler by remember(ep.id, spoilerShield) { mutableStateOf(false) }
-    var expandSynopsis by remember(ep.id) { mutableStateOf(false) }
-    val masked = spoilerShield && !revealSpoiler
-    val thumbUrl = ep.thumbnail.takeIf { it.isNotBlank() }
-    val thumbBitmap by produceState<ImageBitmap?>(
-        initialValue = thumbUrl?.let { ExternalImageCache.get(it) },
-        key1 = thumbUrl,
-    ) {
-        value = if (thumbUrl != null) ExternalImageCache.load(thumbUrl) else null
-    }
-    val stillShape = RoundedCornerShape(10.dp)
-    val airDate = remember(ep.released) { formatShowAirDate(ep.released) }
-    val metaLine = remember(airDate, showRuntime) {
-        listOf(showRuntime, airDate).filter { it.isNotBlank() }.joinToString(" · ")
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onPlay)
-            .padding(vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-            Box(
-                modifier = Modifier
-                    .width(146.dp)
-                    .height(82.dp)
-                    .clip(stillShape)
-                    .background(CardElevated)
-                    .semantics { contentDescription = "Play ${ep.codeLabel}" },
-                contentAlignment = Alignment.Center,
-            ) {
-                val still = thumbBitmap
-                val imgMod = if (masked) Modifier.fillMaxSize().blur(16.dp) else Modifier.fillMaxSize()
-                when {
-                    still != null -> Image(still, ep.title, contentScale = ContentScale.Crop, modifier = imgMod)
-                    fallbackBackdrop != null -> Image(fallbackBackdrop, ep.title, contentScale = ContentScale.Crop, alpha = 0.50f, modifier = imgMod)
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                0.0f to Color.Transparent,
-                                0.55f to Bg.copy(alpha = 0.25f),
-                                1.0f to Bg.copy(alpha = 0.72f),
-                            ),
-                        ),
-                )
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(Bg.copy(alpha = 0.62f))
-                        .border(1.dp, Pearl.copy(alpha = 0.85f), CircleShape),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Icon(PlayIcon, null, tint = Pearl, modifier = Modifier.size(18.dp))
-                }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomStart)
-                        .padding(6.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Bg.copy(alpha = 0.80f))
-                        .padding(horizontal = 5.dp, vertical = 2.dp),
-                ) {
-                    Text(
-                        text = ep.codeLabel,
-                        color = Ink,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-                if (ep.inLibrary) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(6.dp)
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(Accent),
-                    )
-                }
-            }
-
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = "${ep.episode}. ${ep.title.ifBlank { "Episode ${ep.episode}" }}",
-                    color = Ink,
-                    fontSize = 14.5.sp,
-                    lineHeight = 19.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (metaLine.isNotBlank() || ep.inLibrary) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (metaLine.isNotBlank()) {
-                            Text(metaLine, color = Dim, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        if (ep.inLibrary) {
-                            Text(
-                                text = if (metaLine.isNotBlank()) "· Saved" else "Saved",
-                                color = Accent,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-                    }
-                }
-                Row(
-                    modifier = Modifier.padding(top = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .clip(PillShape)
-                            .background(CardBg)
-                            .tactilePress(onClick = onSources)
-                            .padding(horizontal = 10.dp, vertical = 5.dp),
-                    ) {
-                        Text("Sources", color = Ink.copy(alpha = 0.88f), fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .background(CardBg)
-                            .semantics { contentDescription = "Queue ${ep.codeLabel}" }
-                            .tactilePress(onClick = onQueue),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(QueueMusicIcon, null, tint = Dim, modifier = Modifier.size(15.dp))
-                    }
-                }
-            }
-        }
-
-        if (ep.overview.isNotBlank()) {
-            if (masked) {
-                Text(
-                    text = "Spoiler hidden · Tap to reveal synopsis",
-                    color = Dim.copy(alpha = 0.72f),
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.clickable { revealSpoiler = true },
-                )
-            } else {
-                Text(
-                    text = ep.overview,
-                    color = Dim,
-                    fontSize = 13.sp,
-                    lineHeight = 18.5.sp,
-                    maxLines = if (expandSynopsis) Int.MAX_VALUE else 3,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.clickable { expandSynopsis = !expandSynopsis },
-                )
-            }
-        }
-    }
-}
-
-private fun formatShowAirDate(raw: String): String {
-    val clean = raw.trim().take(10)
-    if (clean.length != 10 || clean[4] != '-' || clean[7] != '-') return raw.trim().take(12)
-    val year = clean.substring(0, 4)
-    val month = when (clean.substring(5, 7)) {
-        "01" -> "Jan"
-        "02" -> "Feb"
-        "03" -> "Mar"
-        "04" -> "Apr"
-        "05" -> "May"
-        "06" -> "Jun"
-        "07" -> "Jul"
-        "08" -> "Aug"
-        "09" -> "Sep"
-        "10" -> "Oct"
-        "11" -> "Nov"
-        "12" -> "Dec"
-        else -> return clean
-    }
-    val day = clean.substring(8, 10).trimStart('0').ifEmpty { "1" }
-    return "$month $day, $year"
+    NetflixEpisodeCard(
+        ep = ep,
+        showRuntime = showRuntime,
+        fallbackBackdrop = fallbackBackdrop,
+        onPlay = onPlay,
+        onQueue = onQueue,
+        onSources = onSources,
+        spoilerMasked = spoilerShield && !revealSpoiler,
+        onRevealSpoiler = { revealSpoiler = true },
+    )
 }

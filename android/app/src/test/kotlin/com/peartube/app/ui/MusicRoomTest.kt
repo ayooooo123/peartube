@@ -39,7 +39,6 @@ import com.peartube.app.YtmSongItem
 import com.peartube.app.fold
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ThreadContextElement
 import kotlinx.coroutines.joinAll
@@ -85,15 +84,7 @@ class MusicRoomTest {
         ExternalDiscoveryApi.clearnetRequestHook = null
     }
 
-    // AppModel.onCleared only unregisters the receiver; release the worker as in LanTvDiscoveryModelTest.
-    private fun release(model: AppModel) {
-        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
-        model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
-    }
+    private fun release(model: AppModel) = releaseUiModel(model)
 
     private fun song(key: String, title: String, artist: String = "Artist A", album: String = "Album A", local: Boolean = true,
         source: String = "", seeders: Int = 0, swarmState: String = "discovering") = Entry(
@@ -105,7 +96,7 @@ class MusicRoomTest {
     private fun start(setUp: (AppModel) -> Unit): AppModel {
         ExternalDiscoveryApi.clearnetRequestHook = { throw CancellationException("network disabled in test") }
         activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().windowFocusChanged(true).get()
-        File(activity.filesDir, "ui-prefs.json").writeText(JSONObject().put("onboardingCompleted", true).toString())
+        seedOnboardingCompleted(activity)
         val model = AppModel(activity.application).also { models += it }
         setUp(model)
         val host = PlayerHost(activity)
@@ -131,7 +122,7 @@ class MusicRoomTest {
         Thread.sleep(200) // a late racing save would land here
     }
 
-    private fun exists(matcher: SemanticsMatcher) = rule.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+    private fun exists(matcher: SemanticsMatcher) = rule.nodeExists(matcher)
     private fun press(matcher: SemanticsMatcher) {
         rule.onAllNodes(matcher).onFirst().performClick()
         rule.waitForIdle()
@@ -143,14 +134,7 @@ class MusicRoomTest {
             it.recentSongs.value = listOf(SavedSongRecord(id = "r-1", title = "Song 1", artist = "Artist A", entryKey = "a-1"))
         }
         fun capture(frame: Int) {
-            rule.waitForIdle()
-            val window = activity.window.decorView
-            val image = android.graphics.Bitmap.createBitmap(window.width, window.height, android.graphics.Bitmap.Config.ARGB_8888)
-            rule.runOnIdle { window.draw(android.graphics.Canvas(image)) }
-            File("build/music").apply { mkdirs() }.resolve("at-$frame.png").outputStream().use {
-                image.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
-            }
-            image.recycle()
+            rule.captureWindowPng(activity.window.decorView, "build/music", "at-$frame.png")
         }
         capture(1)
         model.openMusicLibrary(ListenTab.Albums)
@@ -354,8 +338,13 @@ class MusicRoomTest {
         }
         // Exercise the real resolver with cached results for offline fallback and recovery.
         @Suppress("UNCHECKED_CAST")
-        fun <T> cache(field: String) = ExternalDiscoveryApi::class.java.getDeclaredField(field)
-            .apply { isAccessible = true }.get(ExternalDiscoveryApi) as MutableMap<String, Pair<Long, T>>
+        fun <T> cache(field: String): MutableMap<String, Pair<Long, T>> {
+            val cache = ExternalDiscoveryApi::class.java.getDeclaredField(field)
+                .apply { isAccessible = true }.get(ExternalDiscoveryApi)
+            // Restore just the fixture keys with their original timestamps; TtlCache only exposes clear().
+            return cache.javaClass.getDeclaredField("map")
+                .apply { isAccessible = true }.get(cache) as MutableMap<String, Pair<Long, T>>
+        }
         val searches = cache<YtmSearchResult>("ytmSearchCache")
         val pages = cache<YtmArtistPage>("ytmArtistCache")
         val query = "ytm:${name.lowercase()}"

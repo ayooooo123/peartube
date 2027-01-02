@@ -10,19 +10,10 @@ import { join } from 'node:path'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
 import { createApi } from '../src/http.js'
+import { until } from './helpers/common.mjs'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'peartube-failover-'))
 const sha = (b) => createHash('sha256').update(b).digest('hex')
-
-async function until(fn, ms = 180_000) {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error('timed out')
-    await new Promise((resolve) => setTimeout(resolve, 250))
-  }
-}
 
 test(
   'after a failover, entry health reports the discovery verdict of the serving copy topic',

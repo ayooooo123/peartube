@@ -10,7 +10,6 @@ import java.net.ProxySelector
 import java.net.Socket
 import java.net.URL
 import java.util.Locale
-import java.security.SecureRandom
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.HttpsURLConnection

@@ -7,17 +7,18 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use futures_channel::mpsc::{UnboundedReceiver, unbounded};
-use peartube::personal_files::{load_file, save_file};
+use peartube::personal_files::{load_file, normalize_ts_ms, save_file};
+use peartube::playback::now_epoch_ms;
 use peartube::soundfont;
 use peartube::worker::{AccountMusicStatePlan, DATA_DIR, Entry};
 use player::{AppleBackend, AudioOutputMode, Event, Player, PlayerOptions, State};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::catalog::{AlbumTile, Catalog, TrackRow, fold, monogram, sleeve_hash, track_name, track_no};
+use crate::catalog::{AlbumTile, Catalog, TrackRow, fold, monogram, sleeve_hash, track_artist, track_name, track_no};
 use crate::liked_songs::{SavedSongRecord, canonical_song_id_with_fallback};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,26 +83,16 @@ impl TrackItem {
         album
             .items
             .iter()
-            .map(|item| {
-                let artist = item
-                    .entry
-                    .music
-                    .as_ref()
-                    .and_then(|m| m.artist.as_deref())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| album.artist.clone());
-                TrackItem {
-                    entry: item.entry.clone(),
-                    title: track_name(&item.entry),
-                    artist,
-                    album: album.album.clone(),
-                    album_key: album.key.clone(),
-                    hue: album.hue,
-                    seed: album.seed,
-                    monogram: album.monogram.clone(),
-                    track_no: track_no(&item.entry),
-                }
+            .map(|item| TrackItem {
+                entry: item.entry.clone(),
+                title: track_name(&item.entry),
+                artist: track_artist(&item.entry, &album.artist),
+                album: album.album.clone(),
+                album_key: album.key.clone(),
+                hue: album.hue,
+                seed: album.seed,
+                monogram: album.monogram.clone(),
+                track_no: track_no(&item.entry),
             })
             .collect()
     }
@@ -240,21 +231,6 @@ pub struct MusicQueue {
     tapped: bool,
 }
 
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn normalize_ts_ms(ts: u64) -> u64 {
-    if (1_000_000_000..100_000_000_000).contains(&ts) {
-        ts.saturating_mul(1000)
-    } else {
-        ts
-    }
-}
-
 fn remap_remote_order(
     remote_order: &[usize],
     remote_index: usize,
@@ -293,10 +269,7 @@ fn remap_remote_order(
 }
 
 fn default_seed() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x9e37_79b9_7f4a_7c15)
+    peartube::video_queue::random_seed()
 }
 
 /// Failed tracks that shuffle skips in a row before it stops on the error, as Android's MAX_SHUFFLE_SKIPS.

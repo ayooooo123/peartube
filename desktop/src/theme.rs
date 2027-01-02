@@ -2,7 +2,7 @@
 //! grounds, warm pearl highlights, luminous violet accent, and refined 12px radii.
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, ColorSpace, Div, Hsla, IntoElement, ParentElement, Styled, div, hsla, linear_color_stop, linear_gradient, px, relative, rgb};
+use gpui_kit::{App, ColorSpace, Div, FontWeight, Hsla, ImageFormat, IntoElement, ParentElement, SharedString, Styled, div, hsla, linear_color_stop, linear_gradient, px, relative, rgb};
 
 include!("tokens_gen.rs");
 
@@ -11,45 +11,34 @@ pub const GLASS_BG: Hsla = Hsla { h: 228.0 / 360.0, s: 0.24, l: 0.14, a: 0.72 };
 pub const GLASS_PANEL_BG: Hsla = Hsla { h: 228.0 / 360.0, s: 0.26, l: 0.08, a: 0.94 };
 
 /// Dense list and header separator hairline (`DIVIDER` at `DIVIDER_ALPHA`).
-#[allow(dead_code)]
 pub fn divider() -> Hsla {
     Hsla::from(rgb(DIVIDER)).opacity(DIVIDER_ALPHA)
 }
 
 /// WCAG 1.4.11 resting boundary for text inputs (`FIELD_EDGE`, >= 3:1 on dark surfaces).
-#[allow(dead_code)]
 pub fn field_edge() -> Hsla {
     rgb(FIELD_EDGE).into()
 }
 
 /// Faint optical hairline framing bare artwork against dark grounds (`ART_EDGE` at `ART_EDGE_ALPHA`).
-#[allow(dead_code)]
 pub fn art_edge() -> Hsla {
     Hsla::from(rgb(ART_EDGE)).opacity(ART_EDGE_ALPHA)
 }
 
 /// 1px boundary for unscrimmed floating surfaces (`FLOAT_EDGE` at `FLOAT_EDGE_ALPHA`).
-#[allow(dead_code)]
 pub fn float_edge() -> Hsla {
     Hsla::from(rgb(FLOAT_EDGE)).opacity(FLOAT_EDGE_ALPHA)
 }
 
 /// High-contrast hairline for controls drawn over video or hero art (`OVER_VIDEO_EDGE` at `OVER_VIDEO_EDGE_ALPHA`).
-#[allow(dead_code)]
 pub fn over_video_edge() -> Hsla {
     Hsla::from(rgb(OVER_VIDEO_EDGE)).opacity(OVER_VIDEO_EDGE_ALPHA)
 }
 
 /// Borderless resting card surface (`CARD_ELEVATED`, 1.25:1 against `BG`).
 /// Nested child blocks inside a `card_surface()` must step down to `CARD` or `BG`.
-#[allow(dead_code)]
 pub fn card_surface() -> Div {
     div().bg(rgb(CARD_ELEVATED))
-}
-
-#[allow(dead_code)]
-pub fn glass_pill_bg() -> Hsla {
-    hsla(0., 0., 1., 0.06)
 }
 
 /// 1px top specular catch line giving obsidian-glass panels machined edge depth.
@@ -67,6 +56,18 @@ pub fn specular_top_edge() -> impl IntoElement {
 /// Crisp circular status LED dot for hardware telemetry & patch bay nodes.
 pub fn status_led(color: u32) -> impl IntoElement {
     div().size(px(6.)).rounded(px(99.)).bg(rgb(color))
+}
+
+pub fn badge_pill(text: impl Into<SharedString>, color: u32, bg: Hsla) -> Div {
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded(px(6.))
+        .bg(bg)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(color))
+        .child(text.into())
 }
 
 /// 4-band piecewise-cubic top-to-bottom scrim matching the Andreas Larsen curve
@@ -94,6 +95,22 @@ pub fn cubic_scrim(base: Hsla, max_alpha: f32) -> impl IntoElement {
                 .color_space(ColorSpace::Srgb),
             )
         }))
+}
+
+pub fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some(ImageFormat::Png);
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Some(ImageFormat::Jpeg);
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(ImageFormat::Webp);
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some(ImageFormat::Gif);
+    }
+    None
 }
 
 pub fn apply(cx: &mut App) {

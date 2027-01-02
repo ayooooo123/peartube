@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// LUMEN Cinema v2 tvOS design tokens sourced directly from `PTGeneratedTokens` (`design/tokens.json`).
 enum TvColor {
     static let bg = Color(tvHex: PTGeneratedTokens.bgHex)
     static let surface = Color(tvHex: PTGeneratedTokens.surfaceHex)
@@ -22,12 +21,6 @@ enum TvColor {
     static let floatEdge = Color(tvHex: PTGeneratedTokens.floatEdgeHex, alpha: PTGeneratedTokens.floatEdgeAlpha)
     static let overVideoEdge = Color(tvHex: PTGeneratedTokens.overVideoEdgeHex, alpha: PTGeneratedTokens.overVideoEdgeAlpha)
 
-    static let sourceYoutube = Color(tvHex: PTGeneratedTokens.sourceYoutubeHex)
-    static let sourceRumble = Color(tvHex: PTGeneratedTokens.sourceRumbleHex)
-    static let sourceOdysee = Color(tvHex: PTGeneratedTokens.sourceOdyseeHex)
-    static let sourcePeerTube = Color(tvHex: PTGeneratedTokens.sourcePeerTubeHex)
-
-    /// Gentle top readability gradient behind the floating frosted-glass top navigation bar.
     static var topScrim: LinearGradient {
         LinearGradient(
             stops: [
@@ -40,7 +33,6 @@ enum TvColor {
         )
     }
 
-    /// Vivid Velvet left vignette — preserves 55%+ of bright right-side backdrop artwork.
     static var heroSideScrim: LinearGradient {
         LinearGradient(
             stops: [
@@ -54,7 +46,6 @@ enum TvColor {
         )
     }
 
-    /// Smooth cubic bottom scrim matching `design/tokens.json` (`heroBottomScrimCurve`).
     static func bottomScrim(maxAlpha: Double = 0.96) -> LinearGradient {
         LinearGradient(
             stops: PTGeneratedTokens.heroBottomScrimCurve.map { stop, alpha in
@@ -83,7 +74,6 @@ enum TvStroke {
 }
 
 extension View {
-    /// Borderless tonal panel or card surface (`TvColor.raised` default on `bg`/`surface`).
     func tvPanel(
         fill: Color = TvColor.raised,
         cornerRadius: CGFloat = 22
@@ -115,7 +105,6 @@ extension Color {
     }
 }
 
-/// Apple TV+ pearl focus pill button style (inverts to warm pearl on focus with smooth elevation).
 struct TvActionPillButtonStyle: ButtonStyle {
     var primary: Bool = false
     var compact: Bool = false
@@ -145,7 +134,6 @@ struct TvActionPillButtonStyle: ButtonStyle {
     }
 }
 
-/// Compact focusable chip style (genres, Recent Searches, Watch History filters).
 struct TvChipButtonStyle: ButtonStyle {
     var selected: Bool = false
     var fill: Color = TvColor.raised
@@ -175,7 +163,6 @@ struct TvChipButtonStyle: ButtonStyle {
     }
 }
 
-/// Borderless card button style for custom poster / episode / widescreen artwork cards (zero stock tvOS gray box).
 struct TvPlainCardButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label

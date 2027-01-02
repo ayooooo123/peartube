@@ -20,7 +20,6 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import com.peartube.app.AppModel
 import com.peartube.app.ExternalDiscoveryApi
-import com.peartube.app.FreshSessionNetwork
 import com.peartube.app.GLOBAL_RADIO_SOURCE_LABEL
 import com.peartube.app.ListenTab
 import com.peartube.app.PeekTarget
@@ -37,6 +36,7 @@ import com.peartube.shared.ActiveEngineBridge
 import com.peartube.shared.BareRpcWire
 import com.peartube.shared.CompactDecoder
 import com.peartube.shared.CompactEncoder
+import com.peartube.shared.ControlReq
 import com.peartube.shared.EngineBridge
 import com.peartube.shared.EngineTransport
 import com.peartube.shared.IpcByteSource
@@ -47,7 +47,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.awaitCancellation
@@ -74,13 +73,10 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadows.ShadowNetwork
 import java.io.File
-import java.io.IOException
 import java.nio.ByteBuffer
 import java.time.Duration
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
@@ -236,6 +232,8 @@ class SongWithNoDeviceTest {
     /** The songs whose bytes the player asked for, in order. */
     private val opened = CopyOnWriteArrayList<String>()
 
+    @Volatile private var radioReply: CompletableDeferred<Unit>? = null
+
     private val media = object : EngineTransport {
         val client = CompletableDeferred<(ByteArray) -> Unit>()
         override val supportsBinaryRpc: Boolean = true
@@ -245,6 +243,23 @@ class SongWithNoDeviceTest {
             val id = dec.uint()
             val enc = CompactEncoder(256)
             when (dec.uint()) {
+                PearTubeIpcCommands.CONTROL_CALL -> {
+                    if (dec.uint() != 0L || ControlReq.decode(dec.buffer()).method != "discover.music.radio") return
+                    val reply = radioReply
+                    // Delay only the offline radio response, never the media requests on the same transport.
+                    transportScope.launch {
+                        reply?.await()
+                        enc.uint(BareRpcWire.TYPE_RESPONSE)
+                        enc.uint(id)
+                        enc.bool(true)
+                        enc.uint(0L)
+                        enc.utf8("no network in this test")
+                        enc.utf8("OFFLINE")
+                        enc.int(0L)
+                        client.await()(BareRpcWire.frame(enc.toByteArray()))
+                    }
+                    return
+                }
                 PearTubeIpcCommands.MEDIA_OPEN -> {
                     val request = String(data, Charsets.ISO_8859_1)
                     opened += (Engine.library + Engine.foundById).map { it.getString("key") }.first { it in request }
@@ -274,14 +289,8 @@ class SongWithNoDeviceTest {
     @After fun dispose() {
         bridge?.let(ActiveEngineBridge::clearIf)
         transportScope.cancel()
-        fun Any.field(name: String) = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)!!
-        model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+        releaseUiModel(model)
         ExternalDiscoveryApi.clearnetRequestHook = null
-        FreshSessionNetwork.connectionFactoryForTesting = null
         Engine.library = emptyList()
         Engine.foundById = emptyList()
         Engine.calls.clear()
@@ -342,17 +351,7 @@ class SongWithNoDeviceTest {
         library(*songs)
     }
 
-    /**
-     * The phone has no internet: each web request fails at its connection, once [answer] is counted down.
-     * An error from [ExternalDiscoveryApi.clearnetRequestHook] would skip the app's own handling of a failed request.
-     */
-    private fun goOffline(answer: CountDownLatch = CountDownLatch(0)) {
-        FreshSessionNetwork.connectionFactoryForTesting = { _, _ ->
-            answer.await(20, TimeUnit.SECONDS)
-            throw IOException("no network in this test")
-        }
-        ExternalDiscoveryApi.clearnetRequestHook = null
-    }
+    private fun holdRadioReply() = CompletableDeferred<Unit>().also { radioReply = it }
 
     private fun await(what: String, seconds: Long = 5, speed: Long = 1, done: () -> Boolean) {
         awaitOnAppClock(seconds, speed, { "$what; player: ${model.musicState.value.let { "${it.currentTrack?.key} ${it.error}" }}" }, done)
@@ -677,7 +676,6 @@ class SongWithNoDeviceTest {
         await("Song 1 plays") { playing("A-1") }
         library(devicesHaveIt(1, 1), nobodyHasIt(2))
         // Autoplay looks for other songs first, and finds none.
-        goOffline()
         for ((autoplay, repeat) in listOf(true to RepeatMode.Off, true to RepeatMode.One, false to RepeatMode.Off)) {
             if (model.musicState.value.autoplay != autoplay) model.music.toggleAutoplay()
             while (model.musicState.value.repeat != repeat) model.music.cycleRepeat()
@@ -941,10 +939,10 @@ class SongWithNoDeviceTest {
     }
 
     /**
-     * Song 1 plays, no device has Song 2, and autoplay looks for songs. At the count down the web search fails,
+     * Song 1 plays, no device has Song 2, and autoplay looks for songs. When released, the radio search fails,
      * and autoplay turns to the library: it finds Song 3 there, or nothing.
      */
-    private fun startAutoplaySearch(finds: Boolean): CountDownLatch {
+    private fun startAutoplaySearch(finds: Boolean): CompletableDeferred<Unit> {
         holders += listOf("A-1", "B-3")
         start(notLookedUp(1), notLookedUp(2), notLookedUp(3, album = "B"))
         if (model.musicState.value.autoplay) model.music.toggleAutoplay()
@@ -952,8 +950,7 @@ class SongWithNoDeviceTest {
         model.music.playTrackList(songs.take(2), 0, "Album A", shuffleOn = false)
         await("Song 1 plays") { playing("A-1") }
         library(devicesHaveIt(1, 1), nobodyHasIt(2), if (finds) notLookedUp(3, album = "B") else nobodyHasIt(3, album = "B"))
-        val answer = CountDownLatch(1)
-        goOffline(answer)
+        val answer = holdRadioReply()
         model.music.toggleAutoplay()
         return answer
     }
@@ -963,7 +960,7 @@ class SongWithNoDeviceTest {
         val answer = startAutoplaySearch(finds)
         presses.forEach { it() }
         assertTrue("autoplay looks for songs", model.musicState.value.autoplayLoading)
-        answer.countDown()
+        answer.complete(Unit)
         await("autoplay is done", seconds = 30) { !model.musicState.value.autoplayLoading }
         assertEquals("songs in the queue", if (finds) 3 else 2, model.musicState.value.queue.size)
         pass(1_000)
@@ -990,7 +987,7 @@ class SongWithNoDeviceTest {
         assertTrue("autoplay looks for songs", model.musicState.value.autoplayLoading)
         assertTrue("the phone stays awake", Engine.playerActive)
         callOff()
-        answer.countDown()
+        answer.complete(Unit)
         pass(1_000)
         assertFalse("nothing plays or loads", model.musicState.value.playing || model.musicState.value.buffering)
         assertTrue("the queue is at its end", model.musicState.value.finished)
@@ -1008,7 +1005,7 @@ class SongWithNoDeviceTest {
         val answer = startAutoplaySearch(finds = true)
         model.music.clearUpNext()
         assertEquals("nothing is up next", 0, model.musicState.value.upNextCount)
-        answer.countDown()
+        answer.complete(Unit)
         pass(1_000)
         assertTrue("Song 1 plays on", playing("A-1") && model.musicState.value.playing)
         assertFalse(model.musicState.value.finished)
@@ -1156,14 +1153,13 @@ class SongWithNoDeviceTest {
         tapSong(2)
         await("Song 2 plays") { playing("A-2") }
         library(devicesHaveIt(1, 1), devicesHaveIt(2, 1), nobodyHasIt(3))
-        val answer = CountDownLatch(1)
-        goOffline(answer)
+        val answer = holdRadioReply()
         model.music.next()
         assertTrue("autoplay looks for songs", model.musicState.value.autoplayLoading)
         model.music.jumpTo(0)
         await("Song 1 plays") { playing("A-1") }
         assertTrue("autoplay still looks", model.musicState.value.autoplayLoading)
-        answer.countDown()
+        answer.complete(Unit)
         await("autoplay is done", seconds = 30) { !model.musicState.value.autoplayLoading }
         pass(1_000)
         assertEquals("the tapped song plays on", listOf("A-2", "A-1"), opened)

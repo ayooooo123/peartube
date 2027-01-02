@@ -30,7 +30,6 @@ internal object BareRpcWire {
     const val STREAM_END = 0x20L
     const val STREAM_DESTROY = 0x40L
     const val STREAM_ERROR = 0x80L
-    const val STREAM_REQUEST = 0x100L
     const val STREAM_RESPONSE = 0x200L
 
     const val MAX_FRAME_SIZE = 16 * 1024 * 1024
@@ -53,16 +52,6 @@ internal object BareRpcWire {
         enc.uint(command)
         enc.uint(0L)
         enc.buffer(data)
-        return frame(enc.toByteArray())
-    }
-
-    fun encodeCancel(id: Long, message: String = "Cancelled", code: String = "CANCELLED"): ByteArray {
-        val enc = CompactEncoder(32 + message.length + code.length)
-        enc.uint(TYPE_CANCEL)
-        enc.uint(id)
-        enc.utf8(message)
-        enc.utf8(code)
-        enc.int(0L)
         return frame(enc.toByteArray())
     }
 
@@ -338,12 +327,6 @@ class BareRpcIncomingStream internal constructor(
         }
     }
 
-    sealed interface PollResult {
-        data object Empty : PollResult
-        data object End : PollResult
-        data class Chunk(val bytes: ByteArray) : PollResult
-    }
-
     /**
      * Drains available bytes directly into [dest] (up to [maxBytes]) using direct-to-direct
      * copies when backed by the off-heap ring. Suspends only if zero bytes are currently buffered,
@@ -456,82 +439,6 @@ class BareRpcIncomingStream internal constructor(
         return when (item) {
             is Item.Chunk -> item.bytes
             Item.End -> null
-            is Item.Failure -> throw item.error
-        }
-    }
-
-    /** Non-blocking poll for already-buffered chunks so callers can coalesce without stalling. */
-    fun tryNext(): PollResult {
-        if (useDirectRing) {
-            var resumeNow = false
-            val result: PollResult = synchronized(ringLock) {
-                if (ringSize > 0 || overflowBytes > 0) {
-                    val take = minOf(ringSize + overflowBytes, OverflowSlabPool.SLAB_BYTES)
-                    val out = ByteArray(take)
-                    val wrap = ByteBuffer.wrap(out)
-                    val ring = directRing
-                    var copied = 0
-                    if (ring != null && ringSize > 0) {
-                        val fromRing = minOf(take, ringSize)
-                        readFromRingLocked(ring, wrap, fromRing)
-                        copied += fromRing
-                    }
-                    if (copied < take && overflowBytes > 0) {
-                        val q = overflow
-                        while (copied < take && q != null && q.isNotEmpty()) {
-                            val head = q.first()
-                            val avail = head.len - head.off
-                            val n = minOf(avail, take - copied)
-                            wrap.put(head.buf, head.off, n)
-                            head.off += n
-                            overflowBytes -= n
-                            copied += n
-                            if (head.off >= head.len) {
-                                q.removeFirst()
-                                OverflowSlabPool.release(head.buf)
-                            }
-                        }
-                        if (ring != null && overflowBytes > 0) {
-                            refillRingFromOverflowLocked(ring)
-                        }
-                    }
-                    val totalBuffered = ringSize + overflowBytes
-                    if (remotePaused && !ringCancelled && !ringEof && ringFailure == null && totalBuffered <= resumeLowWater) {
-                        remotePaused = false
-                        resumeNow = true
-                    }
-                    if ((ringEof || ringFailure != null) && totalBuffered == 0) {
-                        releaseBuffersLocked()
-                    }
-                    PollResult.Chunk(out)
-                } else {
-                    ringFailure?.let {
-                        releaseBuffersLocked()
-                        throw it
-                    }
-                    if (ringCancelled) {
-                        releaseBuffersLocked()
-                        throw BareRpcRemoteException("Cancelled", "CANCELLED")
-                    }
-                    if (ringEof) {
-                        releaseBuffersLocked()
-                        PollResult.End
-                    } else {
-                        PollResult.Empty
-                    }
-                }
-            }
-            if (resumeNow) syncFlowControl()
-            return result
-        }
-        val ch = channel ?: return PollResult.End
-        val res = ch.tryReceive()
-        if (res.isFailure) {
-            return if (res.isClosed) PollResult.End else PollResult.Empty
-        }
-        return when (val item = res.getOrThrow()) {
-            is Item.Chunk -> PollResult.Chunk(item.bytes)
-            Item.End -> PollResult.End
             is Item.Failure -> throw item.error
         }
     }

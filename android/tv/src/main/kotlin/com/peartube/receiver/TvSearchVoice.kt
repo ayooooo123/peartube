@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -72,5 +73,6 @@ internal class TvSearchVoiceRegistration(
         if (!listening) return
         listening = false
         runCatching { appContext.unregisterReceiver(receiver) }
+            .onFailure { err -> Log.w("PearTubeTV", "Voice receiver unregister failed: ${err.message}") }
     }
 }

@@ -1,7 +1,5 @@
 import Foundation
 
-// MARK: - Cards
-
 extension TvPosterRowItem {
     private static func meta(_ parts: String?...) -> String {
         parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "  ·  ")
@@ -23,7 +21,6 @@ extension TvPosterRowItem {
         }
     }
 
-    /// `agoNowMs` adds when the title was watched, for the history screens.
     init(recent item: TvRecentWatchItem, relayUrl: String?, agoNowMs: Int64? = nil) {
         let resumable = TvRecentWatchLogic.isResumable(positionMs: item.positionMs, durationMs: item.durationMs)
         let left = resumable ? item.remainingMs.map { "\(TvClockLogic.formatDurationShort($0)) left" } : nil
@@ -70,9 +67,6 @@ extension TvPosterRowItem {
     }
 }
 
-// MARK: - Library
-
-/// Library files that belong together: the tracks of an album or the episodes of a show.
 struct TvLibraryCollection: Identifiable, Hashable {
     enum Kind: String { case album, show }
 
@@ -87,7 +81,6 @@ struct TvLibraryCollection: Identifiable, Hashable {
     var entries: [TvLibraryEntry]
 }
 
-/// One card on Watch: a film, a clip or a whole show.
 enum TvLibraryCard: Identifiable, Hashable {
     case file(TvLibraryEntry)
     case show(TvLibraryCollection)
@@ -99,7 +92,6 @@ enum TvLibraryCard: Identifiable, Hashable {
         }
     }
 
-    /// What the title screen needs. `imdbId` is empty when no catalogue knows the title.
     var catalogItem: TvCatalogItem {
         switch self {
         case let .file(entry):
@@ -130,12 +122,10 @@ enum TvBrowseLogic {
         entries.filter { !$0.isAudio && !$0.isSeries && TvArtworkURL.extractImdbId($0.mediaId) != nil }
     }
 
-    /// Videos that no catalogue knows, such as home videos and saved web videos.
     static func clips(_ entries: [TvLibraryEntry]) -> [TvLibraryEntry] {
         entries.filter { !$0.isAudio && !$0.isSeries && TvArtworkURL.extractImdbId($0.mediaId) == nil }
     }
 
-    /// Episodes of one show become one collection, in season and episode order.
     static func shows(_ entries: [TvLibraryEntry]) -> [TvLibraryCollection] {
         grouped(entries.filter { !$0.isAudio && $0.isSeries }) { entry in
             let title = TvRecentWatchLogic.stripEpisodeSuffix(entry.title)
@@ -170,7 +160,6 @@ enum TvBrowseLogic {
         }
     }
 
-    /// Everything on Home's library row, in the order the relay sends it.
     static func libraryCards(_ entries: [TvLibraryEntry]) -> [TvLibraryCard] {
         var showByKey: [String: TvLibraryCollection] = [:]
         for show in shows(entries) {

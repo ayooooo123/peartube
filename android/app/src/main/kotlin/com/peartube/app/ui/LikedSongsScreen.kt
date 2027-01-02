@@ -198,6 +198,29 @@ private enum class LikedFacet(val label: String) {
 }
 
 @Composable
+private fun LikedSortDropdown(
+    expanded: Boolean,
+    sort: LikedSort,
+    onSelect: (LikedSort) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) {
+        LikedSort.entries.forEach { option ->
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        option.label,
+                        color = if (option == sort) BrandHover else Ink,
+                        fontWeight = if (option == sort) FontWeight.SemiBold else FontWeight.Normal,
+                    )
+                },
+                onClick = { onSelect(option); onDismiss() },
+            )
+        }
+    }
+}
+
+@Composable
 fun LikedSongsScreen(
     model: AppModel,
     catalog: LibraryCatalog,
@@ -371,20 +394,7 @@ fun LikedSongsContent(
                                             Icon(SortIcon, null, tint = Dim, modifier = Modifier.size(14.dp))
                                             Text(sort.label, color = Ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                                         }
-                                        DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
-                                            LikedSort.entries.forEach { option ->
-                                                DropdownMenuItem(
-                                                    text = {
-                                                        Text(
-                                                            option.label,
-                                                            color = if (option == sort) BrandHover else Ink,
-                                                            fontWeight = if (option == sort) FontWeight.SemiBold else FontWeight.Normal,
-                                                        )
-                                                    },
-                                                    onClick = { sort = option; sortMenu = false },
-                                                )
-                                            }
-                                        }
+                                        LikedSortDropdown(sortMenu, sort, onSelect = { sort = it }, onDismiss = { sortMenu = false })
                                     }
                                 }
                             }
@@ -477,20 +487,7 @@ fun LikedSongsContent(
                                         ) {
                                             Icon(SortIcon, "Sort liked songs", tint = Ink, modifier = Modifier.size(18.dp))
                                         }
-                                        DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
-                                            LikedSort.entries.forEach { option ->
-                                                DropdownMenuItem(
-                                                    text = {
-                                                        Text(
-                                                            option.label,
-                                                            color = if (option == sort) BrandHover else Ink,
-                                                            fontWeight = if (option == sort) FontWeight.SemiBold else FontWeight.Normal,
-                                                        )
-                                                    },
-                                                    onClick = { sort = option; sortMenu = false },
-                                                )
-                                            }
-                                        }
+                                        LikedSortDropdown(sortMenu, sort, onSelect = { sort = it }, onDismiss = { sortMenu = false })
                                     }
                                 }
                             }
@@ -845,31 +842,16 @@ fun LikedSongsContent(
 }
 
 @Composable
-private fun LikedFacetPill(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .heightIn(min = 32.dp)
-            .clip(PillShape)
-            .background(if (selected) Pearl else CardElevated)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 4.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = label,
-            color = if (selected) PearlInk else Dim,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            maxLines = 1,
-            softWrap = false,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
+private fun LikedFacetPill(label: String, selected: Boolean, onClick: () -> Unit) =
+    FilterPillChip(
+        label = label,
+        selected = selected,
+        onClick = onClick,
+        selectedBg = Pearl,
+        selectedTextColor = PearlInk,
+        verticalPadding = 4.dp,
+        minHeight = 32.dp,
+    )
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable

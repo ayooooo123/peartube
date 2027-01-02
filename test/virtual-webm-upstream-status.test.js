@@ -1,69 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import b4a from 'b4a'
-import {
-  createVirtualWebmSession,
-  encodeId,
-  encodeUint,
-  encodeVintSize
-} from '../src/virtual-webm.js'
-
-function mkElem(id, payload) {
-  return b4a.concat([encodeId(id), encodeVintSize(payload.byteLength), payload])
-}
-
-// One track, one SimpleBlock per cluster, Cues that point at every cluster.
-function makeSyntheticWebm({ codecId, trackUid, clusters }) {
-  const ebml = mkElem(
-    0x1a45dfa3,
-    b4a.concat([mkElem(0x4286, encodeUint(1)), mkElem(0x4282, b4a.from('webm', 'ascii'))])
-  )
-  const info = mkElem(0x1549a966, mkElem(0x2ad7b1, encodeUint(1_000_000)))
-  const trackEntry = mkElem(
-    0xae,
-    b4a.concat([
-      mkElem(0xd7, encodeUint(1)),
-      mkElem(0x73c5, encodeUint(trackUid)),
-      mkElem(0x86, b4a.from(codecId, 'ascii'))
-    ])
-  )
-  const tracks = mkElem(0x1654ae6b, trackEntry)
-  const clusterBufs = clusters.map(({ time, payloadByte }) =>
-    mkElem(
-      0x1f43b675,
-      b4a.concat([
-        mkElem(0xe7, encodeUint(time)),
-        mkElem(0xa3, b4a.from([0x81, 0x00, 0x00, 0x80, payloadByte, payloadByte]))
-      ])
-    )
-  )
-  let cuesLen = 32
-  let cuesBuf = null
-  for (let pass = 0; pass < 4 && !cuesBuf; pass++) {
-    let rel = info.byteLength + tracks.byteLength + cuesLen
-    const points = clusters.map(({ time }, i) => {
-      const point = mkElem(
-        0xbb,
-        b4a.concat([
-          mkElem(0xb3, encodeUint(time)),
-          mkElem(0xb7, b4a.concat([mkElem(0xf7, encodeUint(1)), mkElem(0xf1, encodeUint(rel))]))
-        ])
-      )
-      rel += clusterBufs[i].byteLength
-      return point
-    })
-    const next = mkElem(0x1c53bb6b, b4a.concat(points))
-    if (next.byteLength === cuesLen) cuesBuf = next
-    cuesLen = next.byteLength
-  }
-  const segBody = b4a.concat([info, tracks, cuesBuf, ...clusterBufs])
-  const seg = b4a.concat([encodeId(0x18538067), encodeVintSize(segBody.byteLength, 8), segBody])
-  const full = b4a.concat([ebml, seg])
-  const indexEnd =
-    ebml.byteLength + 4 + 8 + info.byteLength + tracks.byteLength + cuesBuf.byteLength - 1
-  return { full, indexEnd }
-}
+import { createVirtualWebmSession } from '../src/virtual-webm.js'
+import { makeSyntheticWebm } from './helpers/common.mjs'
 
 const video = makeSyntheticWebm({
   codecId: 'V_VP9',

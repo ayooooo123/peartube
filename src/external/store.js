@@ -1,7 +1,3 @@
-// Private 0600 configuration store for external streaming providers, indexers, Usenet,
-// direct torrent fallback, ranking preferences, and home relay handoff.
-// Secrets are never returned in API views and never written to Corestore; they sync across
-// linked devices solely via the encrypted Account Autobee (`external:config`).
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { DEFAULT_RANKING } from './release-parser.js'
@@ -29,13 +25,8 @@ const HTTP_URL = /^https?:\/\/[^\s]+$/i
 const VALID_RES = new Set(['2160p', '1080p', '720p', '480p'])
 const KEEP_SECRET = '__KEEP__'
 
-function bad(msg) {
-  return Object.assign(new Error(msg), { status: 400 })
-}
-
-function cleanStr(v, max = 256) {
-  return typeof v === 'string' ? v.trim().slice(0, max) : ''
-}
+const bad = (msg) => Object.assign(new Error(msg), { status: 400 })
+const cleanStr = (v, max = 256) => (typeof v === 'string' ? v.trim().slice(0, max) : '')
 
 function cleanUrl(v, field) {
   const s = cleanStr(v, 1024).replace(/\/+$/, '')
@@ -47,8 +38,18 @@ function cleanUrl(v, field) {
 function maskSecret(secret) {
   const s = String(secret || '')
   if (!s) return ''
-  if (s.length <= 6) return '••••••'
-  return `${s.slice(0, 3)}••••${s.slice(-3)}`
+  return s.length <= 6 ? '••••••' : `${s.slice(0, 3)}••••${s.slice(-3)}`
+}
+
+function preserveSecret(
+  rawVal,
+  prevVal,
+  { clear = false, keep = true, trim = true, max = 512 } = {}
+) {
+  let raw = typeof rawVal === 'string' ? rawVal : ''
+  if (trim) raw = raw.trim()
+  const out = raw === KEEP_SECRET || (!raw && keep && prevVal && !clear) ? prevVal || '' : raw
+  return out.slice(0, max)
 }
 
 function defaultTorrentCacheMaxMb() {
@@ -57,9 +58,11 @@ function defaultTorrentCacheMaxMb() {
 }
 
 function parseNonNegNumber(val, field) {
-  if (typeof val !== 'number' && typeof val !== 'string')
+  if (
+    (typeof val !== 'number' && typeof val !== 'string') ||
+    (typeof val === 'string' && !val.trim())
+  )
     throw bad(`${field} must be a non-negative number`)
-  if (typeof val === 'string' && !val.trim()) throw bad(`${field} must be a non-negative number`)
   const n = Number(val)
   if (!Number.isFinite(n) || n < 0) throw bad(`${field} must be a non-negative number`)
   return n === 0 ? 0 : n
@@ -89,76 +92,67 @@ function defaultConfig() {
       seedRatioLimit: 1.0,
       dhtEnabled: true
     },
-    homeRelay: {
-      enabled: false,
-      url: '',
-      apiToken: ''
-    },
+    homeRelay: { enabled: false, url: '', apiToken: '' },
     ranking: { ...DEFAULT_RANKING },
     updatedAt: 0
   }
 }
 
-function normalizeDebridList(list, prevList) {
-  if (!Array.isArray(list) || list.length > MAX_ITEMS) throw bad('debrid must be a list')
+function normalizeProviderList(list, prevList, { kind, validTypes, mapEntry }) {
+  if (!Array.isArray(list) || list.length > MAX_ITEMS) throw bad(`${kind} must be a list`)
   const prevById = new Map((prevList || []).map((x) => [x.id, x]))
   return list.map((raw, idx) => {
     const type = cleanStr(raw?.type, 32).toLowerCase()
-    if (!DEBRID_TYPES.has(type)) throw bad(`Unsupported debrid provider: ${type || 'empty'}`)
+    if (!validTypes.has(type))
+      throw bad(
+        `Unsupported ${kind === 'debrid' ? 'debrid provider' : 'indexer type'}: ${type || 'empty'}`
+      )
     const id = cleanStr(raw?.id, 64) || randomUUID()
     const prev = prevById.get(id)
-    const rawKey = typeof raw?.apiKey === 'string' ? raw.apiKey.trim() : ''
-    let apiKey = rawKey
-    if (
-      rawKey === KEEP_SECRET ||
-      (!rawKey && raw?.keepSecret !== false && prev?.apiKey && raw?.clearKey !== true)
-    ) {
-      apiKey = prev?.apiKey || ''
-    }
-    return {
+    const apiKey = preserveSecret(raw?.apiKey, prev?.apiKey, {
+      clear: raw?.clearKey === true,
+      keep: raw?.keepSecret !== false
+    })
+    return mapEntry({ raw, idx, id, type, apiKey })
+  })
+}
+
+const normalizeDebridList = (list, prevList) =>
+  normalizeProviderList(list, prevList, {
+    kind: 'debrid',
+    validTypes: DEBRID_TYPES,
+    mapEntry: ({ raw, idx, id, type, apiKey }) => ({
       id,
       type,
       name: cleanStr(raw?.name, 80) || type,
       enabled: raw?.enabled !== false,
       priority: Number.isFinite(Number(raw?.priority)) ? Number(raw.priority) : idx,
-      apiKey: apiKey.slice(0, 512),
+      apiKey,
       baseUrl: cleanUrl(raw?.baseUrl, `${type}.baseUrl`),
       autoClearQueue: Boolean(raw?.autoClearQueue)
-    }
+    })
   })
-}
 
-function normalizeIndexerList(list, prevList) {
-  if (!Array.isArray(list) || list.length > MAX_ITEMS) throw bad('indexers must be a list')
-  const prevById = new Map((prevList || []).map((x) => [x.id, x]))
-  return list.map((raw, idx) => {
-    const type = cleanStr(raw?.type, 32).toLowerCase()
-    if (!INDEXER_TYPES.has(type)) throw bad(`Unsupported indexer type: ${type || 'empty'}`)
-    const id = cleanStr(raw?.id, 64) || randomUUID()
-    const prev = prevById.get(id)
-    const rawKey = typeof raw?.apiKey === 'string' ? raw.apiKey.trim() : ''
-    let apiKey = rawKey
-    if (
-      rawKey === KEEP_SECRET ||
-      (!rawKey && raw?.keepSecret !== false && prev?.apiKey && raw?.clearKey !== true)
-    ) {
-      apiKey = prev?.apiKey || ''
-    }
-    const url = cleanUrl(raw?.url, `${type}.url`)
-    if (!url && type !== 'nyaa') throw bad(`${type} indexer requires a URL`)
-    return {
-      id,
-      type,
-      preset: cleanStr(raw?.preset, 32).toLowerCase(),
-      name: cleanStr(raw?.name, 80) || cleanStr(raw?.preset, 32) || type,
-      enabled: raw?.enabled !== false,
-      priority: Number.isFinite(Number(raw?.priority)) ? Number(raw.priority) : idx,
-      url: url || 'https://nyaa.si',
-      apiKey: apiKey.slice(0, 512),
-      categories: cleanStr(raw?.categories, 128)
+const normalizeIndexerList = (list, prevList) =>
+  normalizeProviderList(list, prevList, {
+    kind: 'indexers',
+    validTypes: INDEXER_TYPES,
+    mapEntry: ({ raw, idx, id, type, apiKey }) => {
+      const url = cleanUrl(raw?.url, `${type}.url`)
+      if (!url && type !== 'nyaa') throw bad(`${type} indexer requires a URL`)
+      return {
+        id,
+        type,
+        preset: cleanStr(raw?.preset, 32).toLowerCase(),
+        name: cleanStr(raw?.name, 80) || cleanStr(raw?.preset, 32) || type,
+        enabled: raw?.enabled !== false,
+        priority: Number.isFinite(Number(raw?.priority)) ? Number(raw.priority) : idx,
+        url: url || 'https://nyaa.si',
+        apiKey,
+        categories: cleanStr(raw?.categories, 128)
+      }
     }
   })
-}
 
 function normalizeUsenet(raw, prev) {
   const serversIn = Array.isArray(raw?.servers) ? raw.servers : prev?.servers || []
@@ -166,17 +160,11 @@ function normalizeUsenet(raw, prev) {
   const prevById = new Map((prev?.servers || []).map((s) => [s.id, s]))
   const servers = serversIn.map((s) => {
     const id = cleanStr(s?.id, 64) || randomUUID()
-    const old = prevById.get(id)
     const host = cleanStr(s?.host, 253)
     if (!host) throw bad('usenet server requires host')
     const port = Number(s?.port) || (s?.tls !== false ? 563 : 119)
     if (!Number.isInteger(port) || port < 1 || port > 65535)
       throw bad('usenet port must be 1-65535')
-    const rawPass = typeof s?.password === 'string' ? s.password : ''
-    let password = rawPass
-    if (rawPass === KEEP_SECRET || (!rawPass && old?.password && s?.clearPassword !== true)) {
-      password = old?.password || ''
-    }
     return {
       id,
       name: cleanStr(s?.name, 80) || host,
@@ -185,37 +173,34 @@ function normalizeUsenet(raw, prev) {
       port,
       tls: s?.tls !== false,
       username: cleanStr(s?.username, 128),
-      password: password.slice(0, 512),
+      password: preserveSecret(s?.password, prevById.get(id)?.password, {
+        clear: s?.clearPassword === true,
+        trim: false
+      }),
       connections: Math.min(32, Math.max(1, Number(s?.connections) || 4))
     }
   })
   const bIn = raw?.bridge || prev?.bridge || {}
-  const prevB = prev?.bridge || {}
-  const rawBKey = typeof bIn.apiKey === 'string' ? bIn.apiKey.trim() : ''
-  let bKey = rawBKey
-  if (rawBKey === KEEP_SECRET || (!rawBKey && prevB.apiKey && bIn.clearKey !== true))
-    bKey = prevB.apiKey || ''
   return {
     servers,
     bridge: {
       enabled: Boolean(bIn.enabled),
       type: cleanStr(bIn.type, 32).toLowerCase() || 'nzbdav',
       url: cleanUrl(bIn.url, 'usenet.bridge.url'),
-      apiKey: bKey.slice(0, 512)
+      apiKey: preserveSecret(bIn.apiKey, prev?.bridge?.apiKey, { clear: bIn.clearKey === true })
     }
   }
 }
 
 function normalizeRanking(raw, prev) {
   const src = { ...DEFAULT_RANKING, ...prev, ...raw }
-  const maxRes = VALID_RES.has(src.maxResolution) ? src.maxResolution : '2160p'
   const toTerms = (list) =>
     (Array.isArray(list) ? list : [])
       .map((x) => cleanStr(x, 64))
       .filter(Boolean)
       .slice(0, 32)
   return {
-    maxResolution: maxRes,
+    maxResolution: VALID_RES.has(src.maxResolution) ? src.maxResolution : '2160p',
     preferCached: src.preferCached !== false,
     preferHdr: src.preferHdr !== false,
     preferRemux: Boolean(src.preferRemux),
@@ -232,6 +217,8 @@ function normalizeTorrent(raw, prev) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw bad('torrent must be an object')
   const has = (k) => Object.hasOwn(raw, k)
   const clampInt = (n, min, max) => Math.max(min, Math.min(max, Math.round(n)))
+  const intField = (k, def, min, max) =>
+    clampInt(has(k) ? parseNonNegNumber(raw[k], `torrent.${k}`) : Number(prev[k]) || def, min, max)
   const prevSeedRatio =
     Number.isFinite(prev.seedRatioLimit) && prev.seedRatioLimit >= 0
       ? Math.min(100, prev.seedRatioLimit)
@@ -241,24 +228,24 @@ function normalizeTorrent(raw, prev) {
     engineUrl: has('engineUrl')
       ? cleanUrl(raw.engineUrl, 'torrent.engineUrl')
       : prev.engineUrl || '',
-    cacheMaxMb: has('cacheMaxMb')
-      ? clampInt(parseNonNegNumber(raw.cacheMaxMb, 'torrent.cacheMaxMb'), 64, 32768)
-      : clampInt(Number(prev.cacheMaxMb) || defaultTorrentCacheMaxMb(), 64, 32768),
-    maxConnections: has('maxConnections')
-      ? clampInt(parseNonNegNumber(raw.maxConnections, 'torrent.maxConnections'), 8, 256)
-      : clampInt(Number(prev.maxConnections) || 64, 8, 256),
+    cacheMaxMb: intField('cacheMaxMb', defaultTorrentCacheMaxMb(), 64, 32768),
+    maxConnections: intField('maxConnections', 64, 8, 256),
     seedingEnabled: has('seedingEnabled')
       ? Boolean(raw.seedingEnabled)
       : Boolean(prev.seedingEnabled),
-    maxUploadKbps: has('maxUploadKbps')
-      ? clampInt(parseNonNegNumber(raw.maxUploadKbps, 'torrent.maxUploadKbps'), 0, 1_000_000)
-      : clampInt(Number(prev.maxUploadKbps) || 0, 0, 1_000_000),
+    maxUploadKbps: intField('maxUploadKbps', 0, 0, 1_000_000),
     seedRatioLimit: has('seedRatioLimit')
       ? Math.max(0, Math.min(100, parseNonNegNumber(raw.seedRatioLimit, 'torrent.seedRatioLimit')))
       : prevSeedRatio,
     dhtEnabled: has('dhtEnabled') ? Boolean(raw.dhtEnabled) : Boolean(prev.dhtEnabled)
   }
 }
+
+const redactApiKey = ({ apiKey, ...rest }) => ({
+  ...rest,
+  hasApiKey: Boolean(apiKey),
+  apiKeyPreview: maskSecret(apiKey)
+})
 
 function redactConfig(cfg) {
   return {
@@ -267,16 +254,8 @@ function redactConfig(cfg) {
     shareMagnetIndex: cfg.shareMagnetIndex !== false,
     hasTmdbApiKey: Boolean(cfg.tmdbApiKey),
     tmdbApiKeyPreview: maskSecret(cfg.tmdbApiKey),
-    debrid: cfg.debrid.map(({ apiKey, ...rest }) => ({
-      ...rest,
-      hasApiKey: Boolean(apiKey),
-      apiKeyPreview: maskSecret(apiKey)
-    })),
-    indexers: cfg.indexers.map(({ apiKey, ...rest }) => ({
-      ...rest,
-      hasApiKey: Boolean(apiKey),
-      apiKeyPreview: maskSecret(apiKey)
-    })),
+    debrid: cfg.debrid.map(redactApiKey),
+    indexers: cfg.indexers.map(redactApiKey),
     usenet: {
       servers: cfg.usenet.servers.map(({ password, ...rest }) => ({
         ...rest,
@@ -302,6 +281,25 @@ function redactConfig(cfg) {
   }
 }
 
+function mergeClearedList(
+  next,
+  cur,
+  patch,
+  { listKey, clearKey, legacyKey, normalize, explicitUpdate }
+) {
+  if (Object.hasOwn(patch, listKey)) {
+    next[listKey] = normalize(patch[listKey], cur[listKey])
+    next[clearKey] = resolveClearedFlag(next[listKey], patch, {
+      curCleared: cur[clearKey],
+      clearKey,
+      legacyKey,
+      explicitUpdate
+    })
+  } else if (Object.hasOwn(patch, clearKey) || Object.hasOwn(patch, legacyKey)) {
+    next[clearKey] = next[listKey].length > 0 ? false : Boolean(patch[clearKey] ?? patch[legacyKey])
+  }
+}
+
 export function createExternalStore(storage, { legacyStorageDirs = [], onError = null } = {}) {
   const file = join(storage, 'external-providers.json')
   const reportError = (err) => {
@@ -310,65 +308,44 @@ export function createExternalStore(storage, { legacyStorageDirs = [], onError =
   }
 
   function persistState(nextState) {
-    // Android can recover providers into cast/ before the cast controller opens that folder.
     assertStorageFormat(storage)
     writeJsonState(file, nextState, { mode: 0o600 })
   }
 
   function mergeUpdate(cur, patch, { explicitUpdate = true } = {}) {
     const next = { ...cur }
-    if (Object.hasOwn(patch, 'allowExternalOverClearnet')) {
+    if (Object.hasOwn(patch, 'allowExternalOverClearnet'))
       next.allowExternalOverClearnet = Boolean(patch.allowExternalOverClearnet)
-    }
-    if (Object.hasOwn(patch, 'shareMagnetIndex')) {
+    if (Object.hasOwn(patch, 'shareMagnetIndex'))
       next.shareMagnetIndex = Boolean(patch.shareMagnetIndex)
-    }
     if (Object.hasOwn(patch, 'tmdbApiKey')) {
       const k = typeof patch.tmdbApiKey === 'string' ? patch.tmdbApiKey.trim() : ''
       if (k !== KEEP_SECRET) next.tmdbApiKey = k.slice(0, 256)
     }
-    if (Object.hasOwn(patch, 'debrid')) {
-      next.debrid = normalizeDebridList(patch.debrid, cur.debrid)
-      next.debridCleared = resolveClearedFlag(next.debrid, patch, {
-        curCleared: cur.debridCleared,
-        clearKey: 'debridCleared',
-        legacyKey: 'clearDebrid',
-        explicitUpdate
-      })
-    } else if (Object.hasOwn(patch, 'debridCleared') || Object.hasOwn(patch, 'clearDebrid')) {
-      next.debridCleared =
-        next.debrid.length > 0 ? false : Boolean(patch.debridCleared ?? patch.clearDebrid)
-    }
-    if (Object.hasOwn(patch, 'indexers')) {
-      next.indexers = normalizeIndexerList(patch.indexers, cur.indexers)
-      next.indexersCleared = resolveClearedFlag(next.indexers, patch, {
-        curCleared: cur.indexersCleared,
-        clearKey: 'indexersCleared',
-        legacyKey: 'clearIndexers',
-        explicitUpdate
-      })
-    } else if (Object.hasOwn(patch, 'indexersCleared') || Object.hasOwn(patch, 'clearIndexers')) {
-      next.indexersCleared =
-        next.indexers.length > 0 ? false : Boolean(patch.indexersCleared ?? patch.clearIndexers)
-    }
+    mergeClearedList(next, cur, patch, {
+      listKey: 'debrid',
+      clearKey: 'debridCleared',
+      legacyKey: 'clearDebrid',
+      normalize: normalizeDebridList,
+      explicitUpdate
+    })
+    mergeClearedList(next, cur, patch, {
+      listKey: 'indexers',
+      clearKey: 'indexersCleared',
+      legacyKey: 'clearIndexers',
+      normalize: normalizeIndexerList,
+      explicitUpdate
+    })
     if (Object.hasOwn(patch, 'usenet')) next.usenet = normalizeUsenet(patch.usenet, cur.usenet)
-    if (Object.hasOwn(patch, 'torrent')) {
-      next.torrent = normalizeTorrent(patch.torrent, cur.torrent)
-    }
+    if (Object.hasOwn(patch, 'torrent')) next.torrent = normalizeTorrent(patch.torrent, cur.torrent)
     if (Object.hasOwn(patch, 'homeRelay')) {
       const hr = patch.homeRelay || {}
-      const rawTok = typeof hr.apiToken === 'string' ? hr.apiToken.trim() : ''
-      let apiToken = rawTok
-      if (
-        rawTok === KEEP_SECRET ||
-        (!rawTok && cur.homeRelay?.apiToken && hr.clearToken !== true)
-      ) {
-        apiToken = cur.homeRelay.apiToken
-      }
       next.homeRelay = {
         enabled: Boolean(hr.enabled),
         url: Object.hasOwn(hr, 'url') ? cleanUrl(hr.url, 'homeRelay.url') : cur.homeRelay.url,
-        apiToken: apiToken.slice(0, 512)
+        apiToken: preserveSecret(hr.apiToken, cur.homeRelay?.apiToken, {
+          clear: hr.clearToken === true
+        })
       }
     }
     if (Object.hasOwn(patch, 'ranking')) next.ranking = normalizeRanking(patch.ranking, cur.ranking)

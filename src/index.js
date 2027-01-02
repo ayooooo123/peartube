@@ -3,8 +3,8 @@ import { logger } from '#logger'
 import { attachLogFile } from './diagnostics.js'
 export { diagnosticsReport } from './diagnostics.js'
 export { openStorageFolder } from './node/storage-format.js'
-import { cleanText, parseUri } from './protocol.js'
-import { formatAccessUri, generateRecoveryPhrase } from './mnemonic.js'
+import { parseUri } from './protocol.js'
+import { generateRecoveryPhrase } from './mnemonic.js'
 import { createStorage } from './node/storage.js'
 import { createLocalDb } from './node/local-db.js'
 import { createRuntimeGuards } from './node/runtime-guards.js'
@@ -19,7 +19,8 @@ import { createMeta } from './node/meta.js'
 import { createCatalog } from './node/catalog.js'
 import { createAccountSync } from './node/account.js'
 import { createNodeRuntime } from './node/runtime.js'
-import { createWriterChanges, overlayDeviceNames, recordSelfDeviceLink } from './node/devices.js'
+import { createWriterChanges } from './node/devices.js'
+import { createChannelIdentity } from './node/channel-identity.js'
 import { createDevicePairing } from './node/pairing.js'
 import { createMigrator } from './node/migrate.js'
 import { attachCoreAnomalyWatch } from './node/core-watch.js'
@@ -228,85 +229,9 @@ async function openNode(
   ctx.meta = await createMeta(ctx)
   logger.event('info', 'node', 'open')
 
-  async function finalizeClaim(nextVault, alias) {
-    if (nextVault.channelKey !== ctx.channel.primaryKey) {
-      return { claimed: false, reopenNeeded: true, channel: nextVault.channelKey }
-    }
-    const writerHex = b4a.toString(ctx.channel.channel.local.key, 'hex')
-    if (!ctx.channel.channel.writable) {
-      await ctx.channel.append({
-        type: 'claim',
-        sig: nextVault.signClaim(ctx.channel.primaryKey, writerHex),
-        alias: cleanText(alias)
-      })
-    }
-    await ctx.account.claimDevice(alias).catch(() => {})
-    await recordSelfDeviceLink(ctx, alias)
-    ctx.update()
-    return {
-      claimed: true,
-      reopenNeeded: false,
-      channel: ctx.channel.primaryKey,
-      writer: writerHex
-    }
-  }
-
-  const claimWithSeed = async (seedHex, { alias = '' } = {}) =>
-    finalizeClaim(ctx.identity.switchMasterSeed(seedHex), alias)
-
-  const claimWithMnemonic = async (phrase, { alias = '' } = {}) =>
-    finalizeClaim(ctx.identity.switchMnemonic(phrase), alias)
-
+  const { claimWithSeed, claimWithMnemonic, rotateEpoch, identity, ensureVault } =
+    createChannelIdentity(ctx)
   const writerChanges = createWriterChanges(ctx)
-
-  async function rotateEpoch() {
-    if (ctx.identity.isVaultLocked()) throw new Error('Vault is locked')
-    if (!ctx.identity.idVault) throw new Error('Account vault required to rotate subscriber epochs')
-    const nextEpoch = (await ctx.channel.currentChannelEpoch()) + 1
-    await ctx.channel.append({ type: 'epoch', epoch: nextEpoch })
-    const idVault = ctx.identity.idVault
-    if (!idVault) throw new Error('Vault locked while rotating subscriber epochs')
-    const epochKeyHex = b4a.toString(idVault.epochKey(ctx.channel.primaryKey, nextEpoch), 'hex')
-    ctx.update()
-    return {
-      epoch: nextEpoch,
-      epochKey: epochKeyHex,
-      accessUri: formatAccessUri(ctx.channel.primaryKey, nextEpoch, epochKeyHex)
-    }
-  }
-
-  async function identity() {
-    const isGuest = Boolean(ctx.channel.isGuest)
-    const [ep, role, rawWriters] = await Promise.all([
-      ctx.channel.currentChannelEpoch(),
-      ctx.channel.localRole(),
-      ctx.channel.listWriters()
-    ])
-    const access = isGuest ? null : ctx.identity.epochAccess(ep, ctx.channel.primaryKey)
-    const writers = isGuest ? [] : await overlayDeviceNames(ctx, rawWriters)
-    return {
-      channel: isGuest ? '' : ctx.channel.primaryKey,
-      founded: ctx.identity.foundedKey() || '',
-      writer: b4a.toString(ctx.channel.channel.local.key, 'hex'),
-      role,
-      writable: !isGuest && Boolean(ctx.channel.channel.writable || role === 'owner'),
-      ...ctx.identity.vaultIdentityFields(),
-      guest: isGuest,
-      writers,
-      epoch: ep,
-      ...(access ? { epochKey: access.epochKey, accessUri: access.accessUri } : {})
-    }
-  }
-
-  function ensureVault() {
-    const v = ctx.identity.ensureVaultPersisted()
-    return {
-      channelKey: v.channelKey,
-      accountKey: v.accountKey,
-      ownerPublicKey: v.ownerPublicKey,
-      reopenNeeded: Boolean(ctx.channel.isGuest || ctx.channel.primaryKey !== v.channelKey)
-    }
-  }
 
   ctx.pairing = createDevicePairing(ctx, {
     claimWithSeed,
@@ -397,6 +322,7 @@ async function openNode(
       return () => ctx.net.connListeners.delete(fn)
     },
     search: ctx.catalog.search,
+    libraryIndex: ctx.catalog.libraryIndex,
     // Global search (src/search.js): ask relays this node does not follow, and, on a relay, answer them.
     // A relay that lists fixture media marks those links; only a node that opts in keeps them.
     searchGlobal: async (query) => {

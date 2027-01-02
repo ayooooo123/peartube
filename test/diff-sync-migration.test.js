@@ -10,6 +10,7 @@ import b4a from 'b4a'
 import CoreStorage from 'hypercore-storage'
 import createTestnet from 'hyperdht/testnet.js'
 import { createNode } from '../src/index.js'
+import { until } from './helpers/common.mjs'
 
 // The column family src/node/local-db.js mounts on the node's RocksDB; openers must list it.
 const LOCAL_DB_CF = 'peartube/local-db'
@@ -29,16 +30,6 @@ async function readSavedChannel(dir, channelKey) {
     return raw ? JSON.parse(b4a.toString(raw)) : null
   } finally {
     await cs.close()
-  }
-}
-
-async function until(fn, ms = 30_000, label = 'condition') {
-  const end = Date.now() + ms
-  for (;;) {
-    const value = await fn()
-    if (value) return value
-    if (Date.now() > end) throw new Error(`Timed out waiting for ${label}`)
-    await new Promise((resolve) => setTimeout(resolve, 150))
   }
 }
 

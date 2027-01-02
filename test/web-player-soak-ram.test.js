@@ -2,51 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import {
+  UI_SRC,
+  findFunctionSource as tryExtractFn,
+  makeTimeRanges as makeRanges
+} from './helpers/web-player.mjs'
 
-const UI_SRC = readFileSync(new URL('../src/ui.js', import.meta.url), 'utf8')
 const CONTROLLER_RS = readFileSync(new URL('../web/src/controller.rs', import.meta.url), 'utf8')
 const LIB_RS = readFileSync(new URL('../web/src/lib.rs', import.meta.url), 'utf8')
-
-function tryExtractFn(src, name) {
-  let start = src.indexOf(`function ${name} (`)
-  if (start < 0) start = src.indexOf(`function ${name}(`)
-  if (start < 0) return null
-  const paramsClose = src.indexOf(')', start)
-  if (paramsClose <= start) return null
-  const braceStart = src.indexOf('{', paramsClose)
-  if (braceStart <= paramsClose) return null
-  let depth = 0
-  let inStr = null
-  let esc = false
-  for (let i = braceStart; i < src.length; i++) {
-    const ch = src[i]
-    if (inStr) {
-      if (esc) {
-        esc = false
-      } else if (ch === '\\') {
-        esc = true
-      } else if (ch === inStr) {
-        inStr = null
-      }
-      continue
-    }
-    if (ch === '/' && src[i + 1] === '/') {
-      const nl = src.indexOf('\n', i)
-      i = nl >= 0 ? nl : src.length
-      continue
-    }
-    if (ch === "'" || ch === '"' || ch === '`') {
-      inStr = ch
-      continue
-    }
-    if (ch === '{') depth++
-    else if (ch === '}') {
-      depth--
-      if (depth === 0) return src.slice(start, i + 1)
-    }
-  }
-  return null
-}
 
 function extractFn(src, name) {
   const fn = tryExtractFn(src, name)
@@ -60,14 +23,6 @@ function sliceBetween(src, startMarker, endMarker) {
   const e = src.indexOf(endMarker, s)
   assert.ok(e > s, `missing end marker: ${endMarker}`)
   return src.slice(s, e)
-}
-
-function makeRanges(arr) {
-  return {
-    length: arr.length,
-    start: (i) => arr[i][0],
-    end: (i) => arr[i][1]
-  }
 }
 
 test('syncWorkerClock reports true video p.sb.buffered b0 while keeping conservative playable intersection bEnd', () => {

@@ -2,12 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { UI_SRC, STREAM_BLOCK, createWorkerSandbox } from './helpers/web-player.mjs'
 
-const UI_SRC = readFileSync(new URL('../src/ui.js', import.meta.url), 'utf8')
-const WORKER_SRC = readFileSync(new URL('../web/assets/player-worker.js', import.meta.url), 'utf8')
 const LITE_WASM = readFileSync(new URL('../web/assets/peartube_web_lite.wasm', import.meta.url))
 const FULL_WASM = readFileSync(new URL('../web/assets/peartube_web.wasm', import.meta.url))
-const STREAM_BLOCK = 2 * 1024 * 1024
 
 function extractFn(src, name) {
   const start = src.indexOf(`function ${name} (`)
@@ -25,47 +23,13 @@ function extractFn(src, name) {
   throw new Error(`unclosed function ${name}`)
 }
 
-function createWorkerEnv(fetchImpl) {
-  const posted = []
-  const selfObj = {
+const createWorkerEnv = (fetchImpl) =>
+  createWorkerSandbox({
+    fetchImpl,
     location: { origin: 'http://127.0.0.1:8174' },
-    postMessage: (msg) => posted.push(msg),
-    addEventListener: () => {},
-    onmessage: null
-  }
-  const ctx = vm.createContext({
-    self: selfObj,
-    fetch: fetchImpl,
-    WebAssembly: { instantiate: async () => ({ instance: { exports: {} } }) },
-    URL,
-    AbortController,
-    performance,
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    TextDecoder,
-    TextEncoder,
-    Uint8Array,
-    Int32Array,
-    Uint32Array,
-    Float32Array,
-    Float64Array,
-    ArrayBuffer,
-    DataView,
-    BigInt,
-    Map,
-    Set,
-    Promise,
-    Math,
-    Number,
-    JSON,
-    Error,
-    console
+    selfExtras: { addEventListener: () => {} },
+    webAssembly: { instantiate: async () => ({ instance: { exports: {} } }) }
   })
-  vm.runInContext(WORKER_SRC, ctx)
-  return { selfObj, ctx, posted, evalInWorker: (code) => vm.runInContext(code, ctx) }
-}
 
 test('PGS bitmap cues pre-decode via createImageBitmap, draw with drawImage, clear only dirty rect, and hide canvas between cues', () => {
   assert.match(

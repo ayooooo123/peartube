@@ -22,9 +22,6 @@ import com.peartube.app.Screen
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.shared.RecentWatchEntry
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -69,15 +66,11 @@ class CreatorsRoomTest {
 
     @After fun dispose() {
         controller.pause().stop().destroy()
-        model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+        releaseUiModel(model)
         ExternalDiscoveryApi.clearnetRequestHook = null
     }
 
-    private fun visible(target: SemanticsMatcher) = rule.onAllNodes(target).fetchSemanticsNodes().isNotEmpty()
+    private fun visible(target: SemanticsMatcher) = rule.nodeExists(target)
     private fun tap(target: SemanticsMatcher) {
         assertTrue("Missing $target", visible(target))
         rule.onAllNodes(target).onFirst().performClick()

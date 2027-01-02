@@ -14,9 +14,6 @@ import com.peartube.app.ExternalDiscoveryApi
 import com.peartube.app.ShadowNoEngineBridge
 import com.peartube.app.Status
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.ExecutorCoroutineDispatcher
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
@@ -124,11 +121,7 @@ class PlayerSaveTest {
 
     @After fun dispose() {
         controller.pause().stop().destroy()
-        model.onCleared()
-        (model.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("scope") as CoroutineScope).cancel()
-        (model.worker.field("bridge").field("writerScope") as CoroutineScope).cancel()
-        (model.worker.field("lifecycle") as ExecutorCoroutineDispatcher).close()
+        releaseUiModel(model)
         ExternalDiscoveryApi.clearnetRequestHook = null
         relay.close()
         relayThread.join(3_000)

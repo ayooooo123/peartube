@@ -3,7 +3,7 @@
 export function createCastRemote (deps) {
   const {
     $, h, api, act, toast, say, fmtClock, netSvg, openOverlay, armDelete,
-    loadCast, loadChromecast, getState, isTvsOpen
+    loadCast, loadChromecast, getState, isTvsOpen, redrawKeepingFocus
   } = deps
 
   const tvList = () => (getState().cast && getState().cast.receivers) || []
@@ -96,13 +96,6 @@ export function createCastRemote (deps) {
       onFwd: () => castControl({ action: 'skip', deltaMs: 10000 }),
       onStop: e => act(e.currentTarget, async () => { getState().cast = await api('/v1/cast/stop', { body: {} }); renderCast() })
     })
-  }
-
-  function redrawKeepingFocus (box, kids) {
-    const fk = box.contains(document.activeElement) ? document.activeElement.dataset.fk : ''
-    box.replaceChildren(...kids.filter(k => k != null && k !== false))
-    const again = fk && [...box.querySelectorAll('[data-fk]')].find(b => b.dataset.fk === fk)
-    if (again) again.focus({ preventScroll: true })
   }
 
   function renderCastBar () {

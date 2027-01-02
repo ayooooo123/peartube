@@ -7859,13 +7859,20 @@ $('hiveForm').onsubmit = async ev => {
   }, 'hiveMsg')
 }
 
+function redrawKeepingFocus (box, kids) {
+  const fk = box.contains(document.activeElement) ? document.activeElement.dataset.fk : ''
+  box.replaceChildren(...kids.filter(k => k != null && k !== false))
+  const again = fk && [...box.querySelectorAll('[data-fk]')].find(b => b.dataset.fk === fk)
+  if (again) again.focus({ preventScroll: true })
+}
+
 const tvsOpen = () => Boolean(overlay && overlay.el === $('tvsDlg'))
 const {
   tvList, ccList, fmtEndsAtClock, tvState, openTvs, wireCastControls,
   renderCastBar, renderChromecast, renderCast
 } = (${createCastRemote})({
   $, h, api, act, toast, say, fmtClock: s => fmtClock(s), netSvg, openOverlay, armDelete,
-  loadCast, loadChromecast, getState: () => S, isTvsOpen: tvsOpen
+  loadCast, loadChromecast, getState: () => S, isTvsOpen: tvsOpen, redrawKeepingFocus
 })
 wireCastControls()
 

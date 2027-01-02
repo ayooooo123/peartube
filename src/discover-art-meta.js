@@ -356,7 +356,7 @@ export function createDiscoverArtMeta({
     const slug = encodeURIComponent(name.replace(/\s+/g, '_'))
     const data = await fetchJson(
       `${wikipediaBase.replace(/\/+$/, '')}/api/rest_v1/page/summary/${slug}`,
-      { 'api-user-agent': WIKI_UA, 'user-agent': WIKI_UA },
+      { 'Api-User-Agent': WIKI_UA, 'user-agent': WIKI_UA },
       4000
     )
     const thumb = normalizeHttpsUrl(data?.thumbnail?.source)

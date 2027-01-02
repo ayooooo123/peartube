@@ -338,8 +338,13 @@ class MusicRoomTest {
         }
         // Exercise the real resolver with cached results for offline fallback and recovery.
         @Suppress("UNCHECKED_CAST")
-        fun <T> cache(field: String) = ExternalDiscoveryApi::class.java.getDeclaredField(field)
-            .apply { isAccessible = true }.get(ExternalDiscoveryApi) as MutableMap<String, Pair<Long, T>>
+        fun <T> cache(field: String): MutableMap<String, Pair<Long, T>> {
+            val cache = ExternalDiscoveryApi::class.java.getDeclaredField(field)
+                .apply { isAccessible = true }.get(ExternalDiscoveryApi)
+            // Restore just the fixture keys with their original timestamps; TtlCache only exposes clear().
+            return cache.javaClass.getDeclaredField("map")
+                .apply { isAccessible = true }.get(cache) as MutableMap<String, Pair<Long, T>>
+        }
         val searches = cache<YtmSearchResult>("ytmSearchCache")
         val pages = cache<YtmArtistPage>("ytmArtistCache")
         val query = "ytm:${name.lowercase()}"

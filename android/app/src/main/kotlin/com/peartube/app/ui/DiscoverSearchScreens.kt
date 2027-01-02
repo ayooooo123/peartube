@@ -4303,8 +4303,7 @@ fun SearchScreen(
                 ) {
                     if (recentSearches.isEmpty()) {
                         item(key = "empty-recent") {
-                            SearchSection("Recent")
-                            Text("No recent searches", color = Dim, fontSize = 13.sp, modifier = Modifier.padding(start = 20.dp, top = 10.dp))
+                            Text("No recent searches", color = Dim, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 20.dp))
                         }
                     } else {
                         item(key = "empty-recent") {
@@ -4312,24 +4311,12 @@ fun SearchScreen(
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
                                 verticalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = "Recent",
-                                        color = Dim,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    TextButton(
-                                        onClick = { model.clearRecentSearches() },
-                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                    ) {
-                                        Text("Clear", color = Dim, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                                    }
-                                }
+                                SectionHeader(
+                                    title = "Recent",
+                                    actionLabel = "Clear",
+                                    onAction = { model.clearRecentSearches() },
+                                    horizontalPadding = 0.dp,
+                                )
                                 FlowRow(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -4344,9 +4331,8 @@ fun SearchScreen(
                                                     focusManager.clearFocus()
                                                     model.openSearchFor(term, askRelays = false)
                                                 }
-                                                .padding(start = 13.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                                                .padding(start = 13.dp),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         ) {
                                             Text(
                                                 text = term,
@@ -4354,16 +4340,10 @@ fun SearchScreen(
                                                 fontSize = 13.sp,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false),
                                             )
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(22.dp)
-                                                    .clip(CircleShape)
-                                                    .semantics { contentDescription = "Remove $term" }
-                                                    .clickable { model.removeRecentSearch(term) },
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                Icon(CloseIcon, null, tint = Dim, modifier = Modifier.size(13.dp))
+                                            CompactCinemaIcon(CloseIcon, "Remove $term", size = 44.dp, iconSize = 16.dp) {
+                                                model.removeRecentSearch(term)
                                             }
                                         }
                                     }
@@ -4384,13 +4364,7 @@ fun SearchScreen(
                     if (librarySamples.isNotEmpty()) {
                         item(key = "empty-from-library") {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text(
-                                    text = "From your library",
-                                    color = Dim,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 20.dp),
-                                )
+                                SectionHeader("From your library")
                                 LazyRow(
                                     modifier = Modifier.fillMaxWidth(),
                                     contentPadding = PaddingValues(horizontal = 20.dp),
@@ -4514,7 +4488,7 @@ fun SearchScreen(
                 val artistHint = searchScope == SearchScope.Creators && matchedArtist != null
                 fun LazyListScope.otherRooms() {
                     if (!searchable) return
-                    item("other-rooms") { SearchSection("Other rooms") }
+                    item("other-rooms") { SectionHeader("Other rooms") }
                     if (searchScope != SearchScope.Music && !artistHint) {
                         item("other-music") {
                             val match = matchedArtist?.let { "${it.name} is an artist." }
@@ -5189,7 +5163,7 @@ fun SearchScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             if (watchHits.isNotEmpty()) {
-                                item("watch-heading") { SearchSection("Movies and shows") }
+                                item("watch-heading") { SectionHeader("Movies and shows") }
                             }
                             // The catalog's state shows above library matches too, so a library hit never hides it.
                             catalogStatus?.let { status ->
@@ -5304,7 +5278,7 @@ fun SearchScreen(
                                 }
                             }
                             if (showChannels && creatorSuggestions.isNotEmpty()) {
-                                item("channels-heading") { SearchSection("Channels") }
+                                item("channels-heading") { SectionHeader("Channels") }
                                 itemsIndexed(creatorSuggestions, key = { index, c -> "channel-${c.id}-$index" }) { _, suggestion ->
                                     val followed = findFollowedCreator(
                                         creators, suggestion.id, suggestion.url, suggestion.handle, suggestion.source, suggestion.name,
@@ -5331,7 +5305,7 @@ fun SearchScreen(
                                 }
                             }
                             if (matchedClips.isNotEmpty() || searchExternalVideos.isNotEmpty()) {
-                                item("videos-heading") { SearchSection("Videos") }
+                                item("videos-heading") { SectionHeader("Videos") }
                                 items(matchedClips, key = { "local-video-${it.key}" }) { tile ->
                                     SearchClipRow(
                                         tile = tile,
@@ -5396,7 +5370,7 @@ fun SearchScreen(
                                 item("music-artist") { SearchArtistCard(matchedArtist, model) }
                             }
                             if (matchedTracks.isNotEmpty()) {
-                                item("music-tracks") { SearchSection("Songs") }
+                                item("music-tracks") { SectionHeader("Songs") }
                                 itemsIndexed(matchedTracks, key = { idx, row -> "music-track-${row.entry.key}-$idx" }) { idx, row ->
                                     SearchTrackRow(
                                         row = row,
@@ -5420,7 +5394,7 @@ fun SearchScreen(
                                 }
                             }
                             if (matchedAlbums.isNotEmpty()) {
-                                item("music-albums") { SearchSection("Albums") }
+                                item("music-albums") { SectionHeader("Albums") }
                                 items(matchedAlbums, key = { "music-album-${it.key}" }) { album ->
                                     SearchAlbumRow(
                                         album,

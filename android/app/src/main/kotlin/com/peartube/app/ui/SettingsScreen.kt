@@ -50,15 +50,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontFamily
@@ -319,31 +317,21 @@ fun SettingsScreen(model: AppModel) {
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 CinemaIcon(ChevronLeftIcon, "Back", Ink) { model.popScreen() }
-                Row(
+                Box(
                     modifier = Modifier
-                        .clip(PillShape)
-                        .background(CardBg)
+                        .semantics { role = Role.Button }
                         .tactilePress {
                             expanded = listOf(if (peers > 0L) SettingsWorkspace.Network else SettingsWorkspace.Playback)
                             scope.launch { scroll.scrollTo(0) }
                         }
-                        .padding(horizontal = 11.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        .heightIn(min = 44.dp),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(if (peers > 0L) Accent else BrandHover),
-                    )
                     Text(
-                        text = if (peers > 0L) "$peers PEERS" else "BAR · ${NavbarLabState.style.shortLabel.uppercase(Locale.ROOT)}",
-                        color = Ink,
-                        fontSize = 10.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        style = TabularNumStyle,
+                        text = if (peers > 0L) "Network status" else "Bottom bar: ${NavbarLabState.style.shortLabel}",
+                        color = BrandRing,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
                     )
                 }
             }
@@ -419,30 +407,26 @@ fun SettingsScreen(model: AppModel) {
                                         onClick = { model.startAddDevice() },
                                     )
                                 }
-                                // 01 · VAULT SECURITY PLATE (Mullvad / Opal architectural plate)
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     val vaultAccent = when {
-                                        !vault.configured -> Line
+                                        !vault.configured -> Dim
                                         vault.locked -> Warn
                                         else -> Accent
                                     }
                                     val vaultTitle = when {
-                                        !vault.configured -> "VAULT OFF"
-                                        vault.locked -> "VAULT LOCKED"
-                                        else -> "VAULT ARMED"
+                                        !vault.configured -> "Vault off"
+                                        vault.locked -> "Vault locked"
+                                        else -> "Vault unlocked"
                                     }
                                     val vaultSub = when {
-                                        !vault.configured -> "KEYS NOT PROTECTED BY HARDWARE LOCK"
-                                        vault.locked -> "SECRET KEYS WIPED · BACKGROUND PLAY CONTINUES"
-                                        else -> "ANDROID KEYSTORE · HARDWARE-BACKED"
+                                        !vault.configured -> "Your keys have no hardware lock."
+                                        vault.locked -> "Secret keys cleared. Background playback continues."
+                                        else -> "Hardware-backed Android Keystore"
                                     }
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .cardSurface(CardShape)
-                                            .drawBehind {
-                                                drawRect(vaultAccent, Offset.Zero, Size(size.width, 2.5.dp.toPx()))
-                                            }
                                             .padding(16.dp),
                                         verticalArrangement = Arrangement.spacedBy(12.dp),
                                     ) {
@@ -450,20 +434,12 @@ fun SettingsScreen(model: AppModel) {
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(40.dp)
-                                                    .clip(RoundedCornerShape(11.dp))
-                                                    .background(vaultAccent.copy(alpha = 0.16f)),
-                                                contentAlignment = Alignment.Center,
-                                            ) {
-                                                Icon(
-                                                    imageVector = if (vault.configured && !vault.locked) LockOpenIcon else LockIcon,
-                                                    contentDescription = null,
-                                                    tint = if (!vault.configured) Dim else vaultAccent,
-                                                    modifier = Modifier.size(20.dp),
-                                                )
-                                            }
+                                            Icon(
+                                                imageVector = if (vault.configured && !vault.locked) LockOpenIcon else LockIcon,
+                                                contentDescription = null,
+                                                tint = vaultAccent,
+                                                modifier = Modifier.size(20.dp),
+                                            )
                                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                                 Text(
                                                     text = vaultTitle,
@@ -474,10 +450,8 @@ fun SettingsScreen(model: AppModel) {
                                                 )
                                                 Text(
                                                     text = vaultSub,
-                                                    color = if (!vault.configured) Dim else vaultAccent,
-                                                    fontSize = 10.5.sp,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = Dim,
+                                                    fontSize = 13.sp,
                                                 )
                                             }
                                         }
@@ -706,12 +680,25 @@ fun SettingsScreen(model: AppModel) {
                             }
 
                             SettingsWorkspace.Network -> {
-                                QuietActionButton(
-                                    text = "Add a relay",
-                                    icon = AddIcon,
-                                    onClick = { activeTray = SettingsTray.RelaysBootstrap },
-                                    modifier = Modifier.padding(start = 32.dp),
-                                )
+                                Row(
+                                    Modifier.fillMaxWidth().padding(start = 32.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    QuietActionButton(
+                                        text = "Add a relay",
+                                        icon = AddIcon,
+                                        onClick = { activeTray = SettingsTray.RelaysBootstrap },
+                                    )
+                                    if (peers > 0L) {
+                                        Text(
+                                            text = if (peers == 1L) "1 peer connected" else "$peers peers connected",
+                                            color = Dim,
+                                            fontSize = 13.sp,
+                                            style = TabularNumStyle,
+                                        )
+                                    }
+                                }
                                 // 01 · MULLVAD / WARP DIRECT-CONTROL ROUTING MATRIX
                                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                     EngravedSectionHeader(

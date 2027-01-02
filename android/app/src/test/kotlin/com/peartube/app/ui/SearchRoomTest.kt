@@ -10,6 +10,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
@@ -23,6 +24,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.performTouchInput
 import com.peartube.app.AppModel
 import com.peartube.app.CatalogBrowseItem
 import com.peartube.app.CatalogSearchState
@@ -516,6 +518,27 @@ class SearchRoomTest {
         }
         assertEquals(old.copy(busy = true), pending("first"))
         assertEquals(CatalogSearchState(query = "second", busy = true), pending("second"))
+    }
+
+    @Test fun removingALongRecentSearchDoesNotOpenItAndClearRetiresTheHeader() {
+        val longTerm = "Miles Davis and John Coltrane live at the Olympia in Paris March 1960"
+        model.recordRecentSearch("Kind of Blue")
+        model.recordRecentSearch(longTerm)
+        showSearch(Room.Music)
+
+        // Tap the nested control, not its semantics action: a long label used to crowd it out.
+        rule.onNode(hasContentDescription("Remove $longTerm") and hasClickAction())
+            .assertIsDisplayed().performTouchInput { click() }
+        rule.waitForIdle()
+        assertEquals(listOf("Kind of Blue"), model.recentSearches.value)
+        expectRoom(Room.Music, SearchScope.Music, "")
+        rule.onNode(hasText("Kind of Blue")).assertIsDisplayed()
+        rule.onNode(hasText("Recent")).assertIsDisplayed()
+
+        rule.onNode(hasText("Clear") and hasClickAction()).assertIsDisplayed().performTouchInput { click() }
+        rule.onNode(hasText("No recent searches")).assertIsDisplayed()
+        rule.onNode(hasText("Recent", ignoreCase = true)).assertDoesNotExist()
+        rule.onNode(hasText("Clear") and hasClickAction()).assertDoesNotExist()
     }
 
     @Test fun chipsAboveTheFieldKeepTheQueryAndBackReentersFromMusic() {

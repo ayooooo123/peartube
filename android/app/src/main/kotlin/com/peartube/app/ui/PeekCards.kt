@@ -709,7 +709,7 @@ private fun DiscoverCinemaPeekContent(
                     val targetGenre = mapToDiscoverGenre(firstGenre)
                     PeekGlassPillButton(
                         text = "More $targetGenre",
-                        icon = SparklesIcon,
+                        icon = DiscoverIcon,
                         onClick = {
                             onDismiss()
                             model.selectRoom(Room.Watch, tab = 0)

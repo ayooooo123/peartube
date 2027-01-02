@@ -18,7 +18,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -26,7 +25,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -81,20 +79,7 @@ internal fun SearchRoomTabs(selected: SearchScope, hasQuery: Boolean, onSelect: 
     }
 }
 
-@Composable
-internal fun SearchSection(title: String) {
-    Row(
-        Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, top = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Text(title.uppercase(), color = Dim, fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
-        HorizontalDivider(Modifier.weight(1f), color = ListDivider)
-    }
-}
-
 private val musicBrowseTabs = listOf(ListenTab.Artists, ListenTab.Albums, ListenTab.Tracks, ListenTab.Liked)
-private val browseColors = listOf(Brand, SourceOdysee, Warn, Accent)
 
 @Composable
 internal fun SearchMusicBrowse(onBrowse: (ListenTab) -> Unit) {
@@ -104,16 +89,12 @@ internal fun SearchMusicBrowse(onBrowse: (ListenTab) -> Unit) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 for (index in start..start + 1) {
                     val tab = musicBrowseTabs[index]
-                    val gradient = remember(index) {
-                        val color = browseColors[index]
-                        Brush.linearGradient(listOf(color.copy(alpha = 0.72f), color.copy(alpha = 0.18f)))
-                    }
                     Box(
-                        Modifier.weight(1f).clip(CardShape).background(gradient).clickable { onBrowse(tab) }
-                            .heightIn(min = 72.dp).padding(12.dp),
-                        contentAlignment = Alignment.BottomStart,
+                        Modifier.weight(1f).cardSurface().clickable(role = Role.Button) { onBrowse(tab) }
+                            .heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.CenterStart,
                     ) {
-                        Text(if (tab == ListenTab.Tracks) "Songs" else tab.label, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                        Text(if (tab == ListenTab.Tracks) "Songs" else tab.label, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -138,12 +119,12 @@ internal fun SearchRoomHint(target: SearchScope, match: String?, onSelect: (Sear
     ) {
         Icon(icon, null, tint = Ink, modifier = Modifier.size(18.dp))
         if (match == null) {
-            Text("Search in ${target.roomLabel}", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+            Text("Search in ${target.roomLabel}", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
             Icon(ChevronRightIcon, null, tint = Ink, modifier = Modifier.size(18.dp))
         } else {
             Text(
                 match, color = Ink, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
+                modifier = Modifier.weight(1f),
             )
             Text("Open in ${target.roomLabel}", color = BrandRing, fontSize = 13.sp, fontWeight = FontWeight.Bold)
         }

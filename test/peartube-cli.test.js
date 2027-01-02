@@ -197,8 +197,13 @@ test('real node: inspect catalog, storage and first media range through loopback
     body: JSON.stringify({ all: true })
   })
   assert.equal(blocked.status, 404)
-  await node.publish({ id: 'imdb:tt9200001', title: 'CLI clip' }, Readable.from([randomBytes(80000)]))
-  const { results: [clip] } = await client.catalog({ q: 'clip' })
+  await node.publish(
+    { id: 'imdb:tt9200001', title: 'CLI clip' },
+    Readable.from([randomBytes(80000)])
+  )
+  const {
+    results: [clip]
+  } = await client.catalog({ q: 'clip' })
   assert.equal(clip.title, 'CLI clip')
   assert.equal('streamUrl' in clip, false)
   assert.equal((await client.blob(clip.key)).heldBytes, 80000)
@@ -211,66 +216,73 @@ test('real node: inspect catalog, storage and first media range through loopback
   assert.ok(probe.firstByteMs >= 0 && probe.totalMs >= probe.firstByteMs)
 })
 
-test('keyed eviction drops a replicated stream but preserves another kept core', { timeout: 8000 }, async (t) => {
-  const dir = await temp()
-  const net = await createTestnet(1)
-  let pub, viewer, server, sender, receiver
-  t.after(async () => {
-    await server?.close()
-    sender?.destroy()
-    receiver?.destroy()
-    await viewer?.close()
-    await pub?.close()
-    await net.destroy()
-    await cleanup(dir)
-  })
-  pub = await createNode({ storage: join(dir, 'pub'), bootstrap: net.bootstrap })
-  viewer = await createNode({ storage: join(dir, 'viewer'), bootstrap: net.bootstrap })
-  sender = pub.store.replicate(true, { keepAlive: false })
-  receiver = viewer.store.replicate(false, { keepAlive: false })
-  sender.pipe(receiver).pipe(sender)
-  async function copy(id) {
-    const entry = await pub.put({ id, title: id }, Readable.from([randomBytes(524288)]))
-    const { entry: watch } = await viewer.openUri(formatWatchUri(entry))
-    const core = await viewer.blobCore(entry.blobs)
+test(
+  'keyed eviction drops a replicated stream but preserves another kept core',
+  { timeout: 8000 },
+  async (t) => {
+    const dir = await temp()
+    const net = await createTestnet(1)
+    let pub, viewer, server, sender, receiver
+    t.after(async () => {
+      await server?.close()
+      sender?.destroy()
+      receiver?.destroy()
+      await viewer?.close()
+      await pub?.close()
+      await net.destroy()
+      await cleanup(dir)
+    })
+    pub = await createNode({ storage: join(dir, 'pub'), bootstrap: net.bootstrap })
+    viewer = await createNode({ storage: join(dir, 'viewer'), bootstrap: net.bootstrap })
+    sender = pub.store.replicate(true, { keepAlive: false })
+    receiver = viewer.store.replicate(false, { keepAlive: false })
+    sender.pipe(receiver).pipe(sender)
+    async function copy(id) {
+      const entry = await pub.put({ id, title: id }, Readable.from([randomBytes(524288)]))
+      const { entry: watch } = await viewer.openUri(formatWatchUri(entry))
+      const core = await viewer.blobCore(entry.blobs)
+      await core.update({ wait: true })
+      await core.download({ start: 0, end: 1 }).done()
+      await viewer.refreshBlockCount(core)
+      return { key: watch.key, hex: entry.blobs, core }
+    }
+    const kept = await copy('imdb:tt9200010')
+    const cache = await copy('imdb:tt9200011')
+    await viewer.keepCopy(kept.hex, true)
+    server = await serveNode(viewer, {})
+    const client = createClient(server)
+    await assert.rejects(client.evict(kept.key, { apply: true }), /saved/)
+    const preview = await client.evict(cache.key)
+    assert.equal(preview.entry.cachedBytes, 524288)
+    assert.equal(await cache.core.count(0, 1), 1)
+    const result = await client.evict(cache.key, { apply: true })
+    assert.equal(result.clearedBytes, 524288)
+    assert.equal(await cache.core.count(0, 1), 0)
+    assert.equal(await kept.core.count(0, 1), 1)
+
+    // Leave a real kept download half-finished. Disconnect before openUri can warm its second block.
+    const partial = await pub.put(
+      { id: 'imdb:tt9200012', title: 'Partial' },
+      Readable.from([randomBytes(2 * 524288)])
+    )
+    const core = await viewer.blobCore(partial.blobs)
     await core.update({ wait: true })
     await core.download({ start: 0, end: 1 }).done()
+    sender.destroy()
+    receiver.destroy()
+    await pub.close()
+    await viewer.keepCopy(partial.blobs, true)
     await viewer.refreshBlockCount(core)
-    return { key: watch.key, hex: entry.blobs, core }
+    const { entry } = await viewer.openUri(formatWatchUri(partial))
+    const [row] = await viewer.search(entry.id)
+    assert.equal(row.local, false)
+    assert.equal(row.cachedBytes, 524288)
+    assert.equal(
+      (await client.cache()).entries.some((e) => e.key === row.key),
+      false
+    )
+    await assert.rejects(client.evict(row.key), /partial copies may be saved/)
+    await assert.rejects(client.evict(row.key, { apply: true }), /partial copies may be saved/)
+    assert.equal(await core.count(0, 2), 1)
   }
-  const kept = await copy('imdb:tt9200010')
-  const cache = await copy('imdb:tt9200011')
-  await viewer.keepCopy(kept.hex, true)
-  server = await serveNode(viewer, {})
-  const client = createClient(server)
-  await assert.rejects(client.evict(kept.key, { apply: true }), /saved/)
-  const preview = await client.evict(cache.key)
-  assert.equal(preview.entry.cachedBytes, 524288)
-  assert.equal(await cache.core.count(0, 1), 1)
-  const result = await client.evict(cache.key, { apply: true })
-  assert.equal(result.clearedBytes, 524288)
-  assert.equal(await cache.core.count(0, 1), 0)
-  assert.equal(await kept.core.count(0, 1), 1)
-
-  // Leave a real kept download half-finished. Disconnect before openUri can warm its second block.
-  const partial = await pub.put(
-    { id: 'imdb:tt9200012', title: 'Partial' },
-    Readable.from([randomBytes(2 * 524288)])
-  )
-  const core = await viewer.blobCore(partial.blobs)
-  await core.update({ wait: true })
-  await core.download({ start: 0, end: 1 }).done()
-  sender.destroy()
-  receiver.destroy()
-  await pub.close()
-  await viewer.keepCopy(partial.blobs, true)
-  await viewer.refreshBlockCount(core)
-  const { entry } = await viewer.openUri(formatWatchUri(partial))
-  const [row] = await viewer.search(entry.id)
-  assert.equal(row.local, false)
-  assert.equal(row.cachedBytes, 524288)
-  assert.equal((await client.cache()).entries.some((e) => e.key === row.key), false)
-  await assert.rejects(client.evict(row.key), /partial copies may be saved/)
-  await assert.rejects(client.evict(row.key, { apply: true }), /partial copies may be saved/)
-  assert.equal(await core.count(0, 2), 1)
-})
+)

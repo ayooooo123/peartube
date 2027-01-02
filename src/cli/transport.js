@@ -9,26 +9,36 @@ export function loopback({ port, token, timeout = 30000 }) {
 
   function send(path, method, extra, body) {
     return new Promise((resolve, reject) => {
-      const req = request({
-        host: '127.0.0.1',
-        port,
-        agent: false,
-        method,
-        path,
-        headers: { ...headers, ...extra },
-        signal: AbortSignal.timeout(timeout)
-      }, resolve)
+      const req = request(
+        {
+          host: '127.0.0.1',
+          port,
+          agent: false,
+          method,
+          path,
+          headers: { ...headers, ...extra },
+          signal: AbortSignal.timeout(timeout)
+        },
+        resolve
+      )
       req.once('error', reject)
       req.end(body)
     })
   }
 
   async function json(path, method = 'GET', body) {
-    const response = await send(path, method, { 'content-type': 'application/json' }, JSON.stringify(body))
+    const response = await send(
+      path,
+      method,
+      { 'content-type': 'application/json' },
+      JSON.stringify(body)
+    )
     if (response.statusCode !== 200) {
       response.destroy()
-      if (response.statusCode === 401) throw new Error('Unauthorized; use --auth with PEARTUBE_API_TOKEN')
-      if (response.statusCode === 404) throw new Error(`${path.split('?')[0]} unavailable on this peer`)
+      if (response.statusCode === 401)
+        throw new Error('Unauthorized; use --auth with PEARTUBE_API_TOKEN')
+      if (response.statusCode === 404)
+        throw new Error(`${path.split('?')[0]} unavailable on this peer`)
       throw new Error(`Peer request failed (HTTP ${response.statusCode})`)
     }
     let text = ''
@@ -43,7 +53,8 @@ export function loopback({ port, token, timeout = 30000 }) {
     } catch (err) {
       throw new Error('Invalid JSON from peer', { cause: err })
     }
-    if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid peer response')
+    if (!data || typeof data !== 'object' || Array.isArray(data))
+      throw new Error('Invalid peer response')
     return data
   }
 

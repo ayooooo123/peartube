@@ -86,7 +86,10 @@ export function createYoutubePlugin({
     const { q, cap, ms } = parseSearchArgs(opts, YOUTUBE_SEARCH_CAP, searchTimeoutMs)
     let candidates
     try {
-      candidates = normalizeYoutubeResults(await ubitInfo(`ytsearch:${q}`, { timeoutMs: ms }), cap + 1)
+      candidates = normalizeYoutubeResults(
+        await ubitInfo(`ytsearch:${q}`, { timeoutMs: ms }),
+        cap + 1
+      )
       lastError = null
     } catch (err) {
       if (!/no youtube results/i.test(String(err?.message))) {
@@ -115,8 +118,7 @@ export function createYoutubePlugin({
     if (!artist || !album) throw httpError('artist and album are required', 400)
     const year = parseAlbumYear(payload.year)
     const raw = Array.isArray(payload.tracks) ? payload.tracks : []
-    if (raw.length > MAX_TRACKS)
-      throw httpError(`An album takes at most ${MAX_TRACKS} tracks`, 400)
+    if (raw.length > MAX_TRACKS) throw httpError(`An album takes at most ${MAX_TRACKS} tracks`, 400)
     const tracks = []
     const numbers = new Set()
     for (const [i, t] of raw.entries()) {

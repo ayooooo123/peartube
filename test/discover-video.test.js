@@ -24,7 +24,9 @@ async function setupDiscover(t, prefix, { upstreamHandler, makeFetchBytes, makeU
   t.after(() => upstream.close())
   const discover = createDiscover({
     storage: dir,
-    fetchBytes: makeFetchBytes ? makeFetchBytes(upstream.url) : async () => ({ status: 404, headers: {}, body: b4a.from('') }),
+    fetchBytes: makeFetchBytes
+      ? makeFetchBytes(upstream.url)
+      : async () => ({ status: 404, headers: {}, body: b4a.from('') }),
     ...(makeUbitInfo ? { ubitInfo: makeUbitInfo(upstream.url) } : {}),
     allowPrivateUrls: true
   })
@@ -51,159 +53,161 @@ test('Grayjay-style /v1/discover/watch, /stream, /sub, and /channel across YouTu
         req.url === '/yt-v.webm' ? vWebm.full : req.url === '/yt-a.webm' ? aWebm.full : mp4Bytes
       serveRangedBuffer(req, res, src, req.headers.range ? 'video/webm' : 'video/mp4')
     },
-    makeFetchBytes: (upBase) => async (url, opts = {}) => {
-      if (url.includes('/youtubei/v1/player')) {
-        return jsonFetchResp({
-          playabilityStatus: { status: 'OK' },
-          videoDetails: {
-            videoId: 'dQw4w9WgXcQ',
-            title: 'Test Science Video',
-            author: 'Veritasium',
-            channelId: 'UCHnyfMqiRRG1u-2MsSQLbXA',
-            lengthSeconds: '600',
-            viewCount: '123456',
-            shortDescription: '0:00 Intro\n2:30 Main Experiment\n8:00 Conclusion'
-          },
-          captions: {
-            playerCaptionsTracklistRenderer: {
-              captionTracks: [
+    makeFetchBytes:
+      (upBase) =>
+      async (url, opts = {}) => {
+        if (url.includes('/youtubei/v1/player')) {
+          return jsonFetchResp({
+            playabilityStatus: { status: 'OK' },
+            videoDetails: {
+              videoId: 'dQw4w9WgXcQ',
+              title: 'Test Science Video',
+              author: 'Veritasium',
+              channelId: 'UCHnyfMqiRRG1u-2MsSQLbXA',
+              lengthSeconds: '600',
+              viewCount: '123456',
+              shortDescription: '0:00 Intro\n2:30 Main Experiment\n8:00 Conclusion'
+            },
+            captions: {
+              playerCaptionsTracklistRenderer: {
+                captionTracks: [
+                  {
+                    languageCode: 'en',
+                    name: { simpleText: 'English' },
+                    baseUrl: 'https://yt.example/caps?lang=en'
+                  }
+                ]
+              }
+            },
+            streamingData: {
+              formats: [
                 {
-                  languageCode: 'en',
-                  name: { simpleText: 'English' },
-                  baseUrl: 'https://yt.example/caps?lang=en'
+                  itag: 18,
+                  height: 360,
+                  fps: 30,
+                  url: `${upBase}/yt-360.mp4`,
+                  contentLength: String(mp4Bytes.byteLength),
+                  mimeType: 'video/mp4'
+                }
+              ],
+              adaptiveFormats: [
+                {
+                  itag: 248,
+                  height: 1080,
+                  fps: 30,
+                  url: `${upBase}/yt-v.webm`,
+                  contentLength: String(vWebm.full.byteLength),
+                  indexRange: { start: '10', end: String(vWebm.indexEnd) },
+                  mimeType: 'video/webm; codecs="vp9"'
+                },
+                {
+                  itag: 251,
+                  url: `${upBase}/yt-a.webm`,
+                  contentLength: String(aWebm.full.byteLength),
+                  indexRange: { start: '10', end: String(aWebm.indexEnd) },
+                  mimeType: 'audio/webm; codecs="opus"'
                 }
               ]
             }
-          },
-          streamingData: {
-            formats: [
-              {
-                itag: 18,
-                height: 360,
-                fps: 30,
-                url: `${upBase}/yt-360.mp4`,
-                contentLength: String(mp4Bytes.byteLength),
-                mimeType: 'video/mp4'
-              }
-            ],
-            adaptiveFormats: [
-              {
-                itag: 248,
-                height: 1080,
-                fps: 30,
-                url: `${upBase}/yt-v.webm`,
-                contentLength: String(vWebm.full.byteLength),
-                indexRange: { start: '10', end: String(vWebm.indexEnd) },
-                mimeType: 'video/webm; codecs="vp9"'
-              },
-              {
-                itag: 251,
-                url: `${upBase}/yt-a.webm`,
-                contentLength: String(aWebm.full.byteLength),
-                indexRange: { start: '10', end: String(aWebm.indexEnd) },
-                mimeType: 'audio/webm; codecs="opus"'
-              }
-            ]
-          }
-        })
-      }
-      if (url.includes('/youtubei/v1/next')) {
-        return jsonFetchResp({
-          contents: {
-            twoColumnWatchNextResults: {
-              results: {
+          })
+        }
+        if (url.includes('/youtubei/v1/next')) {
+          return jsonFetchResp({
+            contents: {
+              twoColumnWatchNextResults: {
                 results: {
-                  contents: [
-                    {
-                      videoSecondaryInfoRenderer: {
-                        owner: {
-                          videoOwnerRenderer: {
-                            subscriberCountText: { simpleText: '16M subscribers' },
-                            thumbnail: { thumbnails: [{ url: 'https://yt3.example/av.jpg' }] }
+                  results: {
+                    contents: [
+                      {
+                        videoSecondaryInfoRenderer: {
+                          owner: {
+                            videoOwnerRenderer: {
+                              subscriberCountText: { simpleText: '16M subscribers' },
+                              thumbnail: { thumbnails: [{ url: 'https://yt3.example/av.jpg' }] }
+                            }
                           }
                         }
                       }
-                    }
-                  ]
-                }
-              },
-              secondaryResults: {
-                secondaryResults: {
-                  results: [
-                    {
-                      compactVideoRenderer: {
-                        videoId: 'AbCdEfGhIjK',
-                        title: { simpleText: 'Next Physics Video' },
-                        shortBylineText: { runs: [{ text: 'Veritasium' }] },
-                        lengthText: { simpleText: '12:34' }
-                      }
-                    }
-                  ]
-                }
-              }
-            }
-          }
-        })
-      }
-      if (url === 'https://yt.example/caps?lang=en&fmt=vtt') {
-        return {
-          status: 200,
-          headers: { 'content-type': 'text/vtt' },
-          body: b4a.from('WEBVTT\n\n00:00.000 --> 00:02.000\nHello world\n')
-        }
-      }
-      if (url.includes('api.na-backend.odysee.com')) {
-        const reqBody = JSON.parse(String(opts.body || '{}'))
-        if (reqBody.method === 'resolve') {
-          return jsonFetchResp({
-            result: {
-              'lbry://@space#1/rocket#2': {
-                claim_id: '2222222222222222222222222222222222222222',
-                name: 'rocket',
-                value_type: 'stream',
-                value: {
-                  title: 'Rocket Launch',
-                  description: 'Liftoff!',
-                  video: { duration: 180, height: 1080 }
+                    ]
+                  }
                 },
-                signing_channel: {
-                  claim_id: '1111111111111111111111111111111111111111',
-                  name: '@space',
-                  value: { title: 'Space Hub' }
+                secondaryResults: {
+                  secondaryResults: {
+                    results: [
+                      {
+                        compactVideoRenderer: {
+                          videoId: 'AbCdEfGhIjK',
+                          title: { simpleText: 'Next Physics Video' },
+                          shortBylineText: { runs: [{ text: 'Veritasium' }] },
+                          lengthText: { simpleText: '12:34' }
+                        }
+                      }
+                    ]
+                  }
                 }
               }
             }
           })
         }
-        return jsonFetchResp({ result: { items: [] } })
-      }
-      if (url.includes('peertube.example/api/v1/videos/vid123456')) {
-        return jsonFetchResp({
-          uuid: 'vid123456',
-          name: 'PeerTube Demo',
-          description: 'Open video',
-          duration: 95,
-          views: 42,
-          url: 'https://peertube.example/w/vid123456',
-          channel: {
-            name: 'demo_chan',
-            displayName: 'Demo Channel',
-            url: 'https://peertube.example/c/demo_chan'
-          },
-          files: [
-            {
-              resolution: { id: 1080, label: '1080p' },
-              fileDownloadUrl: `${upBase}/pt-1080.mp4`,
-              size: mp4Bytes.byteLength
-            }
-          ]
-        })
-      }
-      if (url.includes('peertube.example/api/v1/video-channels/demo_chan/videos')) {
-        return jsonFetchResp({ data: [] })
-      }
-      return { status: 404, headers: {}, body: b4a.from('') }
-    },
+        if (url === 'https://yt.example/caps?lang=en&fmt=vtt') {
+          return {
+            status: 200,
+            headers: { 'content-type': 'text/vtt' },
+            body: b4a.from('WEBVTT\n\n00:00.000 --> 00:02.000\nHello world\n')
+          }
+        }
+        if (url.includes('api.na-backend.odysee.com')) {
+          const reqBody = JSON.parse(String(opts.body || '{}'))
+          if (reqBody.method === 'resolve') {
+            return jsonFetchResp({
+              result: {
+                'lbry://@space#1/rocket#2': {
+                  claim_id: '2222222222222222222222222222222222222222',
+                  name: 'rocket',
+                  value_type: 'stream',
+                  value: {
+                    title: 'Rocket Launch',
+                    description: 'Liftoff!',
+                    video: { duration: 180, height: 1080 }
+                  },
+                  signing_channel: {
+                    claim_id: '1111111111111111111111111111111111111111',
+                    name: '@space',
+                    value: { title: 'Space Hub' }
+                  }
+                }
+              }
+            })
+          }
+          return jsonFetchResp({ result: { items: [] } })
+        }
+        if (url.includes('peertube.example/api/v1/videos/vid123456')) {
+          return jsonFetchResp({
+            uuid: 'vid123456',
+            name: 'PeerTube Demo',
+            description: 'Open video',
+            duration: 95,
+            views: 42,
+            url: 'https://peertube.example/w/vid123456',
+            channel: {
+              name: 'demo_chan',
+              displayName: 'Demo Channel',
+              url: 'https://peertube.example/c/demo_chan'
+            },
+            files: [
+              {
+                resolution: { id: 1080, label: '1080p' },
+                fileDownloadUrl: `${upBase}/pt-1080.mp4`,
+                size: mp4Bytes.byteLength
+              }
+            ]
+          })
+        }
+        if (url.includes('peertube.example/api/v1/video-channels/demo_chan/videos')) {
+          return jsonFetchResp({ data: [] })
+        }
+        return { status: 404, headers: {}, body: b4a.from('') }
+      },
     makeUbitInfo: (upBase) => async (targetUrl) => ({
       id: 'v5rumble',
       site: 'Rumble',
@@ -229,7 +233,7 @@ test('Grayjay-style /v1/discover/watch, /stream, /sub, and /channel across YouTu
   assert.equal(ytRes.status, 200)
   const yt = await ytRes.json()
   assert.equal(yt.selectedQuality, '1080p')
-  assert.equal(yt.qualities.map(q => q.id).join(','), '1080p,360p,audio')
+  assert.equal(yt.qualities.map((q) => q.id).join(','), '1080p,360p,audio')
   assert.equal(yt.chapters.length, 3)
   assert.equal(yt.chapters[1].title, 'Main Experiment')
   assert.equal(yt.creator.subscriberText, '16M subscribers')
@@ -292,7 +296,12 @@ test('YouTube watch prefers default/original audio over foreign dubs and retains
 
   const { upBase, base } = await setupDiscover(t, 'peartube-yt-lang-', {
     upstreamHandler: (req, res) =>
-      serveRangedBuffer(req, res, routeMap[req.url] || mp4Bytes, req.headers.range ? 'video/webm' : 'video/mp4'),
+      serveRangedBuffer(
+        req,
+        res,
+        routeMap[req.url] || mp4Bytes,
+        req.headers.range ? 'video/webm' : 'video/mp4'
+      ),
     makeFetchBytes: (u) => async (url) => {
       if (url.includes('/youtubei/v1/player')) {
         return jsonFetchResp({
@@ -352,10 +361,13 @@ test('YouTube watch prefers default/original audio over foreign dubs and retains
   const ytRes = await postWatch(base, { url: 'https://www.youtube.com/watch?v=AbCdEfGh123' })
   assert.equal(ytRes.status, 200)
   const yt = await ytRes.json()
-  assert.ok(yt.qualities.some(q => q.id === '360p' && q.codec === 'vp9+opus'), 'keeps WebM 360p')
+  assert.ok(
+    yt.qualities.some((q) => q.id === '360p' && q.codec === 'vp9+opus'),
+    'keeps WebM 360p'
+  )
   assert.ok(
     yt.qualities.some(
-      q => q.id === '360p-mp4' && q.codec === 'h264+aac' && q.directUrl === `${upBase}/yt-360.mp4`
+      (q) => q.id === '360p-mp4' && q.codec === 'h264+aac' && q.directUrl === `${upBase}/yt-360.mp4`
     ),
     'retains overlapping 360p MP4 for Chromecast'
   )
@@ -406,9 +418,14 @@ test('discover: Rumble ubit HLS-TS streams serve HEAD, cross-segment Range, and 
       if (u.pathname === '/unbounded.m3u8') {
         res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' })
         res.end(
-          ['#EXTM3U', '#EXTINF:10.0,', '/seg0.ts', '#EXTINF:10.0,', '/seg1.ts', '#EXT-X-ENDLIST'].join(
-            '\n'
-          )
+          [
+            '#EXTM3U',
+            '#EXTINF:10.0,',
+            '/seg0.ts',
+            '#EXTINF:10.0,',
+            '/seg1.ts',
+            '#EXT-X-ENDLIST'
+          ].join('\n')
         )
         return
       }
@@ -499,7 +516,8 @@ test('YouTube watch rejects isAutoDubbed/.10 audio tracks, avoids DRC duplicates
   }
 
   const { base } = await setupDiscover(t, 'peartube-yt-autodub-', {
-    upstreamHandler: (req, res) => serveRangedBuffer(req, res, routeMap[req.url] || origAudio.full, 'video/webm'),
+    upstreamHandler: (req, res) =>
+      serveRangedBuffer(req, res, routeMap[req.url] || origAudio.full, 'video/webm'),
     makeFetchBytes: (upBase) => async (url) => {
       if (url.includes('/youtubei/v1/player')) {
         return jsonFetchResp({
@@ -577,7 +595,7 @@ test('YouTube watch rejects isAutoDubbed/.10 audio tracks, avoids DRC duplicates
   const yt = await ytRes.json()
   assert.equal(yt.selectedQuality, '1080p')
   assert.ok(
-    yt.qualities.some(q => q.id === '1080p' && q.label === '1080p60' && q.codec === 'vp9+opus'),
+    yt.qualities.some((q) => q.id === '1080p' && q.label === '1080p60' && q.codec === 'vp9+opus'),
     'exposes 1080p60 VP9'
   )
 

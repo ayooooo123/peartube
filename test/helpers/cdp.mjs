@@ -62,9 +62,7 @@ export async function connectCdpClient(
     if (onEvent && onEvent(m, { send, issues }) === true) return
     if (m.method === 'Runtime.consoleAPICalled' && consoleLevels.includes(m.params.type)) {
       const prefix = consoleLevels.length === 1 ? `console.${m.params.type}` : m.params.type
-      issues.push(
-        `${prefix}: ` + m.params.args.map((a) => a.value ?? a.description).join(' ')
-      )
+      issues.push(`${prefix}: ` + m.params.args.map((a) => a.value ?? a.description).join(' '))
     }
     if (m.method === 'Runtime.exceptionThrown') {
       issues.push(
@@ -101,7 +99,8 @@ export async function connectCdpClient(
         fail(err)
       }
     }
-    ws.onerror = (err) => fail(new Error(`CDP WebSocket error: ${err?.message || 'connection failed'}`))
+    ws.onerror = (err) =>
+      fail(new Error(`CDP WebSocket error: ${err?.message || 'connection failed'}`))
     ws.onclose = (ev) => fail(new Error(`CDP WebSocket closed (code=${ev?.code ?? 'unknown'})`))
   })
   const evaluate = async (expression) => {

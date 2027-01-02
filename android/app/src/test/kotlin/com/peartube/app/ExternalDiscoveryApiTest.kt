@@ -140,9 +140,12 @@ class ExternalDiscoveryApiTest {
         assertEquals("3Blue1Brown", creators[0].name)
         assertEquals("@3blue1brown", creators[0].handle)
         assertEquals("6.5M subscribers", creators[0].subscribers)
+        assertEquals("https://www.youtube.com/@3blue1brown", creators[0].url)
         assertEquals("http://127.0.0.1:8174/v1/discover/thumb/0123456789abcdef0123", creators[0].avatarUrl)
         assertTrue(creators[0].verified)
         assertEquals("Veritasium", creators[1].name)
+        assertEquals("@veritasium", creators[1].handle)
+        assertEquals("16M subscribers", creators[1].subscribers)
         assertEquals("https://yt3.ggpht.com/avatar", creators[1].avatarUrl)
     }
 
@@ -399,6 +402,10 @@ class ExternalDiscoveryApiTest {
             .toString()
         val webmResolved = ExternalDiscoveryApi.parseYouTubeAudioStream(webmAndMp4Payload, "abc123XYZ89")
         assertNotNull(webmResolved)
+        assertEquals("abc123XYZ89", webmResolved?.videoId)
+        assertEquals(245_000L, webmResolved?.durationMs)
+        assertEquals(YT_VISIONOS_USER_AGENT, webmResolved?.userAgent)
+        assertEquals("https://www.youtube.com/watch?v=abc123XYZ89", webmResolved?.watchUrl)
         assertEquals("https://rr1.googlevideo.com/opus160", webmResolved?.streamUrl)
         assertEquals("audio/webm", webmResolved?.contentType)
         assertEquals(5_956_710L, webmResolved?.contentLength)
@@ -429,6 +436,7 @@ class ExternalDiscoveryApiTest {
             )
             .toString()
         val lowerWebm = ExternalDiscoveryApi.parseYouTubeAudioStream(lowerBitrateWebmPayload, "abc123XYZ89")
+        assertNotNull(lowerWebm)
         assertEquals("https://rr1.googlevideo.com/opus128", lowerWebm?.streamUrl)
         assertEquals("audio/webm", lowerWebm?.contentType)
         assertEquals(-1L, lowerWebm?.contentLength)
@@ -479,6 +487,8 @@ class ExternalDiscoveryApiTest {
         assertEquals("https://rr1.googlevideo.com/opus128", merged.entry.streamUrl)
         assertEquals(0L, merged.entry.size)
         assertEquals("audio/webm", merged.streamContentType)
+        assertEquals(-1L, merged.streamContentLength)
+        assertEquals("abc123XYZ89", merged.externalVideoId)
 
         assertEquals(
             "CgtPVk1zcVZJemZCcyjT6aLYBjIKCgJVUxIEGgAg",
@@ -502,6 +512,7 @@ class ExternalDiscoveryApiTest {
         val ageOutcome = ExternalDiscoveryApi.parseYouTubeAudioStreamOutcome(ageGated, "abc123XYZ89")
         assertEquals(null, ageOutcome.stream)
         assertEquals(false, ageOutcome.networkBlocked)
+        assertTrue(ageOutcome.errorMessage.orEmpty().contains("age", ignoreCase = true))
 
         val progressiveOnly = JSONObject()
             .put("playabilityStatus", JSONObject().put("status", "OK"))
@@ -520,6 +531,7 @@ class ExternalDiscoveryApiTest {
             )
             .toString()
         val progResolved = ExternalDiscoveryApi.parseYouTubeAudioStream(progressiveOnly, "abc123XYZ89")
+        assertNotNull(progResolved)
         assertEquals("https://rr2.googlevideo.com/prog18", progResolved?.streamUrl)
         assertEquals(195_000L, progResolved?.durationMs)
 
@@ -534,6 +546,8 @@ class ExternalDiscoveryApiTest {
             ),
         )
         val fromWatch = ExternalDiscoveryApi.extractAudioStreamFromDiscoverWatch(relayWatch, "FGBhQbmPwH8")
+        assertNotNull(fromWatch)
+        assertEquals("", fromWatch?.userAgent)
         assertEquals("http://10.0.40.100:8174/v1/discover/stream/audio-tok", fromWatch?.streamUrl)
         assertEquals(321_000L, fromWatch?.durationMs)
         assertEquals(null, ExternalDiscoveryApi.extractAudioStreamFromDiscoverWatch(relayWatch.copy(qualities = relayWatch.qualities.take(1)), "FGBhQbmPwH8"))
@@ -544,6 +558,46 @@ class ExternalDiscoveryApiTest {
         assertTrue(ExternalDiscoveryApi.isYtmAlbumBrowseId("MPREb_abc123"))
         assertEquals(false, ExternalDiscoveryApi.isYtmAlbumBrowseId("mb:album123"))
         assertNull(ExternalDiscoveryApi.parseEngineYtmArtistPage(JSONObject(), "UCbad", fallbackName = ""))
+        val fallback = ExternalDiscoveryApi.parseEngineYtmArtistPage(JSONObject(), "UCbad", fallbackName = "Daft Punk")
+        assertEquals("Daft Punk", fallback?.name)
+        assertEquals("UCbad", fallback?.browseId)
+    }
+
+    @Test
+    fun parsesEngineSearchWithArtistSongAlbumAndBrowseLinks() {
+        val search = ExternalDiscoveryApi.parseEngineYtmSearch(
+            JSONObject(
+                """{
+                    "artists":[{"browseId":"UCprAFmT0C6O4X0ToEXpeFTQ","name":"Kendrick Lamar","subscribers":"2.31K subscribers"}],
+                    "songs":[{"videoId":"phLb_SoPBlA","title":"Not Like Us","artist":"Kendrick Lamar",
+                        "albumBrowseId":"MPREb_6OR990vuECL","durationSecs":275}],
+                    "albums":[{"browseId":"MPREb_wCND3crJyDP","title":"GNX","year":"2024"}]
+                }""",
+            ),
+            query = "Kendrick Lamar",
+        )
+        val artist = search.artists.single()
+        assertEquals("UCprAFmT0C6O4X0ToEXpeFTQ", artist.browseId)
+        assertEquals("Kendrick Lamar", artist.name)
+        assertEquals("2.31K subscribers", artist.subscribers)
+        val song = search.songs.single()
+        assertEquals("phLb_SoPBlA", song.videoId)
+        assertEquals("Not Like Us", song.title)
+        assertEquals("Kendrick Lamar", song.artist)
+        assertEquals("MPREb_6OR990vuECL", song.albumBrowseId)
+        assertEquals("4:35", song.durationText)
+        val album = search.albums.single()
+        assertEquals("MPREb_wCND3crJyDP", album.browseId)
+        assertEquals("GNX", album.title)
+        assertEquals("2024", album.year)
+    }
+
+    @Test
+    fun remembersStreamingArtForCollaboratorsAndPrimaryArtist() {
+        val streamArt = "https://yt3.googleusercontent.com/blonde_cover=w544-h544-l90-rj"
+        ExternalDiscoveryApi.rememberAlbumArtUrl("Frank Ocean & Friends", "Blonde", streamArt, notifySync = false)
+        assertEquals(streamArt, ExternalDiscoveryApi.cachedAlbumArtUrl("Frank Ocean & Friends", "Blonde"))
+        assertEquals(streamArt, ExternalDiscoveryApi.cachedAlbumArtUrl("Frank Ocean", "Blonde"))
     }
 
     @Test
@@ -568,6 +622,7 @@ class ExternalDiscoveryApiTest {
         assertEquals(1, radioTracks.size)
         assertEquals("-488UORrfJ0", radioTracks[0].videoId)
         assertEquals("All Blues", radioTracks[0].title)
+        assertEquals("Miles Davis", radioTracks[0].artist)
         assertEquals(694, radioTracks[0].durationSecs)
         assertEquals("https://lh3.googleusercontent.com/def=w544-h544-l90-rj", radioTracks[0].artUrl)
 
@@ -597,6 +652,12 @@ class ExternalDiscoveryApiTest {
         )
         assertNotNull(artistPage)
         assertEquals("VLOLAK5uy_allDeleteSongs", artistPage?.songsBrowseId)
+        assertEquals("ggMCCAI%3D", artistPage?.songsBrowseParams)
+        assertEquals("MPADUCA2FXEWJelEn11VtIVlpnJA", artistPage?.singlesBrowseId)
+        assertEquals("ggMHegUIAhoBAg%3D%3D", artistPage?.singlesBrowseParams)
+        assertEquals("wAEB", artistPage?.radioParams)
+        assertEquals("xEI6RXTj1Lc", artistPage?.radioVideoId)
+        assertEquals("Disco Weapon", artistPage?.topSongs?.singleOrNull()?.title)
         assertEquals("RDEMpzh2RtUJWCF1EvTbxYyw7g", artistPage?.radioPlaylistId)
         assertEquals("xEI6RXTj1Lc", artistPage?.topSongs?.singleOrNull()?.videoId)
         assertEquals("3:40", artistPage?.topSongs?.singleOrNull()?.durationText)
@@ -613,12 +674,16 @@ class ExternalDiscoveryApiTest {
         )
         assertNotNull(albumPage)
         assertEquals("In Rainbows", albumPage?.title)
+        assertEquals("Radiohead", albumPage?.artist)
+        assertEquals(1, albumPage?.tracks?.size)
+        assertEquals("4:15", albumPage?.tracks?.singleOrNull()?.durationText)
         assertEquals("2007", albumPage?.year)
         assertEquals("Nude", albumPage?.tracks?.singleOrNull()?.title)
 
         val trackMeta = ExternalDiscoveryApi.parseEngineTrackAlbumMeta(
             JSONObject()
                 .put("album", "Toxicity")
+                .put("albumBrowseId", "MPREb_toxicity")
                 .put("artist", "System of a Down")
                 .put("year", "2001")
                 .put("artUrl", "https://e-cdns-images.dzcdn.net/images/cover/tox/500x500.jpg")
@@ -628,10 +693,14 @@ class ExternalDiscoveryApiTest {
         )
         assertNotNull(trackMeta)
         assertEquals("Toxicity", trackMeta?.album)
+        assertEquals("MPREb_toxicity", trackMeta?.albumBrowseId)
+        assertEquals("System of a Down", trackMeta?.artist)
+        assertEquals("2001", trackMeta?.year)
+        assertEquals("https://e-cdns-images.dzcdn.net/images/cover/tox/500x500.jpg", trackMeta?.artUrl)
         assertEquals(6, trackMeta?.trackNumber)
         assertEquals("rg-123", trackMeta?.mbid)
         assertEquals("888", trackMeta?.dzAlbum)
-        assertTrue(ExternalDiscoveryApi.rememberAlbumArtUrl("System of a Down", "Toxicity", trackMeta!!.artUrl, notifySync = false) || ExternalDiscoveryApi.cachedAlbumArtUrl("System of a Down", "Toxicity") == trackMeta.artUrl)
+        ExternalDiscoveryApi.rememberAlbumArtUrl("System of a Down", "Toxicity", trackMeta!!.artUrl, notifySync = false)
         assertEquals(trackMeta.artUrl, ExternalDiscoveryApi.cachedAlbumArtUrl("System of a Down", "Toxicity"))
     }
 
@@ -754,7 +823,7 @@ class ExternalDiscoveryApiTest {
                                 .put("albums", JSONArray().put(JSONObject().put("browseId", "MPREb_inrainbows").put("title", "In Rainbows").put("artist", "Radiohead").put("year", "2007")))
                                 .toString()
                             path == "/v1/discover/music/artist" && query.contains("section=songs") -> 200 to JSONObject()
-                                .put("songs", JSONArray().put(JSONObject().put("videoId", "AbCdEf12345").put("title", "Nude").put("artist", "Radiohead").put("durationSecs", 255)))
+                                .put("songs", JSONArray().put(JSONObject().put("videoId", "AbCdEf12345").put("title", "Nude").put("durationSecs", 255)))
                                 .toString()
                             path == "/v1/discover/music/artist" && query.contains("section=releases") -> 200 to JSONObject()
                                 .put("releases", JSONArray().put(JSONObject().put("browseId", "MPREb_inrainbows").put("title", "In Rainbows").put("year", "2007")))
@@ -815,8 +884,17 @@ class ExternalDiscoveryApiTest {
             assertEquals("Nude", ExternalDiscoveryApi.discoverMusic("featured", query = "radiohead").songs.singleOrNull()?.title)
             assertEquals("UCradiohead", ExternalDiscoveryApi.searchYouTubeMusic("radiohead", skipLocalMeta = true).artists.singleOrNull()?.browseId)
             assertEquals("RDEM123", ExternalDiscoveryApi.loadYtmArtist("UCradiohead", "Radiohead")?.radioPlaylistId)
-            assertEquals("AbCdEf12345", ExternalDiscoveryApi.loadYtmArtistAllSongs("UCradiohead").singleOrNull()?.videoId)
-            assertEquals("MPREb_inrainbows", ExternalDiscoveryApi.loadYtmArtistAllReleases("UCradiohead").singleOrNull()?.browseId)
+            val song = ExternalDiscoveryApi.loadYtmArtistAllSongs(
+                "UCradiohead", artistName = "Radiohead", artistBrowseId = "UCradiohead",
+            ).single()
+            assertEquals("AbCdEf12345", song.videoId)
+            assertEquals("Nude", song.title)
+            assertEquals("Radiohead", song.artist)
+            assertEquals("UCradiohead", song.artistBrowseId)
+            val release = ExternalDiscoveryApi.loadYtmArtistAllReleases("UCradiohead").single()
+            assertEquals("MPREb_inrainbows", release.browseId)
+            assertEquals("In Rainbows", release.title)
+            assertEquals("2007", release.year)
             assertEquals("In Rainbows", ExternalDiscoveryApi.loadYtmAlbum("MPREb_inrainbows")?.title)
             assertEquals("ZyXwVu98765", ExternalDiscoveryApi.fetchRadioNext("AbCdEf12345", "Radiohead", "Nude").singleOrNull()?.videoId)
             assertEquals("ZyXwVu98765", ExternalDiscoveryApi.fetchPlaylistRadio("RDEM123").singleOrNull()?.videoId)

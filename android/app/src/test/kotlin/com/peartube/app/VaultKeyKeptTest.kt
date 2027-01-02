@@ -543,7 +543,7 @@ class VaultKeyKeptTest {
     }
 
     private fun shutDown(model: AppModel) {
-        if (models.remove(model)) shutDownTestModel(model, assertCompleted = true, awaitLifecycle = false)
+        if (models.remove(model)) shutDownTestModel(model)
     }
 
     private fun field(owner: Any, name: String): Any = testField(owner, name)

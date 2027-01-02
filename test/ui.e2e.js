@@ -24,13 +24,7 @@ import {
   waitForPageTarget
 } from './helpers/cdp.mjs'
 import { closeHttpServer, freePort, sendJson, sleep } from './helpers/common.mjs'
-import {
-  PNG_1X1 as PNG,
-  bytesFor,
-  flacAlbum,
-  pressKey,
-  setViewport
-} from './helpers/ui-e2e.mjs'
+import { PNG_1X1 as PNG, bytesFor, flacAlbum, pressKey, setViewport } from './helpers/ui-e2e.mjs'
 
 const root = new URL('..', import.meta.url).pathname
 const outDir = join(root, 'desktop/target/e2e')

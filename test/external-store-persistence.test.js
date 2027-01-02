@@ -105,7 +105,9 @@ test('legacy migration ignores 0-byte destination and valid-but-empty earlier ca
   createExternalStore(emptyLegacy).update({ ranking: { maxResolution: '1080p' } })
   createExternalStore(populatedLegacy).update({
     debrid: [torbox('tb-usb-secret-111')],
-    indexers: [indexer('ix-usb-secret-222', { name: 'Prowlarr', url: 'https://prowlarr.example/api' })]
+    indexers: [
+      indexer('ix-usb-secret-222', { name: 'Prowlarr', url: 'https://prowlarr.example/api' })
+    ]
   })
 
   const store = createExternalStore(stableDir, {
@@ -179,11 +181,11 @@ test('failed destination write during legacy recovery surfaces error and keeps l
 })
 
 test('switching peer storage dir preserves TorBox and indexer keys in stable configStorage', async (t) => {
-  const { cast: stableDir, 'peer-a': peerA, 'peer-b': peerB } = makeDirs(t, 'peartube-ext-switch-', [
-    'cast',
-    'peer-a',
-    'peer-b'
-  ])
+  const {
+    cast: stableDir,
+    'peer-a': peerA,
+    'peer-b': peerB
+  } = makeDirs(t, 'peartube-ext-switch-', ['cast', 'peer-a', 'peer-b'])
 
   const extA = makeStreaming(peerA, stableDir, { legacyConfigStorageDirs: [peerA] })
   await extA.updateConfig({

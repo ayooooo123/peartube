@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import test from 'node:test'
 import b4a from 'b4a'
 import { createDiscover } from '../src/discover.js'
+import { isAllowedImageUrl } from '../src/discover-art-urls.js'
 import {
-  isAllowedImageUrl,
   isSpellingCorrection,
   normalizeMbUuid,
   primaryArtist,
@@ -84,7 +84,10 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
       })
     }
     if (url.includes('api.deezer.com/album/999')) {
-      return jsonReply({ id: 999, cover_big: 'https://e-cdns-images.dzcdn.net/images/cover/abc/500x500.jpg' })
+      return jsonReply({
+        id: 999,
+        cover_big: 'https://e-cdns-images.dzcdn.net/images/cover/abc/500x500.jpg'
+      })
     }
     if (url.includes('api.deezer.com/search/track')) {
       return jsonReply({
@@ -94,7 +97,11 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
             title: 'Everything In Its Right Place',
             duration: 251,
             artist: { name: 'Radiohead' },
-            album: { id: 888, title: 'Kid A', cover_big: 'https://e-cdns-images.dzcdn.net/images/cover/kida/500x500.jpg' }
+            album: {
+              id: 888,
+              title: 'Kid A',
+              cover_big: 'https://e-cdns-images.dzcdn.net/images/cover/kida/500x500.jpg'
+            }
           }
         ]
       })
@@ -129,7 +136,9 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
                             channelId: 'UC1234567890123456789012',
                             title: { simpleText: 'Veritasium' },
                             subscriberCountText: { simpleText: '16M subscribers' },
-                            navigationEndpoint: { browseEndpoint: { canonicalBaseUrl: '/@veritasium' } },
+                            navigationEndpoint: {
+                              browseEndpoint: { canonicalBaseUrl: '/@veritasium' }
+                            },
                             thumbnail: { thumbnails: [{ url: 'https://yt3.ggpht.com/avatar.jpg' }] }
                           }
                         },
@@ -139,7 +148,11 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
                             title: { simpleText: 'Radiohead - Weird Fishes Official Audio' },
                             lengthText: { simpleText: '5:18' },
                             ownerText: { runs: [{ text: 'Radiohead' }] },
-                            thumbnail: { thumbnails: [{ url: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg' }] }
+                            thumbnail: {
+                              thumbnails: [
+                                { url: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg' }
+                              ]
+                            }
                           }
                         }
                       ]
@@ -161,24 +174,48 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
           musicResponsiveListItemRenderer: {
             navigationEndpoint: { browseEndpoint: { browseId: 'UCartist1234567890123456' } },
             flexColumns: [
-              { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'Radiohead' }] } } },
-              { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: '4.1M subscribers' }] } } }
+              {
+                musicResponsiveListItemFlexColumnRenderer: {
+                  text: { runs: [{ text: 'Radiohead' }] }
+                }
+              },
+              {
+                musicResponsiveListItemFlexColumnRenderer: {
+                  text: { runs: [{ text: '4.1M subscribers' }] }
+                }
+              }
             ],
-            thumbnail: { musicThumbnailRenderer: { thumbnail: { thumbnails: [{ url: 'https://lh3.googleusercontent.com/a=w60-h60' }] } } }
+            thumbnail: {
+              musicThumbnailRenderer: {
+                thumbnail: { thumbnails: [{ url: 'https://lh3.googleusercontent.com/a=w60-h60' }] }
+              }
+            }
           },
           extra: [
             {
               musicResponsiveListItemRenderer: {
                 playlistItemData: { videoId: 'AbCdEf12345' },
                 flexColumns: [
-                  { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'Nude' }] } } },
+                  {
+                    musicResponsiveListItemFlexColumnRenderer: {
+                      text: { runs: [{ text: 'Nude' }] }
+                    }
+                  },
                   {
                     musicResponsiveListItemFlexColumnRenderer: {
                       text: {
                         runs: [
-                          { text: 'Radiohead', navigationEndpoint: { browseEndpoint: { browseId: 'UCartist1234567890123456' } } },
+                          {
+                            text: 'Radiohead',
+                            navigationEndpoint: {
+                              browseEndpoint: { browseId: 'UCartist1234567890123456' }
+                            }
+                          },
                           { text: ' • ' },
-                          { text: 'In Rainbows', navigationEndpoint: { browseEndpoint: { browseId: 'MPREb_inrainbows' } } },
+                          {
+                            text: 'In Rainbows',
+                            navigationEndpoint: { browseEndpoint: { browseId: 'MPREb_inrainbows' } }
+                          },
                           { text: ' • ' },
                           { text: '4:15' }
                         ]
@@ -186,17 +223,37 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
                     }
                   }
                 ],
-                thumbnail: { musicThumbnailRenderer: { thumbnail: { thumbnails: [{ url: 'https://lh3.googleusercontent.com/s=w60-h60' }] } } }
+                thumbnail: {
+                  musicThumbnailRenderer: {
+                    thumbnail: {
+                      thumbnails: [{ url: 'https://lh3.googleusercontent.com/s=w60-h60' }]
+                    }
+                  }
+                }
               }
             },
             {
               musicResponsiveListItemRenderer: {
                 navigationEndpoint: { browseEndpoint: { browseId: 'MPREb_inrainbows' } },
                 flexColumns: [
-                  { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'In Rainbows' }] } } },
-                  { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'Album • Radiohead • 2007' }] } } }
+                  {
+                    musicResponsiveListItemFlexColumnRenderer: {
+                      text: { runs: [{ text: 'In Rainbows' }] }
+                    }
+                  },
+                  {
+                    musicResponsiveListItemFlexColumnRenderer: {
+                      text: { runs: [{ text: 'Album • Radiohead • 2007' }] }
+                    }
+                  }
                 ],
-                thumbnail: { musicThumbnailRenderer: { thumbnail: { thumbnails: [{ url: 'https://lh3.googleusercontent.com/al=w60-h60' }] } } }
+                thumbnail: {
+                  musicThumbnailRenderer: {
+                    thumbnail: {
+                      thumbnails: [{ url: 'https://lh3.googleusercontent.com/al=w60-h60' }]
+                    }
+                  }
+                }
               }
             }
           ]
@@ -211,10 +268,21 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
             musicDetailHeaderRenderer: {
               title: { runs: [{ text: 'In Rainbows' }] },
               straplineTextOne: {
-                runs: [{ text: 'Radiohead', navigationEndpoint: { browseEndpoint: { browseId: 'UCartist1234567890123456' } } }]
+                runs: [
+                  {
+                    text: 'Radiohead',
+                    navigationEndpoint: { browseEndpoint: { browseId: 'UCartist1234567890123456' } }
+                  }
+                ]
               },
               subtitle: { runs: [{ text: 'Album • 2007' }] },
-              thumbnail: { musicThumbnailRenderer: { thumbnail: { thumbnails: [{ url: 'https://lh3.googleusercontent.com/al=w60-h60' }] } } }
+              thumbnail: {
+                musicThumbnailRenderer: {
+                  thumbnail: {
+                    thumbnails: [{ url: 'https://lh3.googleusercontent.com/al=w60-h60' }]
+                  }
+                }
+              }
             }
           },
           tracks: [
@@ -222,8 +290,16 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
               musicResponsiveListItemRenderer: {
                 playlistItemData: { videoId: 'AbCdEf12345' },
                 flexColumns: [
-                  { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'Nude' }] } } },
-                  { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: '4:15' }] } } }
+                  {
+                    musicResponsiveListItemFlexColumnRenderer: {
+                      text: { runs: [{ text: 'Nude' }] }
+                    }
+                  },
+                  {
+                    musicResponsiveListItemFlexColumnRenderer: {
+                      text: { runs: [{ text: '4:15' }] }
+                    }
+                  }
                 ]
               }
             }
@@ -236,8 +312,18 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
             title: { runs: [{ text: 'Radiohead' }] },
             description: { runs: [{ text: 'English rock band' }] },
             monthlyListenerCount: { runs: [{ text: '28M monthly listeners' }] },
-            startRadioButton: { buttonRenderer: { navigationEndpoint: { watchEndpoint: { playlistId: 'RDEM123', videoId: 'AbCdEf12345' } } } },
-            thumbnail: { musicThumbnailRenderer: { thumbnail: { thumbnails: [{ url: 'https://lh3.googleusercontent.com/a=w60-h60' }] } } }
+            startRadioButton: {
+              buttonRenderer: {
+                navigationEndpoint: {
+                  watchEndpoint: { playlistId: 'RDEM123', videoId: 'AbCdEf12345' }
+                }
+              }
+            },
+            thumbnail: {
+              musicThumbnailRenderer: {
+                thumbnail: { thumbnails: [{ url: 'https://lh3.googleusercontent.com/a=w60-h60' }] }
+              }
+            }
           }
         },
         songs: [
@@ -245,8 +331,14 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
             musicResponsiveListItemRenderer: {
               playlistItemData: { videoId: 'AbCdEf12345' },
               flexColumns: [
-                { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'Nude' }] } } },
-                { musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'Radiohead • 4:15' }] } } }
+                {
+                  musicResponsiveListItemFlexColumnRenderer: { text: { runs: [{ text: 'Nude' }] } }
+                },
+                {
+                  musicResponsiveListItemFlexColumnRenderer: {
+                    text: { runs: [{ text: 'Radiohead • 4:15' }] }
+                  }
+                }
               ]
             }
           }
@@ -264,9 +356,15 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
               shortBylineText: { runs: [{ text: 'Radiohead' }] },
               longBylineText: {
                 runs: [
-                  { text: 'Radiohead', navigationEndpoint: { browseEndpoint: { browseId: 'UCartist1234567890123456' } } },
+                  {
+                    text: 'Radiohead',
+                    navigationEndpoint: { browseEndpoint: { browseId: 'UCartist1234567890123456' } }
+                  },
                   { text: ' • ' },
-                  { text: 'In Rainbows', navigationEndpoint: { browseEndpoint: { browseId: 'MPREb_inrainbows' } } }
+                  {
+                    text: 'In Rainbows',
+                    navigationEndpoint: { browseEndpoint: { browseId: 'MPREb_inrainbows' } }
+                  }
                 ]
               },
               thumbnail: { thumbnails: [{ url: 'https://lh3.googleusercontent.com/r=w60-h60' }] }
@@ -288,7 +386,15 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
         : null,
     searchIndex: async (kind, q) =>
       kind === 'album' && q.toLowerCase().includes('p2p')
-        ? [{ id: 'mb:p2p1', title: 'P2P Only Album', subtitle: 'Mesh Artist', year: 2025, posterHash: p2pHash }]
+        ? [
+            {
+              id: 'mb:p2p1',
+              title: 'P2P Only Album',
+              subtitle: 'Mesh Artist',
+              year: 2025,
+              posterHash: p2pHash
+            }
+          ]
         : [],
     getList: async () => null
   }
@@ -310,7 +416,11 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
   assert.equal(p2pArt.source, 'p2p')
   assert.equal(p2pArt.artUrl, `/v1/art/${p2pHash}`)
 
-  const httpArt = await reqJson(port, 'GET', '/v1/discover/album-art?artist=Radiohead&album=In%20Rainbows&year=2007')
+  const httpArt = await reqJson(
+    port,
+    'GET',
+    '/v1/discover/album-art?artist=Radiohead&album=In%20Rainbows&year=2007'
+  )
   assert.equal(httpArt.status, 200)
   assert.equal(httpArt.data.artUrl, 'https://is1-ssl.mzstatic.com/image/thumb/600x600bb.jpg')
 
@@ -319,7 +429,10 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
   assert.equal(dzArt.data.artUrl, 'https://e-cdns-images.dzcdn.net/images/cover/abc/500x500.jpg')
 
   // 2. Music discover (YTM search + mood iTunes)
-  const ytmSearch = await reqJson(port, 'POST', '/v1/discover/music', { query: 'Radiohead', skipLocalMeta: true })
+  const ytmSearch = await reqJson(port, 'POST', '/v1/discover/music', {
+    query: 'Radiohead',
+    skipLocalMeta: true
+  })
   assert.equal(ytmSearch.status, 200)
   assert.equal(ytmSearch.data.source, 'ytm')
   assert.equal(ytmSearch.data.songs[0].videoId, 'AbCdEf12345')
@@ -343,11 +456,17 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
   // 5. Actor headshot (valid Wikimedia allowed, untrusted host rejected)
   const headshotOk = await reqJson(port, 'GET', '/v1/discover/actor-headshot?name=Keanu%20Reeves')
   assert.equal(headshotOk.data.url, 'https://upload.wikimedia.org/wikipedia/commons/keanu.jpg')
-  const headshotBad = await commands.dispatchControl('discover.actorHeadshot', { name: 'Untrusted Host' })
+  const headshotBad = await commands.dispatchControl('discover.actorHeadshot', {
+    name: 'Untrusted Host'
+  })
   assert.equal(headshotBad.url, null)
 
   // 6. YTM Artist, Album, Radio, Track-Meta
-  const artistPage = await reqJson(port, 'GET', '/v1/discover/music/artist?browseId=UCartist1234567890123456')
+  const artistPage = await reqJson(
+    port,
+    'GET',
+    '/v1/discover/music/artist?browseId=UCartist1234567890123456'
+  )
   assert.equal(artistPage.status, 200)
   assert.equal(artistPage.data.name, 'Radiohead')
   assert.equal(artistPage.data.radioPlaylistId, 'RDEM123')
@@ -358,7 +477,10 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
   assert.equal(albumPage.data.title, 'In Rainbows')
   assert.equal(albumPage.data.tracks[0].videoId, 'AbCdEf12345')
 
-  const radio = await reqJson(port, 'POST', '/v1/discover/music/radio', { seedVideoId: 'AbCdEf12345', limit: 5 })
+  const radio = await reqJson(port, 'POST', '/v1/discover/music/radio', {
+    seedVideoId: 'AbCdEf12345',
+    limit: 5
+  })
   assert.equal(radio.status, 200)
   assert.equal(radio.data.tracks[0].videoId, 'ZyXwVu98765')
   assert.equal(radio.data.tracks[0].album, 'In Rainbows')
@@ -375,7 +497,10 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
   // 7. Privacy fail-closed across ALL new routes (zero clearnet calls)
   p2pOnly = true
   const beforeBlocked = outbound.length
-  const bArt = await commands.dispatchControl('discover.albumArt', { artist: 'Radiohead', album: 'OK Computer' })
+  const bArt = await commands.dispatchControl('discover.albumArt', {
+    artist: 'Radiohead',
+    album: 'OK Computer'
+  })
   assert.equal(bArt.source, 'p2p-only')
   assert.deepEqual(bArt.coverUrls, [])
   const bMusic = await commands.dispatchControl('discover.music', { mood: 'rock' })
@@ -387,10 +512,16 @@ test('HTTP and HRPC Priority 1 discovery/art/music/YTM/audio endpoints enforce P
   assert.equal(bSpell.corrected, null)
   const bHead = await commands.dispatchControl('discover.actorHeadshot', { name: 'Keanu Reeves' })
   assert.equal(bHead.url, null)
-  const bRadio = await commands.dispatchControl('discover.music.radio', { seedVideoId: 'AbCdEf12345' })
+  const bRadio = await commands.dispatchControl('discover.music.radio', {
+    seedVideoId: 'AbCdEf12345'
+  })
   assert.deepEqual(bRadio.tracks, [])
   const bAudio = await commands.dispatchControl('discover.audio', { videoId: 'AbCdEf12345' })
   assert.equal(bAudio.source, 'p2p-only')
   assert.equal(bAudio.streamUrl, '')
-  assert.equal(outbound.length, beforeBlocked, 'zero outbound clearnet calls when p2pOnly is enabled')
+  assert.equal(
+    outbound.length,
+    beforeBlocked,
+    'zero outbound clearnet calls when p2pOnly is enabled'
+  )
 })

@@ -84,7 +84,13 @@ export function rollbackAsk(run, fromTopic, bucket) {
   if (run.nonTopicAsked > 0) run.nonTopicAsked--
 }
 
-export function claimAsk(run, conn, hex, fromTopic, { isRefused, topicBudget, perBucket, askConnected }) {
+export function claimAsk(
+  run,
+  conn,
+  hex,
+  fromTopic,
+  { isRefused, topicBudget, perBucket, askConnected }
+) {
   if (!hex || conn.destroyed || run.asked.has(hex) || isRefused(conn)) return null
   let bucket = ''
   if (fromTopic) {
@@ -272,7 +278,9 @@ export function createTopicQueryEngine({
       joinLanTopic?.(`${lanTag}:serve`, topic)
       return
     }
-    announce?.destroy().catch((err) => logger.debug(`${lanTag} announce destroy failed:`, err?.message || err))
+    announce
+      ?.destroy()
+      .catch((err) => logger.debug(`${lanTag} announce destroy failed:`, err?.message || err))
     announce = null
     leaveLanTopic?.(`${lanTag}:serve`)
   }
@@ -396,7 +404,9 @@ export function createTopicQueryEngine({
     idleTimer = null
     const prev = onEndSearch?.()
     lastRefresh = 0
-    session?.destroy().catch((err) => logger.debug(`${lanTag} session destroy failed:`, err?.message || err))
+    session
+      ?.destroy()
+      .catch((err) => logger.debug(`${lanTag} session destroy failed:`, err?.message || err))
     session = null
     leaveLanTopic?.(`${lanTag}:ask`)
     for (const [conn, peerInfo] of topicConns) {

@@ -87,7 +87,9 @@ function stubFailingDht(net) {
   }
   return {
     getQueries: () => queries,
-    restore: () => { dht.lookup = orig }
+    restore: () => {
+      dht.lookup = orig
+    }
   }
 }
 
@@ -292,7 +294,10 @@ test('a topic added to a peer that is already connected counts for the round, al
 })
 
 test('a peer that joins a round briefly keeps the blob discovering until a later round runs without it', async (t) => {
-  const { net, seeders: [seeder, brief] } = await setupDiscoveryNet(t, 2)
+  const {
+    net,
+    seeders: [seeder, brief]
+  } = await setupDiscoveryNet(t, 2)
 
   const hex = keyHex()
   const topic = hypercoreCrypto.discoveryKey(b4a.from(hex, 'hex'))

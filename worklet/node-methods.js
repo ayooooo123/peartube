@@ -114,9 +114,21 @@ export function createNodeMethods({
       (await current()).identity({ revealMnemonic }),
     ensureVault: () => withUpdate((n) => n.ensureVault()),
     vaultStatus: async () => (await current()).vaultStatus(),
-    vaultSetup: (params) => vaultMutate((n) => n.setupVault(params), (_n, r) => r.status),
-    vaultUnlock: (params) => vaultMutate((n) => n.unlockVault(params), (_n, r) => r.status),
-    vaultLock: () => vaultMutate((n) => n.lockVault(), (_n, st) => st),
+    vaultSetup: (params) =>
+      vaultMutate(
+        (n) => n.setupVault(params),
+        (_n, r) => r.status
+      ),
+    vaultUnlock: (params) =>
+      vaultMutate(
+        (n) => n.unlockVault(params),
+        (_n, r) => r.status
+      ),
+    vaultLock: () =>
+      vaultMutate(
+        (n) => n.lockVault(),
+        (_n, st) => st
+      ),
     vaultAddSlot: (params) => vaultMutate((n) => n.addVaultSlot(params)),
     vaultRemoveSlot: ({ id, force = false } = {}) =>
       vaultMutate((n) => n.removeVaultSlot(id, { force })),
@@ -159,7 +171,9 @@ export function createNodeMethods({
       return res
     },
     reclaimLegacyStorage: async ({ legacyDirs = [] } = {}) => {
-      const res = await (await current()).reclaimLegacyStorage({
+      const res = await (
+        await current()
+      ).reclaimLegacyStorage({
         legacyDirs,
         importDiscoverFollows: (dir) => getPeerApi()?.state?.discover?.importLegacyFollows(dir)
       })
@@ -194,9 +208,7 @@ export function createNodeMethods({
     setCacheMax: ({ maxBytes = 0 } = {}) =>
       withUpdate((n) => {
         const cacheMaxBytes = n.setCacheMaxBytes(maxBytes)
-        getPeerApi()
-          ?.external?.applyNodeState?.()
-          .catch(logQuiet('worklet applyNodeState failed:'))
+        getPeerApi()?.external?.applyNodeState?.().catch(logQuiet('worklet applyNodeState failed:'))
         return { cacheMaxBytes }
       }),
     castStatus: async () => (await ensureCast()).status(),

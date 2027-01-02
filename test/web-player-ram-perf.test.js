@@ -25,8 +25,7 @@ const createWorkerSandbox = ({
   fetchImpl,
   extraGlobals = {},
   perfNow = () => performance.now()
-} = {}) =>
-  makeSandbox({ fetchImpl, perfNow, ctxExtras: extraGlobals, recordTransfer: true })
+} = {}) => makeSandbox({ fetchImpl, perfNow, ctxExtras: extraGlobals, recordTransfer: true })
 
 function makeMockWasm({ tier = 'lite', maxCacheBlocks = 24, memBytes = 16 * 1024 * 1024 } = {}) {
   const mem = new WebAssembly.Memory({ initial: Math.ceil(memBytes / 65536) })

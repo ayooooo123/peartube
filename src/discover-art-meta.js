@@ -6,18 +6,7 @@ import { resolveYoutubeChannelIdInnerTube, searchYoutubeInnerTube } from './disc
 import { BROWSER_UA } from './external/http-client.js'
 import { logger } from '#logger'
 
-const ALLOWED_IMAGE_HOSTS = [
-  'mzstatic.com',
-  'dzcdn.net',
-  'deezer.com',
-  'coverartarchive.org',
-  'archive.org',
-  'googleusercontent.com',
-  'ytimg.com',
-  'ggpht.com',
-  'upload.wikimedia.org',
-  'metahub.space'
-]
+import { normalizeHttpsUrl, isAllowedImageUrl, upsizeItunesArt } from './discover-art-urls.js'
 const HEX32_RE = /^[0-9a-f]{32}$/i
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const COMP_RE =
@@ -26,25 +15,6 @@ const EDITION_RE =
   /\s*[[(](?:[^)\]]*\b(?:deluxe|expanded|remaster(?:ed)?|anniversary|special|bonus|edition|version|explicit|clean|single|ep|mono|stereo|live|super deluxe|collector'?s?)\b[^)\]]*)[\])]\s*$/i
 const HANDLE_RE = /^@?[A-Za-z0-9._-]{2,40}$/
 const WIKI_UA = 'ActorMetadata/1.0 (https://github.com/ayooooo123)'
-
-export function normalizeHttpsUrl(raw) {
-  let s = String(raw || '').trim()
-  if (!s) return ''
-  if (s.startsWith('//')) s = `https:${s}`
-  else if (s.startsWith('http://')) s = `https://${s.slice(7)}`
-  return /^https:\/\//i.test(s) ? s : ''
-}
-
-export function isAllowedImageUrl(rawUrl, allowHosts = ALLOWED_IMAGE_HOSTS) {
-  try {
-    const u = new URL(rawUrl)
-    if (u.protocol !== 'https:' && u.protocol !== 'http:') return false
-    const h = u.hostname.toLowerCase()
-    return allowHosts.some((suf) => h === suf || h.endsWith(`.${suf}`))
-  } catch {
-    return false
-  }
-}
 
 export function primaryArtist(raw) {
   const s = String(raw || '').trim()
@@ -77,11 +47,6 @@ export const foldArtText = (raw) =>
     .replace(/\s+/g, ' ')
     .trim()
 
-export const upsizeItunesArt = (raw) =>
-  normalizeHttpsUrl(raw)
-    .replace('/100x100bb', '/600x600bb')
-    .replace('/60x60bb', '/600x600bb')
-
 export function normalizeMbUuid(raw) {
   const clean = String(raw || '')
     .trim()
@@ -110,7 +75,13 @@ function parseYear(raw) {
   return m ? Number(m[1]) : null
 }
 
-function scoreAlbumMatch(candArtist, candAlbum, targetArtist, targetAlbum, { targetYear, candYear } = {}) {
+function scoreAlbumMatch(
+  candArtist,
+  candAlbum,
+  targetArtist,
+  targetAlbum,
+  { targetYear, candYear } = {}
+) {
   const ca = foldArtText(candArtist)
   const cb = foldArtText(candAlbum)
   const ta = foldArtText(targetArtist)
@@ -179,8 +150,7 @@ function levenshtein(a, b) {
     prev[0] = i
     for (let j = 1; j <= b.length; j++) {
       const tmp = prev[j]
-      prev[j] =
-        a[i - 1] === b[j - 1] ? diag : 1 + Math.min(prev[j], prev[j - 1], diag)
+      prev[j] = a[i - 1] === b[j - 1] ? diag : 1 + Math.min(prev[j], prev[j - 1], diag)
       diag = tmp
     }
   }
@@ -248,7 +218,9 @@ export function createDiscoverArtMeta({
 
     if (meta) {
       if (mbPair && meta.getCard) {
-        const card = await meta.getCard(`mb:${mbPair.hex32}`).catch(logErr('album-art getCard', null))
+        const card = await meta
+          .getCard(`mb:${mbPair.hex32}`)
+          .catch(logErr('album-art getCard', null))
         if (card?.thumbHash?.byteLength) thumbHash = card.thumbHash.toString('base64')
         if (card?.posterHash) coverUrls.push(`/v1/art/${card.posterHash}`)
       }
@@ -297,10 +269,22 @@ export function createDiscoverArtMeta({
       const itB = itunesBase.replace(/\/+$/, '')
       const dzB = deezerBase.replace(/\/+$/, '')
       const probes = [
-        [`${itB}/search?term=${enc}&media=music&entity=album&limit=8`, (d) => pickBestItunesArt(d, cleanArtist, cleanAlbum, { isAlbum: true, targetYear })],
-        [`${itB}/search?term=${enc}&media=music&entity=song&limit=6`, (d) => pickBestItunesArt(d, cleanArtist, cleanAlbum, { isAlbum: false, targetYear })],
-        [`${dzB}/search/album?q=${enc}&limit=6`, (d) => pickBestDeezerArt(d, cleanArtist, cleanAlbum, { isAlbum: true })],
-        [`${dzB}/search/track?q=${enc}&limit=6`, (d) => pickBestDeezerArt(d, cleanArtist, cleanAlbum, { isAlbum: false })]
+        [
+          `${itB}/search?term=${enc}&media=music&entity=album&limit=8`,
+          (d) => pickBestItunesArt(d, cleanArtist, cleanAlbum, { isAlbum: true, targetYear })
+        ],
+        [
+          `${itB}/search?term=${enc}&media=music&entity=song&limit=6`,
+          (d) => pickBestItunesArt(d, cleanArtist, cleanAlbum, { isAlbum: false, targetYear })
+        ],
+        [
+          `${dzB}/search/album?q=${enc}&limit=6`,
+          (d) => pickBestDeezerArt(d, cleanArtist, cleanAlbum, { isAlbum: true })
+        ],
+        [
+          `${dzB}/search/track?q=${enc}&limit=6`,
+          (d) => pickBestDeezerArt(d, cleanArtist, cleanAlbum, { isAlbum: false })
+        ]
       ]
       for (const [url, pick] of probes) {
         const art = pick(await fetchJson(url))
@@ -331,7 +315,12 @@ export function createDiscoverArtMeta({
       }
     }
 
-    const value = { coverUrls, artUrl: coverUrls[0] || null, thumbHash, source: coverUrls.length ? 'clearnet' : 'none' }
+    const value = {
+      coverUrls,
+      artUrl: coverUrls[0] || null,
+      thumbHash,
+      source: coverUrls.length ? 'clearnet' : 'none'
+    }
     if (artCache.size > 256) artCache.clear()
     artCache.set(cacheKey, { at: now(), value })
     return value
@@ -339,7 +328,13 @@ export function createDiscoverArtMeta({
 
   async function fetchSpellingCorrection(rawQuery, { clearnetBlocked = false } = {}) {
     const query = String(rawQuery || '').trim()
-    if (clearnetBlocked || query.length < 4 || query.length > 80 || query.startsWith('@') || query.includes('://')) {
+    if (
+      clearnetBlocked ||
+      query.length < 4 ||
+      query.length > 80 ||
+      query.startsWith('@') ||
+      query.includes('://')
+    ) {
       return { query, corrected: null, suggestions: [] }
     }
     const data = await fetchJson(
@@ -347,8 +342,11 @@ export function createDiscoverArtMeta({
       {},
       2500
     )
-    const suggestions = Array.isArray(data?.[1]) ? data[1].map((s) => String(s || '').trim()).filter(Boolean) : []
-    const corrected = suggestions.slice(0, 4).find((cand) => isSpellingCorrection(query, cand)) || null
+    const suggestions = Array.isArray(data?.[1])
+      ? data[1].map((s) => String(s || '').trim()).filter(Boolean)
+      : []
+    const corrected =
+      suggestions.slice(0, 4).find((cand) => isSpellingCorrection(query, cand)) || null
     return { query, corrected, suggestions: suggestions.slice(0, 8) }
   }
 
@@ -486,7 +484,9 @@ export function createDiscoverArtMeta({
         albumBrowseId: albumBrowseId || '',
         artist: String(row.artist?.name || cleanArtist).trim(),
         year: '',
-        artUrl: normalizeHttpsUrl(row.album.cover_big || row.album.cover_xl || row.album.cover_medium),
+        artUrl: normalizeHttpsUrl(
+          row.album.cover_big || row.album.cover_xl || row.album.cover_medium
+        ),
         trackNumber: null,
         mbid: '',
         dzAlbum: row.album.id ? String(row.album.id) : ''
@@ -499,7 +499,11 @@ export function createDiscoverArtMeta({
     for (const row of Array.isArray(it?.results) ? it.results : []) {
       const rt = foldArtText(row?.trackName)
       const ra = foldArtText(row?.artistName)
-      if ((rt === tt || rt.includes(tt)) && (!ta || ra.includes(ta) || ta.includes(ra)) && row?.collectionName) {
+      if (
+        (rt === tt || rt.includes(tt)) &&
+        (!ta || ra.includes(ta) || ta.includes(ra)) &&
+        row?.collectionName
+      ) {
         return {
           album: String(row.collectionName).trim(),
           albumBrowseId: albumBrowseId || '',

@@ -106,8 +106,7 @@ export function createSoundcloudPlugin({
       if (!artist || !album) throw httpError('artist and album are required', 400)
       raw = Array.isArray(payload.tracks) ? payload.tracks : []
     }
-    if (raw.length > MAX_TRACKS)
-      throw httpError(`An album takes at most ${MAX_TRACKS} tracks`, 400)
+    if (raw.length > MAX_TRACKS) throw httpError(`An album takes at most ${MAX_TRACKS} tracks`, 400)
     const year = parseAlbumYear(payload.year)
     const tracks = []
     const numbers = new Set()

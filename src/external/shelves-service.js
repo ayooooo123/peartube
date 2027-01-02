@@ -232,7 +232,9 @@ export function createShelvesService({
     includeRecommendations = false,
     specsOnly = false
   } = {}) {
-    const cleanSurface = String(surface || 'home').trim().toLowerCase()
+    const cleanSurface = String(surface || 'home')
+      .trim()
+      .toLowerCase()
     const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0))
     const safeLimit = Math.max(1, Math.min(20, Math.trunc(Number(limit) || 5)))
     const safeSkip = Math.max(0, Math.trunc(Number(skip) || 0))

@@ -250,7 +250,10 @@ export function createCatalogService({
   }
 
   async function annotate(items) {
-    const idx = await libraryFor(getNode?.(), items.map((item) => item.imdbId))
+    const idx = await libraryFor(
+      getNode?.(),
+      items.map((item) => item.imdbId)
+    )
     return items.map((item) => {
       const hit = idx.get(item.imdbId)
       return {

@@ -71,9 +71,9 @@ export function createThumbFetcher({
       const pending = (fetchOpts ? fetchBytes(url, fetchOpts) : fetchBytes(url)).then(
         (res) => {
           const ct = String(res.headers['content-type'] || '')
-          if (res.status === 200 && res.body.byteLength && contentTypeRe.test(ct))
-            return { type: splitContentType ? ct.split(';')[0] : res.headers['content-type'], bytes: res.body }
-          return null
+          if (res.status !== 200 || !res.body.byteLength || !contentTypeRe.test(ct)) return null
+          const type = splitContentType ? ct.split(';')[0] : res.headers['content-type']
+          return { type, bytes: res.body }
         },
         () => {
           if (thumbs.get(key) === pending) thumbs.delete(key)

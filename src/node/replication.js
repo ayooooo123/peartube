@@ -145,10 +145,12 @@ export function createReplication(ctx) {
     if (core.opened && core.discoveryKey) {
       trackReadyCore(core, scopeId)
     } else {
-      core.ready().then(
-        () => trackReadyCore(core, scopeId),
-        logQuiet('replication registerCore ready failed:')
-      )
+      core
+        .ready()
+        .then(
+          () => trackReadyCore(core, scopeId),
+          logQuiet('replication registerCore ready failed:')
+        )
     }
     return core
   }

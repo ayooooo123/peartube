@@ -41,11 +41,14 @@ function maskSecret(secret) {
   return s.length <= 6 ? '••••••' : `${s.slice(0, 3)}••••${s.slice(-3)}`
 }
 
-function preserveSecret(rawVal, prevVal, { clear = false, keep = true, trim = true, max = 512 } = {}) {
+function preserveSecret(
+  rawVal,
+  prevVal,
+  { clear = false, keep = true, trim = true, max = 512 } = {}
+) {
   let raw = typeof rawVal === 'string' ? rawVal : ''
   if (trim) raw = raw.trim()
-  const out =
-    raw === KEEP_SECRET || (!raw && keep && prevVal && !clear) ? prevVal || '' : raw
+  const out = raw === KEEP_SECRET || (!raw && keep && prevVal && !clear) ? prevVal || '' : raw
   return out.slice(0, max)
 }
 
@@ -55,7 +58,10 @@ function defaultTorrentCacheMaxMb() {
 }
 
 function parseNonNegNumber(val, field) {
-  if ((typeof val !== 'number' && typeof val !== 'string') || (typeof val === 'string' && !val.trim()))
+  if (
+    (typeof val !== 'number' && typeof val !== 'string') ||
+    (typeof val === 'string' && !val.trim())
+  )
     throw bad(`${field} must be a non-negative number`)
   const n = Number(val)
   if (!Number.isFinite(n) || n < 0) throw bad(`${field} must be a non-negative number`)
@@ -98,7 +104,9 @@ function normalizeProviderList(list, prevList, { kind, validTypes, mapEntry }) {
   return list.map((raw, idx) => {
     const type = cleanStr(raw?.type, 32).toLowerCase()
     if (!validTypes.has(type))
-      throw bad(`Unsupported ${kind === 'debrid' ? 'debrid provider' : 'indexer type'}: ${type || 'empty'}`)
+      throw bad(
+        `Unsupported ${kind === 'debrid' ? 'debrid provider' : 'indexer type'}: ${type || 'empty'}`
+      )
     const id = cleanStr(raw?.id, 64) || randomUUID()
     const prev = prevById.get(id)
     const apiKey = preserveSecret(raw?.apiKey, prev?.apiKey, {
@@ -210,21 +218,21 @@ function normalizeTorrent(raw, prev) {
   const has = (k) => Object.hasOwn(raw, k)
   const clampInt = (n, min, max) => Math.max(min, Math.min(max, Math.round(n)))
   const intField = (k, def, min, max) =>
-    clampInt(
-      has(k) ? parseNonNegNumber(raw[k], `torrent.${k}`) : Number(prev[k]) || def,
-      min,
-      max
-    )
+    clampInt(has(k) ? parseNonNegNumber(raw[k], `torrent.${k}`) : Number(prev[k]) || def, min, max)
   const prevSeedRatio =
     Number.isFinite(prev.seedRatioLimit) && prev.seedRatioLimit >= 0
       ? Math.min(100, prev.seedRatioLimit)
       : 1.0
   return {
     enabled: has('enabled') ? Boolean(raw.enabled) : Boolean(prev.enabled),
-    engineUrl: has('engineUrl') ? cleanUrl(raw.engineUrl, 'torrent.engineUrl') : prev.engineUrl || '',
+    engineUrl: has('engineUrl')
+      ? cleanUrl(raw.engineUrl, 'torrent.engineUrl')
+      : prev.engineUrl || '',
     cacheMaxMb: intField('cacheMaxMb', defaultTorrentCacheMaxMb(), 64, 32768),
     maxConnections: intField('maxConnections', 64, 8, 256),
-    seedingEnabled: has('seedingEnabled') ? Boolean(raw.seedingEnabled) : Boolean(prev.seedingEnabled),
+    seedingEnabled: has('seedingEnabled')
+      ? Boolean(raw.seedingEnabled)
+      : Boolean(prev.seedingEnabled),
     maxUploadKbps: intField('maxUploadKbps', 0, 0, 1_000_000),
     seedRatioLimit: has('seedRatioLimit')
       ? Math.max(0, Math.min(100, parseNonNegNumber(raw.seedRatioLimit, 'torrent.seedRatioLimit')))
@@ -273,7 +281,12 @@ function redactConfig(cfg) {
   }
 }
 
-function mergeClearedList(next, cur, patch, { listKey, clearKey, legacyKey, normalize, explicitUpdate }) {
+function mergeClearedList(
+  next,
+  cur,
+  patch,
+  { listKey, clearKey, legacyKey, normalize, explicitUpdate }
+) {
   if (Object.hasOwn(patch, listKey)) {
     next[listKey] = normalize(patch[listKey], cur[listKey])
     next[clearKey] = resolveClearedFlag(next[listKey], patch, {
@@ -371,7 +384,11 @@ export function createExternalStore(storage, { legacyStorageDirs = [], onError =
     return true
   }
 
-  if (primary.status !== 'corrupt' && Array.isArray(legacyStorageDirs) && legacyStorageDirs.length > 0) {
+  if (
+    primary.status !== 'corrupt' &&
+    Array.isArray(legacyStorageDirs) &&
+    legacyStorageDirs.length > 0
+  ) {
     try {
       recoverLegacyStorage(legacyStorageDirs)
     } catch (err) {

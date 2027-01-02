@@ -73,7 +73,11 @@ const fakeYoutube = (calls) =>
     extraPlayer: { storyboards: { playerStoryboardSpecRenderer: { spec: SPEC } } },
     onOther: (url) =>
       url.includes('/sb/')
-        ? { status: 200, headers: { 'content-type': 'image/webp' }, body: b4a.from('RIFF0000WEBPVP8 ') }
+        ? {
+            status: 200,
+            headers: { 'content-type': 'image/webp' },
+            body: b4a.from('RIFF0000WEBPVP8 ')
+          }
         : null
   })
 
@@ -119,7 +123,15 @@ test('ubit-first YouTube watch replies at once; a storyboardOnly follow-up bring
     duration: 600,
     webpageURL: url,
     formats: [
-      { id: '18', height: 360, ext: 'mp4', proto: 'http', vcodec: 'avc1', acodec: 'mp4a', url: 'https://cdn.example/v.mp4' }
+      {
+        id: '18',
+        height: 360,
+        ext: 'mp4',
+        proto: 'http',
+        vcodec: 'avc1',
+        acodec: 'mp4a',
+        url: 'https://cdn.example/v.mp4'
+      }
     ]
   })
   const discover = createTempDiscover(t, 'peartube-sb-ubit-', fetchBytes, {

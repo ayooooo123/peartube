@@ -39,7 +39,9 @@ function makeCreator({
     id,
     source,
     handle,
-    name: String(name || '').trim().slice(0, 120),
+    name: String(name || '')
+      .trim()
+      .slice(0, 120),
     url,
     channelId,
     avatar: rawAvatar && registerThumb ? registerThumb(rawAvatar) : '',
@@ -87,16 +89,27 @@ export async function searchRumbleCreatorsViaUbit({
   const canUbit = typeof ubitInfo === 'function'
   const [chanInfo, directInfo, topVids, recentVids] = await Promise.all([
     canUbit
-      ? tryOpt(ubitInfo(`${origin}/search/channel?q=${encodeURIComponent(query)}`, { timeoutMs: 7000 }), 'rumble chan search')
+      ? tryOpt(
+          ubitInfo(`${origin}/search/channel?q=${encodeURIComponent(query)}`, { timeoutMs: 7000 }),
+          'rumble chan search'
+        )
       : null,
     canUbit && slug.length >= 3 && slug.length <= 48
       ? tryOpt(ubitInfo(`${origin}/c/${slug}`, { timeoutMs: 6000 }), 'rumble direct slug')
       : null,
     canUbit
-      ? tryOpt(ubitInfo(`${origin}/search/video?q=${encodeURIComponent(query)}&sort=views`, { timeoutMs: 10_000 }), 'rumble top vids')
+      ? tryOpt(
+          ubitInfo(`${origin}/search/video?q=${encodeURIComponent(query)}&sort=views`, {
+            timeoutMs: 10_000
+          }),
+          'rumble top vids'
+        )
       : null,
     canUbit
-      ? tryOpt(ubitInfo(`${origin}/search/video?q=${encodeURIComponent(query)}`, { timeoutMs: 10_000 }), 'rumble recent vids')
+      ? tryOpt(
+          ubitInfo(`${origin}/search/video?q=${encodeURIComponent(query)}`, { timeoutMs: 10_000 }),
+          'rumble recent vids'
+        )
       : null
   ])
 
@@ -227,7 +240,9 @@ export async function searchOdyseeCreators(
   if (!Array.isArray(hits) || !hits.length) return []
   const uris = hits.filter((h) => h?.name && h?.claimId).map((h) => `lbry://${h.name}#${h.claimId}`)
   if (!uris.length) return []
-  const resolved = (await tryOpt(odyseeRpc('resolve', { urls: uris }, fetchBytes, apiBase), 'odysee resolve')) || {}
+  const resolved =
+    (await tryOpt(odyseeRpc('resolve', { urls: uris }, fetchBytes, apiBase), 'odysee resolve')) ||
+    {}
   const creators = []
   const seen = new Set()
   for (const uri of uris) {

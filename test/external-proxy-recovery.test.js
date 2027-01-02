@@ -50,7 +50,10 @@ function parseRange(raw, total) {
   return { start, end }
 }
 
-async function setupExternalEco(t, { prefix, hash, torrentId, fileSize, extraDebrid = [], onRequest }) {
+async function setupExternalEco(
+  t,
+  { prefix, hash, torrentId, fileSize, extraDebrid = [], onRequest }
+) {
   let ecoUrl = ''
   const mockEco = createServer((req, res) => {
     const u = new URL(req.url, 'http://127.0.0.1')

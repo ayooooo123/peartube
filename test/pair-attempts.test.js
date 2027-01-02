@@ -934,7 +934,11 @@ async function runGrantThenEndCell(cell) {
   const keys = derivePairKeys(invite.inviteSecret)
 
   const writerKey = 'e'.repeat(64)
-  const { conn, ctrl, answer: deciding } = await sendHandPairRequest(inviter, invite, keys, {
+  const {
+    conn,
+    ctrl,
+    answer: deciding
+  } = await sendHandPairRequest(inviter, invite, keys, {
     nonceC: b4a.alloc(32, 7),
     channelWriterKey: b4a.from(writerKey, 'hex')
   })

@@ -9,26 +9,58 @@ function fields(obj, names) {
 // Never return identity access URIs, epoch keys, provider credentials, or stream links to a log consumer.
 export const publicIdentity = (id) =>
   fields(id, [
-    'channel', 'founded', 'writer', 'role', 'writable', 'guest', 'epoch',
-    'mnemonicSet', 'vaultConfigured', 'vaultLocked'
+    'channel',
+    'founded',
+    'writer',
+    'role',
+    'writable',
+    'guest',
+    'epoch',
+    'mnemonicSet',
+    'vaultConfigured',
+    'vaultLocked'
   ])
 
 export function capabilities(view) {
   const result = fields(view, [
-    'ready', 'torrentAvailable', 'torrentMode', 'indexerCount', 'p2pMagnetIndex', 'debridCount',
-    'usenetReady', 'homeRelayConfigured'
+    'ready',
+    'torrentAvailable',
+    'torrentMode',
+    'indexerCount',
+    'p2pMagnetIndex',
+    'debridCount',
+    'usenetReady',
+    'homeRelayConfigured'
   ])
   if (view.torrent) {
     result.torrent = fields(view.torrent, [
-      'available', 'enabled', 'mode', 'activeTorrents', 'cacheBytes', 'cacheMaxBytes', 'seedingEnabled'
+      'available',
+      'enabled',
+      'mode',
+      'activeTorrents',
+      'cacheBytes',
+      'cacheMaxBytes',
+      'seedingEnabled'
     ])
   }
   return result
 }
 
 const entryFields = [
-  'key', 'id', 'title', 'source', 'size', 'cachedBytes', 'copyBytes', 'pinned', 'local', 'locked',
-  'open', 'seeders', 'swarmState', 'playable'
+  'key',
+  'id',
+  'title',
+  'source',
+  'size',
+  'cachedBytes',
+  'copyBytes',
+  'pinned',
+  'local',
+  'locked',
+  'open',
+  'seeders',
+  'swarmState',
+  'playable'
 ]
 const summary = (entry) => fields(entry, entryFields)
 // The catalog marks a kept copy local only once complete. Partial bytes alone cannot prove eligibility.
@@ -65,9 +97,10 @@ export function createClient(options) {
     if (apply !== true) return { dryRun: true, entry }
     // A stock relay implements the keyed form of cache/clear. The CLI daemon never exposes bulk clear.
     const peer = await status()
-    const { clearedBytes, reclaimedBytes } = peer.cliVersion === 1
-      ? await request('/v1/cli/evict?' + new URLSearchParams({ key }), 'POST')
-      : await request('/v1/cache/clear', 'POST', { key })
+    const { clearedBytes, reclaimedBytes } =
+      peer.cliVersion === 1
+        ? await request('/v1/cli/evict?' + new URLSearchParams({ key }), 'POST')
+        : await request('/v1/cache/clear', 'POST', { key })
     if (!Number.isSafeInteger(clearedBytes) || clearedBytes <= 0) {
       throw new Error('Engine cleared nothing; entry protected, in use or no longer cached')
     }
@@ -81,8 +114,20 @@ export function createClient(options) {
       const s = await status()
       return {
         ...fields(s, [
-          'peers', 'lanPeers', 'rxBytes', 'txBytes', 'downBps', 'upBps', 'rtt', 'retransmits',
-          'inflightBlocks', 'routes', 'reciprocity', 'blobBytes', 'cachedBytes', 'pinnedBytes',
+          'peers',
+          'lanPeers',
+          'rxBytes',
+          'txBytes',
+          'downBps',
+          'upBps',
+          'rtt',
+          'retransmits',
+          'inflightBlocks',
+          'routes',
+          'reciprocity',
+          'blobBytes',
+          'cachedBytes',
+          'pinnedBytes',
           'cacheMaxBytes'
         ]),
         telemetry: s.telemetry ?? null

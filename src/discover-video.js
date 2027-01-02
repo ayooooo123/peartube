@@ -163,13 +163,20 @@ export function createDiscoverVideo({
     const fetchUbitFormats = () =>
       tryAsync(
         async () =>
-          (await ubitInfo(`https://www.youtube.com/watch?v=${entry.videoId}`, { timeoutMs: 25_000 }))
-            ?.formats || [],
+          (
+            await ubitInfo(`https://www.youtube.com/watch?v=${entry.videoId}`, {
+              timeoutMs: 25_000
+            })
+          )?.formats || [],
         [],
         'youtube ubit format refresh'
       )
     let fmts = []
-    if (ytDirectFailedAt && Date.now() - ytDirectFailedAt < 300_000 && typeof ubitInfo === 'function')
+    if (
+      ytDirectFailedAt &&
+      Date.now() - ytDirectFailedAt < 300_000 &&
+      typeof ubitInfo === 'function'
+    )
       fmts = await fetchUbitFormats()
     if (!fmts.length) {
       const player = await tryAsync(
@@ -209,7 +216,10 @@ export function createDiscoverVideo({
     const picked = pickPreferredQuality(qualities, quality, audioOnly)
     const needsAudio = sourceHint === 'youtube' && (audioOnly || quality === 'audio')
     if (!picked || (needsAudio && picked.id !== 'audio'))
-      throw httpError(`No direct playable video streams found for ${info?.site || 'this page'}`, 502)
+      throw httpError(
+        `No direct playable video streams found for ${info?.site || 'this page'}`,
+        502
+      )
     const src = sourceHint || String(info.site || 'web').toLowerCase()
     const webpageUrl = String(info.webpageURL || rawUrl)
     const acquireId = acquireIdFor(src, webpageUrl)
@@ -334,7 +344,11 @@ export function createDiscoverVideo({
     if (source === 'youtube' || extractYoutubeVideoId(rawUrl)) {
       if (payload.storyboardOnly) return { storyboard: await youtubeStoryboard(rawUrl) }
       if (typeof ubitInfo === 'function' && Date.now() - ytDirectFailedAt < 300_000) {
-        const viaUbit = await tryAsync(() => watchViaUbit(rawUrl, 'youtube', opts), null, 'youtube ubit watch')
+        const viaUbit = await tryAsync(
+          () => watchViaUbit(rawUrl, 'youtube', opts),
+          null,
+          'youtube ubit watch'
+        )
         if (viaUbit) return viaUbit
         ytDirectFailedAt = 0
       }
@@ -342,7 +356,11 @@ export function createDiscoverVideo({
         return await watchYoutube(rawUrl, opts)
       } catch (err) {
         if (typeof ubitInfo === 'function') {
-          const viaUbit = await tryAsync(() => watchViaUbit(rawUrl, 'youtube', opts), null, 'youtube ubit fallback')
+          const viaUbit = await tryAsync(
+            () => watchViaUbit(rawUrl, 'youtube', opts),
+            null,
+            'youtube ubit fallback'
+          )
           if (viaUbit) {
             ytDirectFailedAt = Date.now()
             return viaUbit
@@ -354,7 +372,11 @@ export function createDiscoverVideo({
     if (source === 'rumble' || /rumble\.com/i.test(rawUrl)) {
       const customOrigin = rumbleSiteOrigin !== 'https://rumble.com'
       if (!customOrigin && typeof ubitInfo === 'function') {
-        const viaUbit = await tryAsync(() => watchViaUbit(rawUrl, 'rumble', opts), null, 'rumble ubit watch')
+        const viaUbit = await tryAsync(
+          () => watchViaUbit(rawUrl, 'rumble', opts),
+          null,
+          'rumble ubit watch'
+        )
         if (viaUbit) return viaUbit
       }
       try {
@@ -374,7 +396,10 @@ export function createDiscoverVideo({
         opts
       )
     if (source === 'peertube' || isPeertubeVideoUrl(rawUrl))
-      return finalizeDirectWatch(await resolvePeertubeVideo(rawUrl, fetchBytes, registerThumb), opts)
+      return finalizeDirectWatch(
+        await resolvePeertubeVideo(rawUrl, fetchBytes, registerThumb),
+        opts
+      )
     return watchViaUbit(rawUrl, source || 'web', opts)
   }
 
@@ -396,7 +421,9 @@ export function createDiscoverVideo({
     const { error, entry } = lookupToken(streamTokens, token)
     if (error) {
       res.writeHead(404, { ...cors, 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: error === 'not-found' ? 'Stream not found' : 'Stream expired' }))
+      res.end(
+        JSON.stringify({ error: error === 'not-found' ? 'Stream not found' : 'Stream expired' })
+      )
       return
     }
     entry.at = Date.now()

@@ -220,7 +220,9 @@ function parseHiverelayConfig(rawRelays = [], defaultApiKey = null, defaultDisco
   const seen = new Set()
   let discover = Boolean(defaultDiscover)
   const addTarget = (rawUrl, key) => {
-    const url = String(rawUrl || '').trim().replace(/\/+$/, '')
+    const url = String(rawUrl || '')
+      .trim()
+      .replace(/\/+$/, '')
     if (/^https?:\/\//i.test(url) && !seen.has(url)) {
       seen.add(url)
       targets.push({ url, apiKey: key || null })
@@ -843,7 +845,8 @@ export function createHiverelaySeeder({
       }
     }
     seedChannels.clear()
-    for (const { session } of beaconDbs.values()) destroyHandle(session, 'hiverelay beacon stop failed:')
+    for (const { session } of beaconDbs.values())
+      destroyHandle(session, 'hiverelay beacon stop failed:')
     beaconDbs.clear()
     beaconAppToCore.clear()
     if (beaconBlobs) {

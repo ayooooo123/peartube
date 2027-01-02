@@ -6,7 +6,7 @@ export function createTitleSuggestions({ fold, libraryTiles, trackName, allYt, y
     /(\s*[-–—|~:•]\s*|\s+)(full\s+album|official\s+(music\s+)?(video|audio)|lyrics?(\s+video)?|hd|hq|4k)$/i
   const YT_NOISE =
     /\b(?:(?:best|high|highest|top|super|ultra|max(?:imum)?|great)\s+(?:sound\s+|audio\s+)?quality|(?:hq|hd|hi[- ]?res|4k|8k|uhd|fhd|full\s+hd|ultra\s+hd|[0-9]{3,4}p(?:\s?(?:60|50|30)(?:\s?fps)?)?|[0-9]{2,3}\s?fps|[0-9]{3}\s?kbps)(?:\s+(?:audio|sound|version|quality))?|official\s+(?:music\s+|lyrics?\s+|hd\s+|4k\s+)?(?:video|audio|visuali[sz]er|clip|m\/v)|official\s+lyrics?|lyrics?\s+video|with\s+lyrics|full\s+(?:album|ep|lp)|(?:(?:19|20)[0-9]{2}\s+)?(?:digitally\s+)?remaster(?:ed)?(?:\s+(?:19|20)[0-9]{2})?(?:\s+version)?|m\/v)\b/gi
-  const YT_MARKS = /[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\u20d0-\u20ff\ufe20-\ufe2f]/g
+  const YT_MARKS = /[\u0300-\u036f]|[\u1ab0-\u1aff]|[\u1dc0-\u1dff]|[\u20d0-\u20ff]|[\ufe20-\ufe2f]/g
   const ytUnquote = (s) => {
     const m = s.match(/^["“”„«‹'‘’]\s*(.+?)\s*["“”»›'‘’]$/)
     return m ? m[1] : s
@@ -65,15 +65,7 @@ export function createTitleSuggestions({ fold, libraryTiles, trackName, allYt, y
     }
     return { known, lefts, rights, queries: queryKeys }
   }
-  function ytArtistOf(left, right, ev) {
-    const f = fold(left)
-    if (!f) return null
-    const hit = ev.known.get(f)
-    if (hit && hit.lib) return hit.name
-    if (ev.rights.has(f)) return null
-    if (hit) return left
-    if (ev.queries.some((q) => q.startsWith(f + ' '))) return left
-    if (!f.includes(' ') && f.length >= 3) {
+  function ytArtistByInitials(f, ev) {
       for (const [k, v] of ev.known) {
         const words = k.split(' ')
         for (let n = 3; n <= words.length; n++) {
@@ -94,6 +86,19 @@ export function createTitleSuggestions({ fold, libraryTiles, trackName, allYt, y
           if (typed.length === words.length) return ytTitleCase(typed.slice(0, n).join(' '))
         }
       }
+    return null
+  }
+  function ytArtistOf(left, right, ev) {
+    const f = fold(left)
+    if (!f) return null
+    const hit = ev.known.get(f)
+    if (hit && hit.lib) return hit.name
+    if (ev.rights.has(f)) return null
+    if (hit) return left
+    if (ev.queries.some((q) => q.startsWith(f + ' '))) return left
+    if (!f.includes(' ') && f.length >= 3) {
+      const artist = ytArtistByInitials(f, ev)
+      if (artist !== null) return artist
     }
     if ((ev.lefts.get(f) || 0) >= 2) return left
     const r = fold(right)

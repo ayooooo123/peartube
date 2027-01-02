@@ -116,7 +116,7 @@ class LanTvDiscoveryModelTest {
     private fun closedPort(): Int = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
 
     private fun withModel(block: (AppModel, (LanTvCastDevice) -> Unit) -> Unit) =
-        withTestModel(assertCompleted = false) { model ->
+        withTestModel { model ->
             model.discoverLanTvDevices(force = true)
             val found = ShadowLanTvDiscovery.found
             assertNotNull("AppModel started discovery", found)

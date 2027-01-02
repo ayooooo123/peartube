@@ -33,7 +33,9 @@ export function isCloudflareChallenge(res) {
   if (!res || Number(res.status) !== 403) return false
   const hdr = String(res.headers?.['cf-mitigated'] || '').toLowerCase()
   if (hdr.includes('challenge')) return true
-  return /Just a moment|challenges\.cloudflare\.com|_cf_chl_opt/i.test(asText(res.body).slice(0, 2048))
+  return /Just a moment|challenges\.cloudflare\.com|_cf_chl_opt/i.test(
+    asText(res.body).slice(0, 2048)
+  )
 }
 
 export const RUMBLE_CHALLENGE_ERROR = RUMBLE_CF_MSG
@@ -267,7 +269,12 @@ export async function fetchYoutubeChannelPage(
   { limit = 30, apiBase = 'https://www.youtube.com', tab = '', cursor = '' } = {}
 ) {
   const channelId = await resolveYoutubeChannelIdInnerTube(rawInput, fetchBytes, { apiBase })
-  const params = YT_TAB_PARAMS[String(tab || '').trim().toLowerCase()] || YT_TAB_PARAMS.videos
+  const params =
+    YT_TAB_PARAMS[
+      String(tab || '')
+        .trim()
+        .toLowerCase()
+    ] || YT_TAB_PARAMS.videos
   const reqBody = String(cursor || '').trim()
     ? { continuation: String(cursor).trim() }
     : { browseId: channelId, params }
@@ -378,7 +385,9 @@ export async function resolveRumbleVideo(
       height: h,
       codec: isHls ? 'mpegts' : 'mp4',
       url,
-      ...(isHls ? { hls: true } : { filename: `${embedId}_${h}p.mp4`, sizeBytes: Number(entry?.meta?.size) || 0 })
+      ...(isHls
+        ? { hls: true }
+        : { filename: `${embedId}_${h}p.mp4`, sizeBytes: Number(entry?.meta?.size) || 0 })
     })
   }
   const uaMp4 = data?.ua?.mp4

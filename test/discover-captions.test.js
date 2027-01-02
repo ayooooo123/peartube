@@ -30,7 +30,9 @@ const captionedDiscover = (
     'peartube-captions-',
     makeFakeYoutube(calls, {
       title: 'Captioned',
-      extraPlayer: { captions: { playerCaptionsTracklistRenderer: { captionTracks: CAPTION_TRACKS } } },
+      extraPlayer: {
+        captions: { playerCaptionsTracklistRenderer: { captionTracks: CAPTION_TRACKS } }
+      },
       onOther: (url) => (url.includes('/api/timedtext') ? timedtext() : null)
     })
   )

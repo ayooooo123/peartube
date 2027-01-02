@@ -7,7 +7,13 @@ import { createNode } from '../index.js'
 import { safeEqual } from '../protocol.js'
 import { cacheCandidate, capabilities, publicIdentity } from './client.js'
 
-const relayReads = new Set(['/v1/status', '/v1/entries', '/v1/sources', '/v1/diagnostics', '/v1/blob'])
+const relayReads = new Set([
+  '/v1/status',
+  '/v1/entries',
+  '/v1/sources',
+  '/v1/diagnostics',
+  '/v1/blob'
+])
 
 function send(res, status, value) {
   res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' })

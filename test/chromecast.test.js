@@ -4,7 +4,12 @@ import { EventEmitter } from 'node:events'
 import { PROFILES, parseChromeMajor, profileForDevice } from '../src/device-profile.js'
 import { resolveForDevice } from '../src/source-resolver.js'
 import { APP, CastClient, NS, decodeBody, encodeFrame, launchGate } from '../src/castv2.js'
-import { buildMdnsQuery, extractDevicesFromRecords, parseMdnsPacket, parseSsdpResponse } from '../src/chromecast-discovery.js'
+import {
+  buildMdnsQuery,
+  extractDevicesFromRecords,
+  parseMdnsPacket,
+  parseSsdpResponse
+} from '../src/chromecast-discovery.js'
 import { createChromecastController } from '../src/cast-chromecast.js'
 import { createApi } from '../src/http.js'
 import { listenHttp } from './helpers/common.mjs'
@@ -31,18 +36,31 @@ function dashcastHandler({
   const mediaStatus = (requestId, playerState, currentTime) => ({
     type: 'MEDIA_STATUS',
     requestId,
-    status: [{ mediaSessionId, playerState, currentTime, ...(duration != null ? { media: { duration } } : {}) }]
+    status: [
+      {
+        mediaSessionId,
+        playerState,
+        currentTime,
+        ...(duration != null ? { media: { duration } } : {})
+      }
+    ]
   })
   return {
-    onSend (client, { namespace }) {
+    onSend(client, { namespace }) {
       if (namespace === NS.DASHCAST) {
-        const payload = readyCapabilities ? { type: 'ready', capabilities: readyCapabilities } : { type: 'ready' }
+        const payload = readyCapabilities
+          ? { type: 'ready', capabilities: readyCapabilities }
+          : { type: 'ready' }
         setImmediate(() => client.emit('message', { namespace: NS.PROBE, payload }))
       }
     },
-    onRequest (_client, { namespace, payload }) {
+    onRequest(_client, { namespace, payload }) {
       if (namespace === NS.RECEIVER && payload.type === 'GET_STATUS') {
-        return { type: 'RECEIVER_STATUS', requestId: payload.requestId, status: { applications: initialApps } }
+        return {
+          type: 'RECEIVER_STATUS',
+          requestId: payload.requestId,
+          status: { applications: initialApps }
+        }
       }
       if (namespace === NS.RECEIVER && payload.type === 'LAUNCH') {
         return {
@@ -55,15 +73,17 @@ function dashcastHandler({
         const currentTime = onLoad ? onLoad(payload) : 1.5
         return mediaStatus(payload.requestId, 'PLAYING', currentTime)
       }
-      if (namespace === NS.MEDIA && payload.type === 'PAUSE') return mediaStatus(payload.requestId, 'PAUSED', 10.2)
-      if (namespace === NS.MEDIA && payload.type === 'SEEK') return mediaStatus(payload.requestId, 'PAUSED', payload.currentTime)
+      if (namespace === NS.MEDIA && payload.type === 'PAUSE')
+        return mediaStatus(payload.requestId, 'PAUSED', 10.2)
+      if (namespace === NS.MEDIA && payload.type === 'SEEK')
+        return mediaStatus(payload.requestId, 'PAUSED', payload.currentTime)
       return { type: 'RECEIVER_STATUS', requestId: payload.requestId }
     }
   }
 }
 
 class MockCastClient extends EventEmitter {
-  constructor (opts, handler) {
+  constructor(opts, handler) {
     super()
     this.opts = opts
     this.handler = handler
@@ -73,16 +93,16 @@ class MockCastClient extends EventEmitter {
     this.requestId = 0
   }
 
-  async connect () {
+  async connect() {
     this.connected = true
   }
 
-  send (destination, namespace, payload) {
+  send(destination, namespace, payload) {
     this.sent.push({ destination, namespace, payload })
     this.handler?.onSend?.(this, { destination, namespace, payload })
   }
 
-  async request (destination, namespace, payload) {
+  async request(destination, namespace, payload) {
     const requestId = ++this.requestId
     const full = { ...payload, requestId }
     this.sent.push({ destination, namespace, payload: full })
@@ -92,9 +112,9 @@ class MockCastClient extends EventEmitter {
     return { type: 'OK', requestId }
   }
 
-  waitFor (match, timeoutMs, label) {
+  waitFor(match, timeoutMs, label) {
     return new Promise((resolve, reject) => {
-      const onMsg = msg => {
+      const onMsg = (msg) => {
         if (!match(msg)) return
         clearTimeout(timer)
         this.off('message', onMsg)
@@ -108,14 +128,15 @@ class MockCastClient extends EventEmitter {
     })
   }
 
-  close () {
+  close() {
     this.closed = true
     this.emit('close')
   }
 }
 
 test('device-profile classifies 2nd-gen vs Ultra/4K/Google TV/Shield', () => {
-  const gen2Ua = 'Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.225 Safari/537.36 CrKey/1.56.500000'
+  const gen2Ua =
+    'Mozilla/5.0 (X11; Linux armv7l) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/90.0.4430.225 Safari/537.36 CrKey/1.56.500000'
   assert.equal(parseChromeMajor(gen2Ua), 90)
 
   const def = profileForDevice({})
@@ -126,7 +147,10 @@ test('device-profile classifies 2nd-gen vs Ultra/4K/Google TV/Shield', () => {
   assert.equal(def.maxHeight, 1080)
   assert.equal(def.hls, false)
 
-  assert.equal(profileForDevice({ model: 'Chromecast', userAgent: gen2Ua }).id, 'chromecast-2nd-gen')
+  assert.equal(
+    profileForDevice({ model: 'Chromecast', userAgent: gen2Ua }).id,
+    'chromecast-2nd-gen'
+  )
   assert.equal(profileForDevice({ model: 'Eureka Dongle' }).id, 'chromecast-2nd-gen')
   assert.equal(profileForDevice({ model: 'Chromecast (3rd gen)' }).id, 'chromecast-2nd-gen')
 
@@ -146,13 +170,65 @@ test('source-resolver selects MP4 H.264/AAC and enforces maxHeight + 1080p30 pre
   const ubitInfo = {
     id: 'YE7VzlLtp-4',
     formats: [
-      { id: 'timeline-0', url: 'https://cdn.example/sb.jpg', ext: 'mhtml', vcodec: 'none', acodec: 'none' },
-      { id: '313', url: 'https://cdn.example/4k.webm', ext: 'webm', vcodec: 'vp9', acodec: 'none', height: 2160 },
-      { id: '248', url: 'https://cdn.example/1080.webm', ext: 'webm', vcodec: 'vp9', acodec: 'opus', height: 1080 },
-      { id: '4kmp4', url: 'https://cdn.example/4k.mp4', ext: 'mp4', vcodec: 'avc1.640033', acodec: 'mp4a.40.2', height: 2160, fps: 30 },
-      { id: '1080p60', url: 'https://cdn.example/1080p60.mp4', ext: 'mp4', vcodec: 'avc1.64002a', acodec: 'mp4a.40.2', height: 1080, fps: 60 },
-      { id: '1080p30', url: 'https://cdn.example/1080p30.mp4', ext: 'mp4', vcodec: 'avc1.640029', acodec: 'mp4a.40.2', height: 1080, fps: 30 },
-      { id: '18', url: 'https://cdn.example/360.mp4', ext: 'mp4', vcodec: 'avc1.42001E', acodec: 'mp4a.40.2', height: 360, fps: 30 }
+      {
+        id: 'timeline-0',
+        url: 'https://cdn.example/sb.jpg',
+        ext: 'mhtml',
+        vcodec: 'none',
+        acodec: 'none'
+      },
+      {
+        id: '313',
+        url: 'https://cdn.example/4k.webm',
+        ext: 'webm',
+        vcodec: 'vp9',
+        acodec: 'none',
+        height: 2160
+      },
+      {
+        id: '248',
+        url: 'https://cdn.example/1080.webm',
+        ext: 'webm',
+        vcodec: 'vp9',
+        acodec: 'opus',
+        height: 1080
+      },
+      {
+        id: '4kmp4',
+        url: 'https://cdn.example/4k.mp4',
+        ext: 'mp4',
+        vcodec: 'avc1.640033',
+        acodec: 'mp4a.40.2',
+        height: 2160,
+        fps: 30
+      },
+      {
+        id: '1080p60',
+        url: 'https://cdn.example/1080p60.mp4',
+        ext: 'mp4',
+        vcodec: 'avc1.64002a',
+        acodec: 'mp4a.40.2',
+        height: 1080,
+        fps: 60
+      },
+      {
+        id: '1080p30',
+        url: 'https://cdn.example/1080p30.mp4',
+        ext: 'mp4',
+        vcodec: 'avc1.640029',
+        acodec: 'mp4a.40.2',
+        height: 1080,
+        fps: 30
+      },
+      {
+        id: '18',
+        url: 'https://cdn.example/360.mp4',
+        ext: 'mp4',
+        vcodec: 'avc1.42001E',
+        acodec: 'mp4a.40.2',
+        height: 360,
+        fps: 30
+      }
     ]
   }
 
@@ -174,12 +250,28 @@ test('source-resolver handles InnerTube streamingData and discover-video qualiti
   const innerTube = {
     streamingData: {
       formats: [
-        { itag: 18, url: 'https://yt.example/18.mp4', mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"', height: 360, fps: 30 }
+        {
+          itag: 18,
+          url: 'https://yt.example/18.mp4',
+          mimeType: 'video/mp4; codecs="avc1.42001E, mp4a.40.2"',
+          height: 360,
+          fps: 30
+        }
       ],
       adaptiveFormats: [
-        { itag: 248, url: 'https://yt.example/248.webm', mimeType: 'video/webm; codecs="vp9"', height: 1080 },
+        {
+          itag: 248,
+          url: 'https://yt.example/248.webm',
+          mimeType: 'video/webm; codecs="vp9"',
+          height: 1080
+        },
         { itag: 251, url: 'https://yt.example/251.webm', mimeType: 'audio/webm; codecs="opus"' },
-        { itag: 140, url: 'https://yt.example/140.m4a', mimeType: 'audio/mp4; codecs="mp4a.40.2"', averageBitrate: 128000 }
+        {
+          itag: 140,
+          url: 'https://yt.example/140.m4a',
+          mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+          averageBitrate: 128000
+        }
       ]
     }
   }
@@ -196,10 +288,18 @@ test('source-resolver handles InnerTube streamingData and discover-video qualiti
   const discoverWatch = {
     qualities: [
       { id: '1080p', height: 1080, codec: 'vp9+opus', streamUrl: '/v1/discover/stream/aaa' },
-      { id: '720p', height: 720, codec: 'h264+aac', directUrl: 'https://cdn.example/720.mp4', streamUrl: '/v1/discover/stream/bbb' }
+      {
+        id: '720p',
+        height: 720,
+        codec: 'h264+aac',
+        directUrl: 'https://cdn.example/720.mp4',
+        streamUrl: '/v1/discover/stream/bbb'
+      }
     ]
   }
-  const discPick = resolveForDevice(discoverWatch, PROFILES.chromecast2ndGen, { preferRelayUrl: true })
+  const discPick = resolveForDevice(discoverWatch, PROFILES.chromecast2ndGen, {
+    preferRelayUrl: true
+  })
   assert.equal(discPick.url, '/v1/discover/stream/bbb')
   assert.equal(discPick.container, 'mp4')
   assert.equal(discPick.codec, 'h264')
@@ -208,19 +308,47 @@ test('source-resolver handles InnerTube streamingData and discover-video qualiti
 test('source-resolver fails closed on WebM-only, HLS-only, and over-maxHeight ladders for 2nd-gen', () => {
   const webmOnly = {
     formats: [
-      { id: '248', url: 'https://cdn.example/v.webm', ext: 'webm', vcodec: 'vp9', acodec: 'opus', height: 1080 },
-      { id: '247', url: 'https://cdn.example/v720.webm', ext: 'webm', vcodec: 'vp9', acodec: 'opus', height: 720 }
+      {
+        id: '248',
+        url: 'https://cdn.example/v.webm',
+        ext: 'webm',
+        vcodec: 'vp9',
+        acodec: 'opus',
+        height: 1080
+      },
+      {
+        id: '247',
+        url: 'https://cdn.example/v720.webm',
+        ext: 'webm',
+        vcodec: 'vp9',
+        acodec: 'opus',
+        height: 720
+      }
     ]
   }
   const resWebm = resolveForDevice(webmOnly, PROFILES.chromecast2ndGen)
   assert.equal(resWebm.error, 'not playable on this device')
   assert.equal(resWebm.url, undefined)
   assert.equal(resWebm.formats.length, 2)
-  assert.deepEqual(resWebm.formats[0], { container: 'webm', video: 'vp9', audio: 'opus', height: 1080, protocol: 'http' })
+  assert.deepEqual(resWebm.formats[0], {
+    container: 'webm',
+    video: 'vp9',
+    audio: 'opus',
+    height: 1080,
+    protocol: 'http'
+  })
 
   const hlsOnly = {
     formats: [
-      { id: 'hls-720', url: 'https://cdn.example/chunklist.m3u8', proto: 'hls', ext: 'ts', vcodec: 'avc1.64001f', acodec: 'mp4a.40.2', height: 720 }
+      {
+        id: 'hls-720',
+        url: 'https://cdn.example/chunklist.m3u8',
+        proto: 'hls',
+        ext: 'ts',
+        vcodec: 'avc1.64001f',
+        acodec: 'mp4a.40.2',
+        height: 720
+      }
     ]
   }
   const resHls2nd = resolveForDevice(hlsOnly, PROFILES.chromecast2ndGen)
@@ -234,16 +362,33 @@ test('source-resolver fails closed on WebM-only, HLS-only, and over-maxHeight la
 
   const only4k = {
     formats: [
-      { id: '4k', url: 'https://cdn.example/4k.mp4', ext: 'mp4', vcodec: 'avc1.640033', acodec: 'mp4a.40.2', height: 2160 }
+      {
+        id: '4k',
+        url: 'https://cdn.example/4k.mp4',
+        ext: 'mp4',
+        vcodec: 'avc1.640033',
+        acodec: 'mp4a.40.2',
+        height: 2160
+      }
     ]
   }
-  assert.equal(resolveForDevice(only4k, PROFILES.chromecast2ndGen).error, 'not playable on this device')
+  assert.equal(
+    resolveForDevice(only4k, PROFILES.chromecast2ndGen).error,
+    'not playable on this device'
+  )
 
   const hevcProbe = {
     url: 'http://192.168.1.5:8174/v1/blob?id=1',
-    media: { format: 'mp4', video: [{ codec: 'hevc', width: 1920, height: 1080 }], audio: [{ codec: 'aac' }] }
+    media: {
+      format: 'mp4',
+      video: [{ codec: 'hevc', width: 1920, height: 1080 }],
+      audio: [{ codec: 'aac' }]
+    }
   }
-  assert.equal(resolveForDevice(hevcProbe, PROFILES.chromecast2ndGen).error, 'not playable on this device')
+  assert.equal(
+    resolveForDevice(hevcProbe, PROFILES.chromecast2ndGen).error,
+    'not playable on this device'
+  )
 })
 
 test('castv2 encodes/decodes frames, reassembles chunks, auto-pongs, and enforces read-only mode', () => {
@@ -265,11 +410,21 @@ test('castv2 encodes/decodes frames, reassembles chunks, auto-pongs, and enforce
   // Test fragmented + coalesced delivery and automatic PING -> PONG.
   const client = new CastClient({ host: '127.0.0.1', allowLaunch: false })
   const written = []
-  client.socket = { destroyed: false, write: buf => written.push(buf), end: () => {}, destroy: () => {} }
+  client.socket = {
+    destroyed: false,
+    write: (buf) => written.push(buf),
+    end: () => {},
+    destroy: () => {}
+  }
   const received = []
-  client.on('message', m => received.push(m))
+  client.on('message', (m) => received.push(m))
 
-  const pingFrame = encodeFrame({ source: 'receiver-0', destination: 'sender-peartube', namespace: NS.HEARTBEAT, payload: { type: 'PING' } })
+  const pingFrame = encodeFrame({
+    source: 'receiver-0',
+    destination: 'sender-peartube',
+    namespace: NS.HEARTBEAT,
+    payload: { type: 'PING' }
+  })
   const combined = Buffer.concat([pingFrame, frame])
   client.onData(combined.subarray(0, 7))
   client.onData(combined.subarray(7, pingFrame.length + 5))
@@ -282,12 +437,21 @@ test('castv2 encodes/decodes frames, reassembles chunks, auto-pongs, and enforce
   assert.equal(pong.namespace, NS.HEARTBEAT)
   assert.equal(pong.payload.type, 'PONG')
 
-  assert.throws(() => client.send('receiver-0', NS.RECEIVER, { type: 'LAUNCH', appId: APP.DASHCAST }), /read-only/)
+  assert.throws(
+    () => client.send('receiver-0', NS.RECEIVER, { type: 'LAUNCH', appId: APP.DASHCAST }),
+    /read-only/
+  )
   assert.throws(() => client.send('t-1', NS.DASHCAST, { url: 'http://x' }), /read-only/)
 
-  const gateRefuse = launchGate({ applications: [{ appId: APP.BACKDROP, displayName: 'Backdrop', isIdleScreen: true }] }, { tvConfirmed: false })
+  const gateRefuse = launchGate(
+    { applications: [{ appId: APP.BACKDROP, displayName: 'Backdrop', isIdleScreen: true }] },
+    { tvConfirmed: false }
+  )
   assert.equal(gateRefuse.ok, false)
-  const gatePass = launchGate({ applications: [{ appId: APP.BACKDROP, displayName: 'Backdrop', isIdleScreen: true }] }, { tvConfirmed: true })
+  const gatePass = launchGate(
+    { applications: [{ appId: APP.BACKDROP, displayName: 'Backdrop', isIdleScreen: true }] },
+    { tvConfirmed: true }
+  )
   assert.equal(gatePass.ok, true)
 })
 
@@ -296,10 +460,11 @@ test('chromecast-discovery builds mDNS query and parses mDNS + SSDP records', ()
   assert.ok(q.length > 20)
   assert.equal(q.readUInt16BE(4), 1)
 
-  const encodeName = name => Buffer.concat([
-    ...name.split('.').map(l => Buffer.concat([Buffer.from([l.length]), Buffer.from(l)])),
-    Buffer.from([0])
-  ])
+  const encodeName = (name) =>
+    Buffer.concat([
+      ...name.split('.').map((l) => Buffer.concat([Buffer.from([l.length]), Buffer.from(l)])),
+      Buffer.from([0])
+    ])
   const rr = (name, type, rdata) => {
     const head = Buffer.alloc(10)
     head.writeUInt16BE(type, 0)
@@ -312,7 +477,9 @@ test('chromecast-discovery builds mDNS query and parses mDNS + SSDP records', ()
   const hostName = 'chromecast-lr.local'
   const srvRdata = Buffer.concat([Buffer.from([0, 0, 0, 0, 0x1f, 0x49]), encodeName(hostName)]) // port 8009
   const txtPairs = ['id=abc123', 'fn=Living Room TV', 'md=Chromecast']
-  const txtRdata = Buffer.concat(txtPairs.map(p => Buffer.concat([Buffer.from([p.length]), Buffer.from(p)])))
+  const txtRdata = Buffer.concat(
+    txtPairs.map((p) => Buffer.concat([Buffer.from([p.length]), Buffer.from(p)]))
+  )
   const aRdata = Buffer.from([192, 168, 8, 152])
 
   const header = Buffer.alloc(12)
@@ -336,7 +503,9 @@ test('chromecast-discovery builds mDNS query and parses mDNS + SSDP records', ()
   assert.equal(devs[0].port, 8009)
   assert.equal(devs[0].profile.id, 'chromecast-2nd-gen')
 
-  const ssdp = parseSsdpResponse('HTTP/1.1 200 OK\r\nLOCATION: http://192.168.8.152:8008/ssdp/device-desc.xml\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n')
+  const ssdp = parseSsdpResponse(
+    'HTTP/1.1 200 OK\r\nLOCATION: http://192.168.8.152:8008/ssdp/device-desc.xml\r\nST: urn:dial-multiscreen-org:service:dial:1\r\n\r\n'
+  )
   assert.equal(ssdp.location, 'http://192.168.8.152:8008/ssdp/device-desc.xml')
 })
 
@@ -346,7 +515,7 @@ test('cast-chromecast fails closed with ZERO LOAD messages on WebM-only and HLS-
     getLanHost: () => '192.168.8.50',
     getApiPort: () => 8174,
     discoverFn: async () => [mockCastDevice('cc-1')],
-    createClient: opts => {
+    createClient: (opts) => {
       const c = new MockCastClient(opts)
       createdClients.push(c)
       return c
@@ -356,12 +525,22 @@ test('cast-chromecast fails closed with ZERO LOAD messages on WebM-only and HLS-
   await controller.discover()
 
   await assert.rejects(
-    () => controller.play({
-      deviceId: 'cc-1',
-      title: 'WebM clip',
-      formats: [{ id: '248', url: 'https://cdn.example/clip.webm', ext: 'webm', vcodec: 'vp9', acodec: 'opus', height: 1080 }]
-    }),
-    err => {
+    () =>
+      controller.play({
+        deviceId: 'cc-1',
+        title: 'WebM clip',
+        formats: [
+          {
+            id: '248',
+            url: 'https://cdn.example/clip.webm',
+            ext: 'webm',
+            vcodec: 'vp9',
+            acodec: 'opus',
+            height: 1080
+          }
+        ]
+      }),
+    (err) => {
       assert.equal(err.status, 422)
       assert.equal(err.message, 'not playable on this device')
       assert.equal(err.formats.length, 1)
@@ -371,12 +550,13 @@ test('cast-chromecast fails closed with ZERO LOAD messages on WebM-only and HLS-
   )
 
   await assert.rejects(
-    () => controller.play({
-      deviceId: 'cc-1',
-      title: 'HLS clip',
-      url: 'https://cdn.example/live/playlist.m3u8'
-    }),
-    err => {
+    () =>
+      controller.play({
+        deviceId: 'cc-1',
+        title: 'HLS clip',
+        url: 'https://cdn.example/live/playlist.m3u8'
+      }),
+    (err) => {
       assert.equal(err.status, 422)
       assert.equal(err.message, 'not playable on this device')
       assert.equal(err.formats[0].protocol, 'hls')
@@ -398,7 +578,7 @@ test('cast-chromecast launches DashCast, loads receiver, sends LOAD, tracks MEDI
     readyTimeoutMs: 2000,
     launchPollMs: 10,
     discoverFn: async () => [mockCastDevice('cc-2')],
-    createClient: opts => {
+    createClient: (opts) => {
       mockClient = new MockCastClient(opts, dashcastHandler())
       return mockClient
     }
@@ -417,9 +597,9 @@ test('cast-chromecast launches DashCast, loads receiver, sends LOAD, tracks MEDI
   assert.equal(res.status.currentTime, 1.5)
   assert.equal(res.status.duration, 120)
 
-  const dashcastMsg = mockClient.sent.find(m => m.namespace === NS.DASHCAST)
+  const dashcastMsg = mockClient.sent.find((m) => m.namespace === NS.DASHCAST)
   assert.equal(dashcastMsg.payload.url, 'http://192.168.8.50:8174/v1/chromecast/receiver')
-  const loadMsg = mockClient.sent.find(m => m.namespace === NS.MEDIA && m.payload.type === 'LOAD')
+  const loadMsg = mockClient.sent.find((m) => m.namespace === NS.MEDIA && m.payload.type === 'LOAD')
   assert.equal(loadMsg.payload.media.contentUrl, 'http://192.168.8.50:8776/media/h264-aac-720p.mp4')
   assert.equal(loadMsg.payload.media.contentType, 'video/mp4')
 
@@ -430,15 +610,22 @@ test('cast-chromecast launches DashCast, loads receiver, sends LOAD, tracks MEDI
   assert.equal(sought.status.currentTime, 45)
 
   await controller.control({ action: 'volume', level: 0.6 })
-  assert.ok(mockClient.sent.some(m => m.namespace === NS.RECEIVER && m.payload.type === 'SET_VOLUME'))
+  assert.ok(
+    mockClient.sent.some((m) => m.namespace === NS.RECEIVER && m.payload.type === 'SET_VOLUME')
+  )
 
   const stopped = await controller.stop()
   assert.equal(stopped.ok, true)
-  assert.ok(mockClient.sent.some(m => m.namespace === NS.RECEIVER && m.payload.type === 'STOP' && m.payload.sessionId === 'sess-1'))
+  assert.ok(
+    mockClient.sent.some(
+      (m) =>
+        m.namespace === NS.RECEIVER && m.payload.type === 'STOP' && m.payload.sessionId === 'sess-1'
+    )
+  )
   assert.equal(controller.status().active, false)
 })
 
-test('HTTP routes /v1/chromecast/* enforce owner guard, serve CAF receiver, and return 422 on fail-closed', async t => {
+test('HTTP routes /v1/chromecast/* enforce owner guard, serve CAF receiver, and return 422 on fail-closed', async (t) => {
   let loadCount = 0
   const chromecast = createChromecastController({
     getLanHost: () => '127.0.0.1',
@@ -446,15 +633,22 @@ test('HTTP routes /v1/chromecast/* enforce owner guard, serve CAF receiver, and 
     readyTimeoutMs: 1000,
     launchPollMs: 10,
     discoverFn: async () => [mockCastDevice('cc-http', 'Office TV')],
-    createClient: opts => new MockCastClient(opts, dashcastHandler({
-      readyCapabilities: null,
-      initialApps: [],
-      sessionId: 's-http',
-      transportId: 't-http',
-      mediaSessionId: 3,
-      duration: 60,
-      onLoad: () => { loadCount++; return 0 }
-    }))
+    createClient: (opts) =>
+      new MockCastClient(
+        opts,
+        dashcastHandler({
+          readyCapabilities: null,
+          initialApps: [],
+          sessionId: 's-http',
+          transportId: 't-http',
+          mediaSessionId: 3,
+          duration: 60,
+          onLoad: () => {
+            loadCount++
+            return 0
+          }
+        })
+      )
   })
 
   const srv = await listenHttp(createApi({ chromecast, apiToken: 'secret-token' }))
@@ -479,11 +673,19 @@ test('HTTP routes /v1/chromecast/* enforce owner guard, serve CAF receiver, and 
   assert.doesNotThrow(() => new Function(jsText), 'receiver.js must parse cleanly')
 
   // Owner guard blocks unauthenticated writes.
-  const unauth = await fetch(`${base}/v1/chromecast/discover`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+  const unauth = await fetch(`${base}/v1/chromecast/discover`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{}'
+  })
   assert.equal(unauth.status, 401)
 
   const authHeaders = { authorization: 'Bearer secret-token', 'content-type': 'application/json' }
-  const discRes = await fetch(`${base}/v1/chromecast/discover`, { method: 'POST', headers: authHeaders, body: '{}' })
+  const discRes = await fetch(`${base}/v1/chromecast/discover`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: '{}'
+  })
   assert.equal(discRes.status, 200)
   const discBody = await discRes.json()
   assert.equal(discBody.devices.length, 1)
@@ -499,7 +701,16 @@ test('HTTP routes /v1/chromecast/* enforce owner guard, serve CAF receiver, and 
     headers: authHeaders,
     body: JSON.stringify({
       deviceId: 'cc-http',
-      formats: [{ id: '248', url: 'https://cdn.example/video.webm', ext: 'webm', vcodec: 'vp9', acodec: 'opus', height: 1080 }]
+      formats: [
+        {
+          id: '248',
+          url: 'https://cdn.example/video.webm',
+          ext: 'webm',
+          vcodec: 'vp9',
+          acodec: 'opus',
+          height: 1080
+        }
+      ]
     })
   })
   assert.equal(failRes.status, 422)
@@ -535,15 +746,31 @@ test('HTTP routes /v1/chromecast/* enforce owner guard, serve CAF receiver, and 
   assert.equal(ctlRes.status, 200)
   assert.equal((await ctlRes.json()).ok, true)
 
-  const stopRes = await fetch(`${base}/v1/chromecast/stop`, { method: 'POST', headers: authHeaders, body: '{}' })
+  const stopRes = await fetch(`${base}/v1/chromecast/stop`, {
+    method: 'POST',
+    headers: authHeaders,
+    body: '{}'
+  })
   assert.equal(stopRes.status, 200)
   assert.equal((await stopRes.json()).ok, true)
 })
 
 test('source-resolver accepts container="hls" with empty codec strings on 4K and cast-chromecast resolves /v1/discover/stream token metadata', async () => {
-  const rmbHls = resolveForDevice({
-    formats: [{ url: 'https://cdn.example/chunklist.m3u8', container: 'hls', vcodec: '', acodec: '', hls: true, height: 1080 }]
-  }, PROFILES.chromecastUltra4k)
+  const rmbHls = resolveForDevice(
+    {
+      formats: [
+        {
+          url: 'https://cdn.example/chunklist.m3u8',
+          container: 'hls',
+          vcodec: '',
+          acodec: '',
+          hls: true,
+          height: 1080
+        }
+      ]
+    },
+    PROFILES.chromecastUltra4k
+  )
   assert.equal(rmbHls.error, undefined)
   assert.equal(rmbHls.container, 'ts')
   assert.equal(rmbHls.codec, 'h264')
@@ -555,25 +782,39 @@ test('source-resolver accepts container="hls" with empty codec strings on 4K and
     getLanHost: () => '192.168.8.10',
     getApiPort: () => 8174,
     getDiscover: () => ({
-      describeStreamToken: tok => tok === token ? {
-        url: 'https://cdn.example/video.mp4',
-        streamUrl: `/v1/discover/stream/${token}`,
-        container: 'mp4',
-        video: 'h264',
-        audio: 'aac',
-        height: 720,
-        hls: false,
-        contentType: 'video/mp4'
-      } : null
+      describeStreamToken: (tok) =>
+        tok === token
+          ? {
+              url: 'https://cdn.example/video.mp4',
+              streamUrl: `/v1/discover/stream/${token}`,
+              container: 'mp4',
+              video: 'h264',
+              audio: 'aac',
+              height: 720,
+              hls: false,
+              contentType: 'video/mp4'
+            }
+          : null
     }),
-    createClient: opts => new MockCastClient(opts, dashcastHandler({
-      initialApps: [{ appId: APP.DASHCAST, sessionId: 's1', transportId: 't1' }],
-      mediaSessionId: 1,
-      duration: null,
-      onLoad: payload => { loadedUrl = payload.media?.contentUrl || payload.media?.contentId || ''; return 0 }
-    }))
+    createClient: (opts) =>
+      new MockCastClient(
+        opts,
+        dashcastHandler({
+          initialApps: [{ appId: APP.DASHCAST, sessionId: 's1', transportId: 't1' }],
+          mediaSessionId: 1,
+          duration: null,
+          onLoad: (payload) => {
+            loadedUrl = payload.media?.contentUrl || payload.media?.contentId || ''
+            return 0
+          }
+        })
+      )
   })
-  const res = await cc.play({ host: '192.168.8.55', url: `http://127.0.0.1:8174/v1/discover/stream/${token}`, title: 'Token Video' })
+  const res = await cc.play({
+    host: '192.168.8.55',
+    url: `http://127.0.0.1:8174/v1/discover/stream/${token}`,
+    title: 'Token Video'
+  })
   assert.equal(res.ok, true)
   assert.equal(res.status.active, true)
   assert.equal(loadedUrl, `http://192.168.8.10:8174/v1/discover/stream/${token}`)

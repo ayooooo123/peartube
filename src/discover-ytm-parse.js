@@ -1,12 +1,8 @@
 // Pure parsers for YouTube Music InnerTube (search, artist, album, radio) and
 // iTunes / Deezer music discovery responses.
 import { parseClockToSec, textRuns } from './discover-feeds.js'
-import {
-  isAllowedImageUrl,
-  normalizeHttpsUrl,
-  primaryArtist,
-  upsizeItunesArt
-} from './discover-art-meta.js'
+import { primaryArtist } from './discover-art-meta.js'
+import { isAllowedImageUrl, normalizeHttpsUrl, upsizeItunesArt } from './discover-art-urls.js'
 
 export const VIDEO_ID_RE = /^[A-Za-z0-9_-]{11}$/
 
@@ -48,7 +44,9 @@ export function walkNodes(root, matchKey, out, limit = 60) {
 }
 
 const extractFlexTexts = (r) =>
-  (r?.flexColumns || []).map((c) => textRuns(c?.musicResponsiveListItemFlexColumnRenderer?.text).trim())
+  (r?.flexColumns || []).map((c) =>
+    textRuns(c?.musicResponsiveListItemFlexColumnRenderer?.text).trim()
+  )
 
 const extractBrowseEndpoint = (runs) => {
   for (const run of Array.isArray(runs) ? runs : []) {
@@ -119,7 +117,13 @@ export function parseYtmSearch(data, query) {
     if (browseId.startsWith('UC')) {
       if (cols[0] && !seenA.has(browseId)) {
         seenA.add(browseId)
-        artists.push({ browseId, name: cols[0], genre: 'Music', subscribers: cols[1] || '', artUrl })
+        artists.push({
+          browseId,
+          name: cols[0],
+          genre: 'Music',
+          subscribers: cols[1] || '',
+          artUrl
+        })
       }
       continue
     }
@@ -146,7 +150,8 @@ export function parseYtmSearch(data, query) {
 }
 
 export function parseYtmArtistPage(data, browseId, fallbackName = '') {
-  const hdr = data?.header?.musicImmersiveHeaderRenderer || data?.header?.musicVisualHeaderRenderer || {}
+  const hdr =
+    data?.header?.musicImmersiveHeaderRenderer || data?.header?.musicVisualHeaderRenderer || {}
   const artistName = textRuns(hdr?.title).trim() || fallbackName
   const radioEp = hdr?.startRadioButton?.buttonRenderer?.navigationEndpoint?.watchEndpoint || {}
   const songNodes = []
@@ -236,7 +241,13 @@ export function parseYtmAlbumPage(data, browseId, fallbackArtist = '', fallbackT
     .map((n) => {
       const s = parseResponsiveSong(n)
       return s
-        ? { ...s, artist: s.artist || albumArtist, album: albumTitle, albumBrowseId: browseId, artUrl: s.artUrl || artUrl }
+        ? {
+            ...s,
+            artist: s.artist || albumArtist,
+            album: albumTitle,
+            albumBrowseId: browseId,
+            artUrl: s.artUrl || artUrl
+          }
         : null
     })
     .filter(Boolean)
@@ -351,7 +362,13 @@ export function assembleMusicBuckets(mood, query, buckets, source) {
     const paKey = pa.toLowerCase()
     if (artists.length < 8 && paKey && !seenA.has(paKey)) {
       seenA.add(paKey)
-      artists.push({ browseId: '', name: pa, genre: row.genre, subscribers: '', artUrl: row.artUrl })
+      artists.push({
+        browseId: '',
+        name: pa,
+        genre: row.genre,
+        subscribers: '',
+        artUrl: row.artUrl
+      })
     }
     const sKey = `${row.artist.toLowerCase()}::${row.title.toLowerCase()}`
     if (songs.length < 12 && !seenS.has(sKey)) {

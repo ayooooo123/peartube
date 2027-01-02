@@ -10,7 +10,8 @@ import { buildSyntheticMkv, createLocalSwarm } from './e2e_unified/lib/local-tor
 import { startTestnet } from './e2e_unified/lib/relay-harness.mjs'
 import { apiJson as fetchJson, listenHttp, sendJson, waitFor } from './helpers/common.mjs'
 
-const apiJson = (baseUrl, path, opts = {}) => fetchJson(baseUrl, path, { ...opts, timeoutMs: 20_000 })
+const apiJson = (baseUrl, path, opts = {}) =>
+  fetchJson(baseUrl, path, { ...opts, timeoutMs: 20_000 })
 
 function buildTorznabXml({ title, infoHash, trackerUrl, size, seeders }) {
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -119,13 +120,21 @@ function createUnifiedMockServer(torrentFixture, mediaBytes) {
       return sendJson(
         res,
         debridCached
-          ? { [hash]: { rd: [{ 1: { filename: torrentFixture.filename, filesize: mediaBytes.length } }] } }
+          ? {
+              [hash]: {
+                rd: [{ 1: { filename: torrentFixture.filename, filesize: mediaBytes.length } }]
+              }
+            }
           : {}
       )
     }
     if (u.pathname === '/rd/torrents/addMagnet' && req.method === 'POST') {
       counts.debridAdd += 1
-      return sendJson(res, debridCached ? { id: 'rd-1' } : { error: 'not cached' }, debridCached ? 201 : 404)
+      return sendJson(
+        res,
+        debridCached ? { id: 'rd-1' } : { error: 'not cached' },
+        debridCached ? 201 : 404
+      )
     }
     if (u.pathname === '/media/matrix.mkv') {
       res.writeHead(200, {
@@ -194,14 +203,32 @@ test('JS unified /v1/external cascade, capabilities, dedup, auto-publish, privat
   )
   testnet = await startTestnet(2)
 
-  nodeA = await createNode({ storage: join(dir, 'node-a'), keyPair: null, bootstrap: testnet.bootstrapList })
-  nodeB = await createNode({ storage: join(dir, 'node-b'), keyPair: null, bootstrap: testnet.bootstrapList })
+  nodeA = await createNode({
+    storage: join(dir, 'node-a'),
+    keyPair: null,
+    bootstrap: testnet.bootstrapList
+  })
+  nodeB = await createNode({
+    storage: join(dir, 'node-b'),
+    keyPair: null,
+    bootstrap: testnet.bootstrapList
+  })
   nodeB.setTrustedTrackers?.([nodeA.trackerKey])
   nodeA.serveMagnetIndex(true)
   nodeB.serveMagnetIndex(true)
 
-  apiA = await openPeerApi({ node: nodeA, storage: join(dir, 'api-a'), preferredPort: 0, allowPrivateUrls: true })
-  apiB = await openPeerApi({ node: nodeB, storage: join(dir, 'api-b'), preferredPort: 0, allowPrivateUrls: true })
+  apiA = await openPeerApi({
+    node: nodeA,
+    storage: join(dir, 'api-a'),
+    preferredPort: 0,
+    allowPrivateUrls: true
+  })
+  apiB = await openPeerApi({
+    node: nodeB,
+    storage: join(dir, 'api-b'),
+    preferredPort: 0,
+    allowPrivateUrls: true
+  })
 
   const capInit = await apiJson(apiA.url, '/v1/external/config')
   assert.equal(capInit.status, 200)
@@ -260,7 +287,7 @@ test('JS unified /v1/external cascade, capabilities, dedup, auto-publish, privat
     assert.equal(Object.hasOwn(torCand, secretKey), false, `candidate must strip ${secretKey}`)
   }
   assert.ok(
-    torCand.trackers.every(tr => !tr.includes('passkey=') && !tr.includes('token=')),
+    torCand.trackers.every((tr) => !tr.includes('passkey=') && !tr.includes('token=')),
     'secret query params stripped from returned candidate trackers'
   )
 
@@ -280,7 +307,11 @@ test('JS unified /v1/external cascade, capabilities, dedup, auto-publish, privat
   assert.equal(sB.status, 200)
   assert.ok(sB.data.counts.p2pMagnets >= 1)
   const deduped = sB.data.candidates.filter((c) => c.infoHash === fixture.infoHash)
-  assert.equal(deduped.length, 1, 'P2P magnet + external indexer candidates deduplicated by infoHash:fileIdx')
+  assert.equal(
+    deduped.length,
+    1,
+    'P2P magnet + external indexer candidates deduplicated by infoHash:fileIdx'
+  )
 
   await apiJson(apiA.url, '/v1/external/config', {
     method: 'PUT',
@@ -429,9 +460,15 @@ test('JS unified multi-file Stremio + Torznab same-infoHash candidates yield dis
   assert.equal(res0.status, 200)
   assert.equal(res0.data.filename, 'MultiFile.S01E01.mkv')
   assert.equal(res0.data.sizeBytes, ep1Bytes.length)
-  const stream0 = await fetch(`${api.url}${res0.data.streamUrl}`, { signal: AbortSignal.timeout(20_000) })
+  const stream0 = await fetch(`${api.url}${res0.data.streamUrl}`, {
+    signal: AbortSignal.timeout(20_000)
+  })
   assert.equal(stream0.status, 200)
-  assert.deepEqual(Buffer.from(await stream0.arrayBuffer()), ep1Bytes, 'c0 must stream fileIdx 0 bytes')
+  assert.deepEqual(
+    Buffer.from(await stream0.arrayBuffer()),
+    ep1Bytes,
+    'c0 must stream fileIdx 0 bytes'
+  )
 
   const res1 = await apiJson(api.url, '/v1/external/resolve', {
     method: 'POST',
@@ -440,9 +477,15 @@ test('JS unified multi-file Stremio + Torznab same-infoHash candidates yield dis
   assert.equal(res1.status, 200)
   assert.equal(res1.data.filename, 'MultiFile.S01E02.mkv')
   assert.equal(res1.data.sizeBytes, ep2Bytes.length)
-  const stream1 = await fetch(`${api.url}${res1.data.streamUrl}`, { signal: AbortSignal.timeout(20_000) })
+  const stream1 = await fetch(`${api.url}${res1.data.streamUrl}`, {
+    signal: AbortSignal.timeout(20_000)
+  })
   assert.equal(stream1.status, 200)
-  assert.deepEqual(Buffer.from(await stream1.arrayBuffer()), ep2Bytes, 'c1 must stream fileIdx 1 bytes')
+  assert.deepEqual(
+    Buffer.from(await stream1.arrayBuffer()),
+    ep2Bytes,
+    'c1 must stream fileIdx 1 bytes'
+  )
 
   const merged = mergeCandidateSources(
     [
@@ -476,44 +519,51 @@ test('JS unified multi-file Stremio + Torznab same-infoHash candidates yield dis
 test('JS unified Stremio fileIdx -1 normalizes to null (standalone and merged with Torznab) and streams via embedded BitTorrent', async (t) => {
   const standaloneBytes = buildSyntheticMkv(65_536, 33)
   const mergedBytes = buildSyntheticMkv(73_728, 44)
-  const { api, fixStandalone, fixMerged } = await setupStremioTorznabEnv(t, 'peartube-ext-negidx-', {
-    buildMock(swarm) {
-      const fStandalone = swarm.addTorrentFixture({
-        files: [{ path: 'NegIdx.Standalone.1080p.mkv', data: standaloneBytes }]
-      })
-      const fMerged = swarm.addTorrentFixture({
-        files: [{ path: 'NegIdx.Merged.1080p.mkv', data: mergedBytes }]
-      })
-      return {
-        extra: { fixStandalone: fStandalone, fixMerged: fMerged },
-        streams: [
-          {
-            name: 'NegStremio\n1080p',
-            title: 'NegIdx.Standalone.1080p.mkv',
-            infoHash: fStandalone.infoHash.toUpperCase(),
-            fileIdx: -1,
-            sources: [`tracker:${swarm.trackerUrl}`],
-            behaviorHints: { filename: 'NegIdx.Standalone.1080p.mkv', videoSize: standaloneBytes.length }
-          },
-          {
-            name: 'NegStremio\n1080p',
+  const { api, fixStandalone, fixMerged } = await setupStremioTorznabEnv(
+    t,
+    'peartube-ext-negidx-',
+    {
+      buildMock(swarm) {
+        const fStandalone = swarm.addTorrentFixture({
+          files: [{ path: 'NegIdx.Standalone.1080p.mkv', data: standaloneBytes }]
+        })
+        const fMerged = swarm.addTorrentFixture({
+          files: [{ path: 'NegIdx.Merged.1080p.mkv', data: mergedBytes }]
+        })
+        return {
+          extra: { fixStandalone: fStandalone, fixMerged: fMerged },
+          streams: [
+            {
+              name: 'NegStremio\n1080p',
+              title: 'NegIdx.Standalone.1080p.mkv',
+              infoHash: fStandalone.infoHash.toUpperCase(),
+              fileIdx: -1,
+              sources: [`tracker:${swarm.trackerUrl}`],
+              behaviorHints: {
+                filename: 'NegIdx.Standalone.1080p.mkv',
+                videoSize: standaloneBytes.length
+              }
+            },
+            {
+              name: 'NegStremio\n1080p',
+              title: 'NegIdx.Merged.1080p.mkv',
+              infoHash: fMerged.infoHash.toUpperCase(),
+              fileIdx: -1,
+              sources: [`tracker:${swarm.trackerUrl}`],
+              behaviorHints: { filename: 'NegIdx.Merged.1080p.mkv', videoSize: mergedBytes.length }
+            }
+          ],
+          torznabXml: buildTorznabXml({
             title: 'NegIdx.Merged.1080p.mkv',
             infoHash: fMerged.infoHash.toUpperCase(),
-            fileIdx: -1,
-            sources: [`tracker:${swarm.trackerUrl}`],
-            behaviorHints: { filename: 'NegIdx.Merged.1080p.mkv', videoSize: mergedBytes.length }
-          }
-        ],
-        torznabXml: buildTorznabXml({
-          title: 'NegIdx.Merged.1080p.mkv',
-          infoHash: fMerged.infoHash.toUpperCase(),
-          trackerUrl: swarm.trackerUrl,
-          size: mergedBytes.length,
-          seeders: 12
-        })
+            trackerUrl: swarm.trackerUrl,
+            size: mergedBytes.length,
+            seeders: 12
+          })
+        }
       }
     }
-  })
+  )
 
   const searchRes = await apiJson(api.url, '/v1/external/search', {
     method: 'POST',
@@ -521,7 +571,9 @@ test('JS unified Stremio fileIdx -1 normalizes to null (standalone and merged wi
   })
   assert.equal(searchRes.status, 200)
 
-  const standaloneMatches = searchRes.data.candidates.filter((c) => c.infoHash === fixStandalone.infoHash)
+  const standaloneMatches = searchRes.data.candidates.filter(
+    (c) => c.infoHash === fixStandalone.infoHash
+  )
   assert.equal(standaloneMatches.length, 1)
   const candStandalone = standaloneMatches[0]
   assert.equal(candStandalone.fileIdx, null, 'standalone Stremio fileIdx -1 must normalize to null')
@@ -529,7 +581,11 @@ test('JS unified Stremio fileIdx -1 normalizes to null (standalone and merged wi
   const mergedMatches = searchRes.data.candidates.filter((c) => c.infoHash === fixMerged.infoHash)
   assert.equal(mergedMatches.length, 1, 'Stremio fileIdx -1 and Torznab fileIdx null must merge')
   const candMerged = mergedMatches[0]
-  assert.equal(candMerged.fileIdx, null, 'merged Stremio fileIdx -1 + Torznab fileIdx null must normalize to null')
+  assert.equal(
+    candMerged.fileIdx,
+    null,
+    'merged Stremio fileIdx -1 + Torznab fileIdx null must normalize to null'
+  )
 
   for (const [cand, expectedBytes, label] of [
     [candStandalone, standaloneBytes, 'standalone'],
@@ -542,9 +598,15 @@ test('JS unified Stremio fileIdx -1 normalizes to null (standalone and merged wi
     assert.equal(resolved.status, 200, `${label} resolve must return 200`)
     assert.equal(resolved.data.kind, 'stream')
     assert.equal(resolved.data.sizeBytes, expectedBytes.length)
-    const streamRes = await fetch(`${api.url}${resolved.data.streamUrl}`, { signal: AbortSignal.timeout(20_000) })
+    const streamRes = await fetch(`${api.url}${resolved.data.streamUrl}`, {
+      signal: AbortSignal.timeout(20_000)
+    })
     assert.equal(streamRes.status, 200)
-    assert.deepEqual(Buffer.from(await streamRes.arrayBuffer()), expectedBytes, `${label} must stream exact bytes`)
+    assert.deepEqual(
+      Buffer.from(await streamRes.arrayBuffer()),
+      expectedBytes,
+      `${label} must stream exact bytes`
+    )
   }
 
   const negMerged = mergeCandidateSources(

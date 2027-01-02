@@ -34,7 +34,8 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
   let generation = { endedBy: '', ch: null }
   let connecting = null
 
-  const endError = ({ endedBy }) => (endedBy === 'vault_locked' ? lockedVaultError() : codedError(endedBy))
+  const endError = ({ endedBy }) =>
+    endedBy === 'vault_locked' ? lockedVaultError() : codedError(endedBy)
 
   function endCurrent(reason) {
     const { ch } = generation
@@ -60,7 +61,12 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     zeroizeBuf(cur.nonceC)
   }
 
-  function failSession(cur, step, reason, { notifyPeerReason = '', rolledBack = false, role = '' } = {}) {
+  function failSession(
+    cur,
+    step,
+    reason,
+    { notifyPeerReason = '', rolledBack = false, role = '' } = {}
+  ) {
     cleanup(cur, { notifyPeerReason })
     emitEvent({
       type: 'failed',
@@ -75,7 +81,8 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
 
   const unsubLock = ctx.identity.onVaultLock(() => {
     endCurrent('vault_locked')
-    if (accepting) failSession(accepting, 'vault', 'vault_locked', { notifyPeerReason: 'vault_locked' })
+    if (accepting)
+      failSession(accepting, 'vault', 'vault_locked', { notifyPeerReason: 'vault_locked' })
   })
 
   async function accept({ uri = '', phoneName = '', deviceName = '', timeoutMs = 120_000 } = {}) {
@@ -181,7 +188,10 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
         break
       }
 
-      if (typeof ack?.error === 'string' && b4a.byteLength(ack.error) > PAIR_CANDIDATE_MAX_ERROR_BYTES)
+      if (
+        typeof ack?.error === 'string' &&
+        b4a.byteLength(ack.error) > PAIR_CANDIDATE_MAX_ERROR_BYTES
+      )
         throw codedError('error_too_long')
       if (!ack?.accepted) throw codedError(ack?.error || 'offer_rejected')
       if (
@@ -401,7 +411,8 @@ export function createCandidateDialer(ctx, { notify, emitEvent } = {}) {
     cancel: (reason = 'cancelled') => {
       const cleanReason = capUtf8Bytes(reason, PAIR_CANDIDATE_MAX_ERROR_BYTES)
       endCurrent(cleanReason)
-      if (accepting) failSession(accepting, 'cancelled', cleanReason, { notifyPeerReason: cleanReason })
+      if (accepting)
+        failSession(accepting, 'cancelled', cleanReason, { notifyPeerReason: cleanReason })
     },
     status,
     hasAccepting: () => Boolean(accepting),

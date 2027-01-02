@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import {
   closeSync,
   copyFileSync,
@@ -9,7 +9,6 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
-  readSync,
   readdirSync,
   renameSync,
   rmdirSync,
@@ -17,9 +16,17 @@ import {
   statSync,
   writeFileSync
 } from 'node:fs'
-import process from 'node:process'
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
-import b4a from 'b4a'
+import {
+  copyDigest,
+  fileIdentity,
+  found,
+  heldByPlan,
+  holdsCopy,
+  identityAt,
+  setIdentity,
+  stampAt
+} from './soulseek-file-identity.js'
 import { ID } from '../protocol.js'
 import { ALBUM_PIN, freePath, freePaths, noteMirrored } from './staging.js'
 import { syncParentDir, writeJsonState } from '../state-file.js'
@@ -31,71 +38,6 @@ const PART_NAME_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 const PART_OWNER = 'owner'
 const PART_FILE = 'part'
 const PART_INTO = 'into'
-
-// A cross-volume copy changes inode. Record its content before publishing the copy.
-function copyDigest(path) {
-  const hash = createHash('sha256')
-  const buf = b4a.alloc(64 * 1024)
-  const fd = openSync(path, 'r')
-  try {
-    let offset = 0
-    for (;;) {
-      const n = readSync(fd, buf, 0, buf.length, offset)
-      if (!n) return hash.digest('hex')
-      hash.update(buf.subarray(0, n))
-      offset += n
-    }
-  } finally {
-    closeSync(fd)
-  }
-}
-
-// Match native dev:ino only when both numbers are exact; renames preserve this identity.
-function fileIdentity(path) {
-  try {
-    return identityAt(path)
-  } catch {
-    return undefined
-  }
-}
-
-function stampAt(path) {
-  const st = lstatSync(path)
-  return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`
-}
-
-// An in-place edit preserves the inode, so check the digest and reject edits during the read.
-function holdsCopy(path, sha256) {
-  if (typeof sha256 !== 'string') return false
-  const before = stampAt(path)
-  return copyDigest(path) === sha256 && stampAt(path) === before
-}
-
-// Once an edit invalidates a claim, never reclaim that file by inode alone.
-function heldByPlan(p, planned) {
-  if (typeof p.identity !== 'string' || identityAt(planned) !== p.identity) return false
-  if (holdsCopy(planned, p.sha256)) return true
-  delete p.identity
-  return false
-}
-
-function identityAt(path) {
-  if (process.platform === 'win32') return undefined
-  const st = found(() => lstatSync(path))
-  if (!st?.isFile() || !Number.isSafeInteger(st.dev) || !Number.isSafeInteger(st.ino))
-    return undefined
-  return `${st.dev}:${st.ino}`
-}
-
-// Only ENOENT proves absence. I/O failures must leave the recovery record intact.
-function found(read) {
-  try {
-    return read()
-  } catch (err) {
-    if (err?.code === 'ENOENT') return null
-    throw err
-  }
-}
 
 function isThere(path) {
   return found(() => statSync(path)) !== null
@@ -112,11 +54,6 @@ function hasEntries(path) {
   } catch {
     return false
   }
-}
-
-function setIdentity(p, identity) {
-  if (identity) p.identity = identity
-  else delete p.identity
 }
 
 // Publish without replacing a racing file. Cross-device copies keep a recovery note until listed.

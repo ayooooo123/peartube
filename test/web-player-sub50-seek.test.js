@@ -106,7 +106,12 @@ function loadWorkerSandbox({ fetchImpl, xhrFactory } = {}) {
     }
   }
 
-  const { ctx: sandbox, selfObj, posted, evalInWorker } = createWorkerSandbox({
+  const {
+    ctx: sandbox,
+    selfObj,
+    posted,
+    evalInWorker
+  } = createWorkerSandbox({
     perfNow: () => 1000,
     fetchImpl:
       fetchImpl ||

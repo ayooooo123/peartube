@@ -256,12 +256,15 @@ export class CastClient extends EventEmitter {
 
   request(destination, namespace, payload, timeoutMs = 10000) {
     const requestId = ++this.requestId
-    return this.awaitMessage((msg) => (msg.payload?.requestId === requestId ? msg.payload : undefined), {
-      timeoutMs,
-      closeMsg: `Cast connection closed while waiting for ${payload.type}`,
-      timeoutMsg: `no reply to ${payload.type} (requestId ${requestId}) in ${timeoutMs} ms`,
-      onReady: () => this.send(destination, namespace, { ...payload, requestId })
-    })
+    return this.awaitMessage(
+      (msg) => (msg.payload?.requestId === requestId ? msg.payload : undefined),
+      {
+        timeoutMs,
+        closeMsg: `Cast connection closed while waiting for ${payload.type}`,
+        timeoutMsg: `no reply to ${payload.type} (requestId ${requestId}) in ${timeoutMs} ms`,
+        onReady: () => this.send(destination, namespace, { ...payload, requestId })
+      }
+    )
   }
 
   waitFor(match, timeoutMs, label) {
@@ -314,7 +317,8 @@ export function parseReceiverStatus(status) {
 export function launchGate(status, { tvConfirmed = false } = {}) {
   const apps = status?.applications ?? []
   const reasons = []
-  const appsOk = apps.length === 1 && apps[0].appId === APP.BACKDROP && apps[0].isIdleScreen === true
+  const appsOk =
+    apps.length === 1 && apps[0].appId === APP.BACKDROP && apps[0].isIdleScreen === true
   if (!appsOk) {
     const desc = apps
       .map((a) => `${a.appId} ${a.displayName}${a.isIdleScreen ? ' (idle screen)' : ''}`)
@@ -332,7 +336,9 @@ export function launchGate(status, { tvConfirmed = false } = {}) {
     cec = 'on-and-active'
   } else {
     cec = 'standby-or-other-input'
-    reasons.push(`HDMI-CEC reports isStandBy=${status.isStandBy} isActiveInput=${status.isActiveInput}`)
+    reasons.push(
+      `HDMI-CEC reports isStandBy=${status.isStandBy} isActiveInput=${status.isActiveInput}`
+    )
   }
   return { ok: reasons.length === 0, appsOk, cec, reasons }
 }

@@ -70,7 +70,8 @@ function existingTrackSize(tmpDest, item, completedFiles, destName) {
   try {
     existingSize = statSync(tmpDest).size || 0
   } catch (err) {
-    if (err?.code !== 'ENOENT') logger.debug('soulseek existingTrackSize stat failed:', err?.message || err)
+    if (err?.code !== 'ENOENT')
+      logger.debug('soulseek existingTrackSize stat failed:', err?.message || err)
     return 0
   }
   const recordedDone = completedFiles.includes(destName)
@@ -84,7 +85,8 @@ function statSizeOrPart(dest) {
   try {
     return statSync(dest).size || 0
   } catch (err) {
-    if (err?.code !== 'ENOENT') logger.debug('soulseek persisted track stat failed:', err?.message || err)
+    if (err?.code !== 'ENOENT')
+      logger.debug('soulseek persisted track stat failed:', err?.message || err)
     return partLen(dest)
   }
 }
@@ -393,10 +395,7 @@ export function createSoulseekPlugin({
     throw httpErr('Soulseek is not configured', 400)
   }
   const probeAddon = () =>
-    ensureAddon().then(
-      () => onchange?.(),
-      logQuiet('soulseek addon probe failed:')
-    )
+    ensureAddon().then(() => onchange?.(), logQuiet('soulseek addon probe failed:'))
   const runJobAsync = (id, clientArg, ctx) =>
     executeJob(id, clientArg, ctx).catch(logQuiet(`soulseek job ${id} failed:`))
   const { placeDownloads, recoverPlacement } = createPlacement({

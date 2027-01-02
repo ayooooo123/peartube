@@ -35,7 +35,12 @@ async function loadSafeDirScan() {
   }
 }
 
-async function replicateBlobs(srcNode, dstNode, hexes, { viaBlobCore = false, flushDst = false } = {}) {
+async function replicateBlobs(
+  srcNode,
+  dstNode,
+  hexes,
+  { viaBlobCore = false, flushDst = false } = {}
+) {
   const srcStore = srcNode.openStoreSession()
   const dstStore = dstNode.openStoreSession()
   const s1 = srcStore.replicate(true)
@@ -128,7 +133,9 @@ test(
     let pub = null
     let viewer = null
     t.after(async () => {
-      await closeAll(viewer && (() => viewer.close()), pub && (() => pub.close()), () => testnet.destroy())
+      await closeAll(viewer && (() => viewer.close()), pub && (() => pub.close()), () =>
+        testnet.destroy()
+      )
       rmSync(temp, { recursive: true, force: true })
     })
 
@@ -498,7 +505,9 @@ test(
         { id: 'imdb:tt9900013', title: 'Ceiling Victim 2 Warmed' },
         Readable.from([randomBytes(VIDEO_BYTES)])
       )
-      await replicateBlobs(pub, viewer, [v1Announced.blobs, v2Announced.blobs], { viaBlobCore: true })
+      await replicateBlobs(pub, viewer, [v1Announced.blobs, v2Announced.blobs], {
+        viaBlobCore: true
+      })
       const [c1, c2] = await Promise.all([
         viewer.blobCore(v1Announced.blobs),
         viewer.blobCore(v2Announced.blobs)
@@ -687,7 +696,9 @@ test(
     let pub = null
     let viewer = null
     t.after(async () => {
-      await closeAll(viewer && (() => viewer.close()), pub && (() => pub.close()), () => testnet.destroy())
+      await closeAll(viewer && (() => viewer.close()), pub && (() => pub.close()), () =>
+        testnet.destroy()
+      )
       rmSync(temp, { recursive: true, force: true })
     })
 

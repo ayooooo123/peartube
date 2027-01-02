@@ -1529,12 +1529,13 @@ export async function createBlobs(ctx) {
   }
 
   function gcStorage({ full = false, streaming = false } = {}) {
-    return enqueueGc((cs) => () =>
-      cs.compact({
-        exclusive: false,
-        blobGarbageCollectionPolicy: 2,
-        bottommostLevelCompaction: full && !streaming ? 2 : 0
-      })
+    return enqueueGc(
+      (cs) => () =>
+        cs.compact({
+          exclusive: false,
+          blobGarbageCollectionPolicy: 2,
+          bottommostLevelCompaction: full && !streaming ? 2 : 0
+        })
     )
   }
 

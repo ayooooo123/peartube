@@ -112,7 +112,9 @@ export function createDiscoverMusic({
     )
     const itRows = parseItunesTrackRows(it)
     if (itRows.length) return { rows: itRows, source: 'itunes' }
-    const dz = await getJson(`${deezerBase.replace(/\/+$/, '')}/search/track?q=${enc}&limit=${limit}`)
+    const dz = await getJson(
+      `${deezerBase.replace(/\/+$/, '')}/search/track?q=${enc}&limit=${limit}`
+    )
     return { rows: parseDeezerTrackRows(dz), source: 'deezer' }
   }
 
@@ -127,7 +129,14 @@ export function createDiscoverMusic({
       const alKey = `${artist.toLowerCase()}::${title.toLowerCase()}`
       if (!seenAl.has(alKey)) {
         seenAl.add(alKey)
-        albums.push({ browseId: '', title, artist, year: year ? String(year) : '', subtitle: artist, artUrl })
+        albums.push({
+          browseId: '',
+          title,
+          artist,
+          year: year ? String(year) : '',
+          subtitle: artist,
+          artUrl
+        })
       }
       if (artist && !seenA.has(artist.toLowerCase())) {
         seenA.add(artist.toLowerCase())
@@ -165,17 +174,28 @@ export function createDiscoverMusic({
         list = await meta.getList('album', 'featured').catch(logErr('p2p featured list', null))
       }
       for (const c of list?.cards || []) {
-        addCard(c.title, String(c.subtitle || '').trim(), c.year, c.posterHash, c.genres?.[0] || 'Music')
+        addCard(
+          c.title,
+          String(c.subtitle || '').trim(),
+          c.year,
+          c.posterHash,
+          c.genres?.[0] || 'Music'
+        )
       }
     }
-    return artists.length || albums.length ? { mood, query, artists, songs: [], albums, source: 'p2p' } : null
+    return artists.length || albums.length
+      ? { mood, query, artists, songs: [], albums, source: 'p2p' }
+      : null
   }
 
   async function discoverMusic(
     { mood = 'featured', query = '', seedArtists = [], skipLocalMeta = false } = {},
     { meta = null, clearnetBlocked = false } = {}
   ) {
-    const cleanMood = String(mood || 'featured').trim().toLowerCase() || 'featured'
+    const cleanMood =
+      String(mood || 'featured')
+        .trim()
+        .toLowerCase() || 'featured'
     const cleanQuery = String(query || '').trim()
     if (!skipLocalMeta && meta) {
       const p2p = await p2pMusicDiscover(meta, cleanMood, cleanQuery)
@@ -246,7 +266,12 @@ export function createDiscoverMusic({
         seedList.map((term) => fetchItunesOrDeezer(term, { artistTerm: true, limit: 10 }))
       )
       const source = fetched.find((f) => f.rows.length)?.source || 'itunes'
-      result = assembleMusicBuckets(cleanMood, cleanQuery, fetched.map((f) => f.rows), source)
+      result = assembleMusicBuckets(
+        cleanMood,
+        cleanQuery,
+        fetched.map((f) => f.rows),
+        source
+      )
     }
 
     if (result.artists.length || result.songs.length || result.albums.length) {
@@ -311,7 +336,15 @@ export function createDiscoverMusic({
   }
 
   async function musicRadio(
-    { seedVideoId = '', playlistId = '', params = '', artist = '', title = '', excludeVideoIds = [], limit = 20 } = {},
+    {
+      seedVideoId = '',
+      playlistId = '',
+      params = '',
+      artist = '',
+      title = '',
+      excludeVideoIds = [],
+      limit = 20
+    } = {},
     { clearnetBlocked = false } = {}
   ) {
     if (clearnetBlocked) return { tracks: [] }
@@ -357,7 +390,8 @@ export function createDiscoverMusic({
     let vid = String(videoId || '').trim()
     if (!VIDEO_ID_RE.test(vid)) {
       const q = [artist, title].filter(Boolean).join(' ').trim()
-      if (q.length < 2) return emptyAudioReply('', '', 'youtube', 'videoId or artist/title is required')
+      if (q.length < 2)
+        return emptyAudioReply('', '', 'youtube', 'videoId or artist/title is required')
       const found = await searchYoutubeInnerTube(`${q} official audio`, fetchBytes, () => '', {
         limit: 6,
         apiBase: youtubeSiteBase
@@ -392,7 +426,13 @@ export function createDiscoverMusic({
       }
     } catch (err) {
       const msg = err?.message || String(err)
-      return emptyAudioReply(vid, watchUrl, 'youtube', msg, /bot|sign in|403|429|blocked/i.test(msg))
+      return emptyAudioReply(
+        vid,
+        watchUrl,
+        'youtube',
+        msg,
+        /bot|sign in|403|429|blocked/i.test(msg)
+      )
     }
   }
 

@@ -8,12 +8,7 @@ import { encodeId, encodeUint, encodeVintSize } from '../../src/virtual-webm.js'
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-export async function until(
-  fn,
-  msOrLabel = 120_000,
-  labelOrMs = 'condition',
-  intervalMs = 100
-) {
+export async function until(fn, msOrLabel = 120_000, labelOrMs = 'condition', intervalMs = 100) {
   const isLabelFirst = typeof msOrLabel === 'string'
   const ms = isLabelFirst ? (typeof labelOrMs === 'number' ? labelOrMs : 60_000) : msOrLabel
   const label = isLabelFirst ? msOrLabel : labelOrMs

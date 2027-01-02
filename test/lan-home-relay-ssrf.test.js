@@ -208,7 +208,13 @@ test('runExternalConnectionTest allows LAN homeRelay and indexers while still bl
       return sendJson(res, { id: 'lan.stremio', name: 'LanStremio', version: '1.0.0' })
     if (u.pathname === '/stremio/stream/movie/tt0133093.json') {
       return sendJson(res, {
-        streams: [{ name: 'LanDirect', title: 'LAN Direct Stream 1080p', url: 'https://cdn.example.com/movie.mkv' }]
+        streams: [
+          {
+            name: 'LanDirect',
+            title: 'LAN Direct Stream 1080p',
+            url: 'https://cdn.example.com/movie.mkv'
+          }
+        ]
       })
     }
     if (u.pathname === '/torznab') {
@@ -229,7 +235,9 @@ test('runExternalConnectionTest allows LAN homeRelay and indexers while still bl
   })
   t.after(() => closeHttpServer(srv))
   const baseUrl = `http://${lanIp}:${srv.address().port}`
-  const lanTz = [{ id: 'lan-tz', type: 'torznab', name: 'LanProwlarr', url: `${baseUrl}/torznab`, enabled: true }]
+  const lanTz = [
+    { id: 'lan-tz', type: 'torznab', name: 'LanProwlarr', url: `${baseUrl}/torznab`, enabled: true }
+  ]
 
   // Positive control: homeRelay test succeeds over LAN IP with allowPrivateUrls=false.
   let hrRes
@@ -275,12 +283,20 @@ test('runExternalConnectionTest allows LAN homeRelay and indexers while still bl
     (err) => err?.code === 'ERR_SSRF' && /private/.test(err.message)
   )
 
-  const allowedSearch = await searchIndexers(lanTz, { query: 'LAN Movie' }, { allowPrivate: false, allowLan: true })
+  const allowedSearch = await searchIndexers(
+    lanTz,
+    { query: 'LAN Movie' },
+    { allowPrivate: false, allowLan: true }
+  )
   assert.equal(allowedSearch.errors.length, 0)
   assert.equal(allowedSearch.candidates.length, 1)
   assert.equal(allowedSearch.candidates[0].infoHash, infoHash)
 
-  const blockedSearch = await searchIndexers(lanTz, { query: 'LAN Movie' }, { allowPrivate: false, allowLan: false })
+  const blockedSearch = await searchIndexers(
+    lanTz,
+    { query: 'LAN Movie' },
+    { allowPrivate: false, allowLan: false }
+  )
   assert.equal(blockedSearch.candidates.length, 0)
   assert.equal(blockedSearch.errors.length, 1)
   assert.match(blockedSearch.errors[0].error, /private/)

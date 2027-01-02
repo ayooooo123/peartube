@@ -38,12 +38,10 @@ const REPLICA_LOOKUP_AFTER_MS = 5000
 const ACTIVE_JOB_STATUSES = new Set(['queued', 'copying', 'running', 'announcing'])
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const httpErr = (msg, status) => Object.assign(new Error(msg), { status })
-const logQuiet =
-  (label, fallback) =>
-  (err) => {
-    logger.debug(label, err?.message || err)
-    return fallback
-  }
+const logQuiet = (label, fallback) => (err) => {
+  logger.debug(label, err?.message || err)
+  return fallback
+}
 function scaledSliceBytes(have, blockLength, size) {
   if (have >= blockLength) return size
   return have > 0 ? Math.min(size, Math.round((have / blockLength) * size)) : 0
@@ -629,7 +627,9 @@ export async function createMirrorHost({
       }
       const e = bySha.get(sha256)
       const op = e
-        ? await ctx.node.findEntry(e.key).catch(logQuiet('mirror feed copyOf findEntry failed:', null))
+        ? await ctx.node
+            .findEntry(e.key)
+            .catch(logQuiet('mirror feed copyOf findEntry failed:', null))
         : null
       return op?.blobs && op.blob && !op.wrappedKey && !op.epoch ? { ...op, key: e.key } : null
     }
@@ -863,7 +863,9 @@ export async function createMirrorHost({
     const channelItems = (
       await Promise.all(
         channelSources.map((s) =>
-          node.search(null, { source: s.key }).catch(logQuiet('mirror replicate channel search failed:', []))
+          node
+            .search(null, { source: s.key })
+            .catch(logQuiet('mirror replicate channel search failed:', []))
         )
       )
     ).flat()
@@ -928,7 +930,9 @@ export async function createMirrorHost({
     }
     for (const [hex, list] of byCore) {
       if (closed) break
-      const core = await node.blobCore(hex).catch(logQuiet('mirror replicate blobCore open failed:', null))
+      const core = await node
+        .blobCore(hex)
+        .catch(logQuiet('mirror replicate blobCore open failed:', null))
       if (!core) {
         skippedDead += list.length
         continue
@@ -972,7 +976,9 @@ export async function createMirrorHost({
           repState.skippedUnavailable = skippedDead
           continue
         }
-        const core = await node.blobCore(s.blobs).catch(logQuiet('mirror worker blobCore open failed:', null))
+        const core = await node
+          .blobCore(s.blobs)
+          .catch(logQuiet('mirror worker blobCore open failed:', null))
         if (!core) {
           skippedDead++
           repState.skippedUnavailable = skippedDead
@@ -1194,7 +1200,9 @@ export async function createMirrorHost({
             whole = false
             break
           }
-          const head = await readFirstBlock(entry).catch(logQuiet('mirror readFirstBlock failed:', null))
+          const head = await readFirstBlock(entry).catch(
+            logQuiet('mirror readFirstBlock failed:', null)
+          )
           if (!head) continue // not on this disk after all: the next run tries again
           mediaChecked.set(key, Boolean(mediaFormat(head)))
           checked++

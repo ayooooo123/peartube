@@ -61,25 +61,49 @@ async function startMockCinemeta(t, handler) {
 
 test('shuffleForSession is deterministic per (seed, scope) and pure', () => {
   const input = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-  const a1 = shuffleForSession(input, '42', 'home_trending_movies:skip:0')
-  const a2 = shuffleForSession(input, 42, 'home_trending_movies:skip:0')
-  const b = shuffleForSession(input, 42, 'home_trending_movies:skip:60')
-  const c = shuffleForSession(input, 99, 'home_trending_movies:skip:0')
-  const unshuffled = shuffleForSession(input, '', 'home_trending_movies:skip:0')
+  const pageScope = (skip) => ['home_trending_movies', 'skip', skip].join(':')
+  const firstPage = pageScope(0)
+  const a1 = shuffleForSession(input, '42', firstPage)
+  const a2 = shuffleForSession(input, 42, firstPage)
+  const b = shuffleForSession(input, 42, pageScope(60))
+  const c = shuffleForSession(input, 99, firstPage)
+  const unshuffled = shuffleForSession(input, '', firstPage)
 
   assert.deepEqual(a1, a2, 'same numeric/string seed & scope produce identical order')
   assert.notDeepEqual(a1, input, 'seeded shuffle permutes list')
   assert.notDeepEqual(a1, b, 'different scope produces different order')
   assert.notDeepEqual(a1, c, 'different seed produces different order')
   assert.deepEqual(unshuffled, input, 'empty seed preserves original order')
-  assert.deepEqual([...a1].sort((x, y) => x - y), input, 'shuffle is a bijection')
+  assert.deepEqual(
+    [...a1].sort((x, y) => x - y),
+    input,
+    'shuffle is a bijection'
+  )
 })
 
 test('deduplicateShelves and mergePageItems enforce zero duplicates across shelves', () => {
-  const i1 = { imdbId: 'tt0000001', id: 'imdb:tt0000001', type: 'movie', title: 'Alpha', year: 2020 }
+  const i1 = {
+    imdbId: 'tt0000001',
+    id: 'imdb:tt0000001',
+    type: 'movie',
+    title: 'Alpha',
+    year: 2020
+  }
   const i2 = { imdbId: 'tt0000002', id: 'imdb:tt0000002', type: 'movie', title: 'Beta', year: 2021 }
-  const i3 = { imdbId: 'tt0000003', id: 'imdb:tt0000003', type: 'movie', title: 'Gamma', year: 2022 }
-  const i4 = { imdbId: 'tt0000004', id: 'imdb:tt0000004', type: 'movie', title: 'Delta', year: 2023 }
+  const i3 = {
+    imdbId: 'tt0000003',
+    id: 'imdb:tt0000003',
+    type: 'movie',
+    title: 'Gamma',
+    year: 2022
+  }
+  const i4 = {
+    imdbId: 'tt0000004',
+    id: 'imdb:tt0000004',
+    type: 'movie',
+    title: 'Delta',
+    year: 2023
+  }
 
   const deduped = deduplicateShelves(
     [
@@ -148,9 +172,30 @@ test('rankGenreSimilar ranks shared genres, era, and rating above unrelated titl
     targetGenres: ['Sci-Fi', 'Action'],
     targetYear: 1999,
     candidates: [
-      { imdbId: 'tt0133093', type: 'movie', title: 'The Matrix', genres: ['Sci-Fi', 'Action'], year: 1999, rating: '8.7' },
-      { imdbId: 'tt0118929', type: 'movie', title: 'Dark City', genres: ['Sci-Fi', 'Action'], year: 1998, rating: '7.6' },
-      { imdbId: 'tt0100001', type: 'movie', title: 'Random Romcom', genres: ['Comedy', 'Romance'], year: 1965, rating: '5.8' }
+      {
+        imdbId: 'tt0133093',
+        type: 'movie',
+        title: 'The Matrix',
+        genres: ['Sci-Fi', 'Action'],
+        year: 1999,
+        rating: '8.7'
+      },
+      {
+        imdbId: 'tt0118929',
+        type: 'movie',
+        title: 'Dark City',
+        genres: ['Sci-Fi', 'Action'],
+        year: 1998,
+        rating: '7.6'
+      },
+      {
+        imdbId: 'tt0100001',
+        type: 'movie',
+        title: 'Random Romcom',
+        genres: ['Comedy', 'Romance'],
+        year: 1965,
+        rating: '5.8'
+      }
     ],
     sessionSeed: 'seed-1',
     limit: 10
@@ -287,9 +332,10 @@ test('HTTP and HRPC /v1/catalog/shelves, /v1/catalog/browse (seed), /v1/catalog/
   )
 
   // 2. POST single-shelf pagination with sibling exclusion
+  const skip = 0
   const pageRes = await reqJson(apiPort, 'POST', '/v1/catalog/shelves', {
     shelfId: 'home_scifi_movies',
-    skip: 0,
+    skip,
     seed: 'session-42',
     exclude: [sharedMovie.imdb_id]
   })
@@ -338,7 +384,11 @@ test('HTTP and HRPC /v1/catalog/shelves, /v1/catalog/browse (seed), /v1/catalog/
   )
 
   // 5. /v1/catalog/browse with seed deterministically shuffles
-  const b1 = await reqJson(apiPort, 'GET', '/v1/catalog/browse?type=movie&list=top&seed=abc&scope=grid')
+  const b1 = await reqJson(
+    apiPort,
+    'GET',
+    '/v1/catalog/browse?type=movie&list=top&seed=abc&scope=grid'
+  )
   const b2 = await commands.dispatchControl('catalog.browse', {
     type: 'movie',
     list: 'top',
@@ -402,7 +452,11 @@ test('HTTP and HRPC /v1/catalog/shelves, /v1/catalog/browse (seed), /v1/catalog/
     type: 'movie',
     genres: ['Sci-Fi']
   })
-  assert.equal(mock.hits.length, hitsBefore, 'similar fallback makes zero clearnet hits when blocked')
+  assert.equal(
+    mock.hits.length,
+    hitsBefore,
+    'similar fallback makes zero clearnet hits when blocked'
+  )
   assert.equal(p2pSimilar.source, 'p2p-only')
   assert.deepEqual(p2pSimilar.items, [])
 })

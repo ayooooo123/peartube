@@ -1892,7 +1892,9 @@ test('Saved here limits Watch details but not the same series opened from Find',
 })
 
 test('Saved here filters Tracks, Liked and Shuffle all within a partial album', async () => {
-  const results = ['Held', 'Remote'].map((name, i) => demoTrack(name, i, { cachedBytes: i ? 0 : 50 }))
+  const results = ['Held', 'Remote'].map((name, i) =>
+    demoTrack(name, i, { cachedBytes: i ? 0 : 50 })
+  )
   await withLibrary(results, async ({ send, evaluate, waitFor }, base) => {
     const url = base + '#listen/tracks'
     await send('Page.navigate', { url })

@@ -95,279 +95,310 @@ function makeRefreshSearchHarness(t, opts = {}) {
   }
 }
 
-test('global search finds and plays a film over LAN alone with no followed channels and no DHT', { timeout: 60_000 }, async (t) => {
-  const bus = mdnsBus()
-  const lanFactory = () => (kp) =>
-    createLan({ host: '127.0.0.1', keyPair: kp, adapter: bus(), dialAfter: 500 })
-  const closers = []
-  t.after(() => Promise.allSettled([...closers].reverse().map((close) => close())))
+test(
+  'global search finds and plays a film over LAN alone with no followed channels and no DHT',
+  { timeout: 60_000 },
+  async (t) => {
+    const bus = mdnsBus()
+    const lanFactory = () => (kp) =>
+      createLan({ host: '127.0.0.1', keyPair: kp, adapter: bus(), dialAfter: 500 })
+    const closers = []
+    t.after(() => Promise.allSettled([...closers].reverse().map((close) => close())))
 
-  const relay = await createNode({ storage: tmp(), bootstrap: [], lan: lanFactory() })
-  closers.push(() => relay.close())
-  const film = mkv(1024 * 1024 + 17)
-  const op = await relay.put({ id: 'imdb:tt0000101', title: 'Harbour Light' }, Readable.from([film]))
-  await relay.append(op)
-  relay.serveSearch({ isMedia: () => true })
+    const relay = await createNode({ storage: tmp(), bootstrap: [], lan: lanFactory() })
+    closers.push(() => relay.close())
+    const film = mkv(1024 * 1024 + 17)
+    const op = await relay.put(
+      { id: 'imdb:tt0000101', title: 'Harbour Light' },
+      Readable.from([film])
+    )
+    await relay.append(op)
+    relay.serveSearch({ isMedia: () => true })
 
-  let updates = 0
-  const searcher = await createNode({
-    storage: tmp(),
-    bootstrap: [],
-    lan: lanFactory(),
-    onchange: () => {
-      updates++
-    }
-  })
-  closers.push(() => searcher.close())
+    let updates = 0
+    const searcher = await createNode({
+      storage: tmp(),
+      bootstrap: [],
+      lan: lanFactory(),
+      onchange: () => {
+        updates++
+      }
+    })
+    closers.push(() => searcher.close())
 
-  assert.equal(searcher.status().lanPeers, 0)
+    assert.equal(searcher.status().lanPeers, 0)
 
-  const started = Date.now()
-  let rows = await searcher.searchGlobal({ query: 'Harbour Light' })
-  if (!rows.length) {
-    const deadline = Date.now() + 10_000
-    while (!rows.length && Date.now() < deadline) {
-      await sleep(200)
-      rows = await searcher.searchGlobal({ query: 'Harbour Light' })
-    }
-  }
-  assert.equal(rows.length, 1, `expected 1 LAN search hit (elapsed ${Date.now() - started}ms, updates=${updates})`)
-  assert.equal(rows[0].id, 'imdb:tt0000101')
-  assert.equal(rows[0].sha256, op.sha256)
-  assert.ok(searcher.status().lanPeers >= 1, 'searcher connected to the relay over LAN')
-
-  const opened = await searcher.openUri(rows[0].magnetUrl)
-  const res = await fetch(opened.entry.streamUrl)
-  assert.equal(res.status, 200)
-  const got = Buffer.from(await res.arrayBuffer())
-  assert.equal(sha(got), sha(film))
-})
-
-test('cold search returning empty still fires onUpdate when a LAN relay connects later', { timeout: 30_000 }, async (t) => {
-  const swarm = fakeSwarm()
-  const conns = new Set()
-  const listeners = new Set()
-  const lanConns = new Set()
-  const lanJoined = new Map()
-  let updates = 0
-  const gs = createGlobalSearch({
-    swarm,
-    peerConnections: () => conns,
-    connListeners: listeners,
-    isPrivate: () => false,
-    isLan: (c) => lanConns.has(c),
-    isSourcePeer: () => false,
-    joinLanTopic: (id, topic) => lanJoined.set(id, topic),
-    leaveLanTopic: (id) => lanJoined.delete(id),
-    publicEntries: async () => [],
-    onUpdate: () => {
-      updates++
-    }
-  })
-  t.after(() => gs.close())
-
-  const t0 = Date.now()
-  const first = await gs.searchGlobal({ query: 'harbour light' })
-  const elapsed = Date.now() - t0
-  assert.deepEqual(first, [])
-  assert.ok(elapsed >= 1800, `cold search returned too early (${elapsed}ms)`)
-  assert.ok(lanJoined.has('search:ask') && b4a.equals(lanJoined.get('search:ask'), SEARCH_TOPIC))
-
-  const [clientConn, serverConn] = await noisePair(t)
-  const uri = makeTestWatchUri('imdb:tt0000101', 'Harbour Light', 'a')
-  serveChannel(serverConn, {
-    spec: SEARCH,
-    label: 'Searcher',
-    handlers: { query: async () => ({ hits: [{ uri }] }) }
-  })
-  conns.add(clientConn)
-  lanConns.add(clientConn)
-  for (const fn of listeners) fn(clientConn)
-
-  const deadline = Date.now() + 3000
-  while (updates === 0 && Date.now() < deadline) await sleep(25)
-  assert.ok(updates >= 1, 'onUpdate must fire when a late hit arrives after an empty cold search')
-
-  const t1 = Date.now()
-  const second = await gs.searchGlobal({ query: 'harbour light' })
-  assert.equal(second.length, 1)
-  assert.equal(second[0].title, 'Harbour Light')
-  assert.ok(Date.now() - t1 < 300, 'follow-up after answered relay must return immediately')
-
-  gs.serve({ isMedia: () => true })
-  assert.ok(lanJoined.has('search:serve'))
-  gs.suspend()
-  assert.equal(lanJoined.has('search:ask'), false, 'suspend releases search:ask')
-  assert.equal(lanJoined.has('search:serve'), true, 'suspend keeps search:serve')
-  gs.serve(null)
-  assert.equal(lanJoined.has('search:serve'), false, 'serve(null) releases search:serve')
-})
-
-test('a failed search call does not count as answered or cut the collect window short', { timeout: 20_000 }, async (t) => {
-  const swarm = fakeSwarm()
-  const [clientConn, serverConn] = await noisePair(t)
-  serveChannel(serverConn, {
-    spec: SEARCH,
-    label: 'Searcher',
-    handlers: {
-      query: async () => {
-        throw new Error('busy')
+    const started = Date.now()
+    let rows = await searcher.searchGlobal({ query: 'Harbour Light' })
+    if (!rows.length) {
+      const deadline = Date.now() + 10_000
+      while (!rows.length && Date.now() < deadline) {
+        await sleep(200)
+        rows = await searcher.searchGlobal({ query: 'Harbour Light' })
       }
     }
-  })
-  const conns = new Set([clientConn])
-  const listeners = new Set()
-  const gs = createGlobalSearch({
-    swarm,
-    peerConnections: () => conns,
-    connListeners: listeners,
-    isPrivate: () => false,
-    isLan: () => true,
-    isSourcePeer: () => false,
-    publicEntries: async () => []
-  })
-  t.after(() => gs.close())
+    assert.equal(
+      rows.length,
+      1,
+      `expected 1 LAN search hit (elapsed ${Date.now() - started}ms, updates=${updates})`
+    )
+    assert.equal(rows[0].id, 'imdb:tt0000101')
+    assert.equal(rows[0].sha256, op.sha256)
+    assert.ok(searcher.status().lanPeers >= 1, 'searcher connected to the relay over LAN')
 
-  const started = Date.now()
-  const rows = await gs.searchGlobal({ query: 'harbour light' })
-  const elapsed = Date.now() - started
-  assert.deepEqual(rows, [])
-  assert.ok(elapsed >= 1800, `failed search call ended wait early (${elapsed}ms)`)
-})
+    const opened = await searcher.openUri(rows[0].magnetUrl)
+    const res = await fetch(opened.entry.streamUrl)
+    assert.equal(res.status, 200)
+    const got = Buffer.from(await res.arrayBuffer())
+    assert.equal(sha(got), sha(film))
+  }
+)
 
-test('global search refreshSession, fallbackRefresh past ASK_TOPIC, rollbackAsk, and refusedConns TTL', { timeout: 30_000 }, async (t) => {
-  const { gs, conns, setOnRefresh, getRefreshCalls, getLastLimit, emitTopicConn } =
-    makeRefreshSearchHarness(t, { refusedTtlMs: 2500 })
+test(
+  'cold search returning empty still fires onUpdate when a LAN relay connects later',
+  { timeout: 30_000 },
+  async (t) => {
+    const swarm = fakeSwarm()
+    const conns = new Set()
+    const listeners = new Set()
+    const lanConns = new Set()
+    const lanJoined = new Map()
+    let updates = 0
+    const gs = createGlobalSearch({
+      swarm,
+      peerConnections: () => conns,
+      connListeners: listeners,
+      isPrivate: () => false,
+      isLan: (c) => lanConns.has(c),
+      isSourcePeer: () => false,
+      joinLanTopic: (id, topic) => lanJoined.set(id, topic),
+      leaveLanTopic: (id) => lanJoined.delete(id),
+      publicEntries: async () => [],
+      onUpdate: () => {
+        updates++
+      }
+    })
+    t.after(() => gs.close())
 
-  const callCounts = []
-  const peerHandles = []
-  const connectTopicPeer = async (i, { hits = [], matchMid = '', refuse = false } = {}) => {
-    const { a, b } = await openNoisePair(t)
-    let calls = 0
-    let serving = !refuse
-    const stop = serveChannel(b, {
+    const t0 = Date.now()
+    const first = await gs.searchGlobal({ query: 'harbour light' })
+    const elapsed = Date.now() - t0
+    assert.deepEqual(first, [])
+    assert.ok(elapsed >= 1800, `cold search returned too early (${elapsed}ms)`)
+    assert.ok(lanJoined.has('search:ask') && b4a.equals(lanJoined.get('search:ask'), SEARCH_TOPIC))
+
+    const [clientConn, serverConn] = await noisePair(t)
+    const uri = makeTestWatchUri('imdb:tt0000101', 'Harbour Light', 'a')
+    serveChannel(serverConn, {
+      spec: SEARCH,
+      label: 'Searcher',
+      handlers: { query: async () => ({ hits: [{ uri }] }) }
+    })
+    conns.add(clientConn)
+    lanConns.add(clientConn)
+    for (const fn of listeners) fn(clientConn)
+
+    const deadline = Date.now() + 3000
+    while (updates === 0 && Date.now() < deadline) await sleep(25)
+    assert.ok(updates >= 1, 'onUpdate must fire when a late hit arrives after an empty cold search')
+
+    const t1 = Date.now()
+    const second = await gs.searchGlobal({ query: 'harbour light' })
+    assert.equal(second.length, 1)
+    assert.equal(second[0].title, 'Harbour Light')
+    assert.ok(Date.now() - t1 < 300, 'follow-up after answered relay must return immediately')
+
+    gs.serve({ isMedia: () => true })
+    assert.ok(lanJoined.has('search:serve'))
+    gs.suspend()
+    assert.equal(lanJoined.has('search:ask'), false, 'suspend releases search:ask')
+    assert.equal(lanJoined.has('search:serve'), true, 'suspend keeps search:serve')
+    gs.serve(null)
+    assert.equal(lanJoined.has('search:serve'), false, 'serve(null) releases search:serve')
+  }
+)
+
+test(
+  'a failed search call does not count as answered or cut the collect window short',
+  { timeout: 20_000 },
+  async (t) => {
+    const swarm = fakeSwarm()
+    const [clientConn, serverConn] = await noisePair(t)
+    serveChannel(serverConn, {
       spec: SEARCH,
       label: 'Searcher',
       handlers: {
-        query: (msg) => {
-          calls++
-          if (!serving) throw new Error('off')
-          if (matchMid && msg?.mid !== matchMid) return { hits: [] }
-          return { hits }
+        query: async () => {
+          throw new Error('busy')
         }
       }
     })
-    emitTopicConn(a)
-    callCounts[i] = () => calls
-    peerHandles[i] = {
-      a,
-      b,
-      stop,
-      setServing: (v) => {
-        serving = v
-      }
-    }
-    return peerHandles[i]
-  }
-
-  const { a: seedA, b: seedB } = await openNoisePair(t)
-  serveChannel(seedB, {
-    spec: SEARCH,
-    label: 'Searcher',
-    handlers: {
-      query: () => ({ hits: [{ uri: makeTestWatchUri('imdb:tt0000001', 'Seed Film', '1') }] })
-    }
-  })
-  conns.add(seedA)
-  const seedRows = await gs.searchGlobal({ id: 'imdb:tt0000001' })
-  assert.equal(seedRows.length, 1)
-  conns.delete(seedA)
-
-  for (let i = 0; i < 4; i++) await connectTopicPeer(i, { hits: [] })
-  await sleep(70)
-  const beforeFallback = Array.from({ length: 4 }, (_, i) => callCounts[i]())
-
-  let peer5Connected = false
-  setOnRefresh(async () => {
-    if (peer5Connected) return
-    peer5Connected = true
-    await connectTopicPeer(4, {
-      matchMid: 'imdb:tt0133093',
-      hits: [{ uri: makeTestWatchUri('imdb:tt0133093', 'The Matrix', '2') }]
+    const conns = new Set([clientConn])
+    const listeners = new Set()
+    const gs = createGlobalSearch({
+      swarm,
+      peerConnections: () => conns,
+      connListeners: listeners,
+      isPrivate: () => false,
+      isLan: () => true,
+      isSourcePeer: () => false,
+      publicEntries: async () => []
     })
-  })
-  const started = Date.now()
-  const matrixRows = await gs.searchGlobal({ id: 'imdb:tt0133093' })
-  assert.equal(matrixRows.length, 1, 'fallbackRefresh discovered 5th peer past ASK_TOPIC')
-  assert.equal(matrixRows[0].id, 'imdb:tt0133093')
-  let refreshCalls = getRefreshCalls()
-  let lastLimit = getLastLimit()
-  assert.equal(refreshCalls, 1)
-  assert.equal(lastLimit, 8)
-  assert.ok(Date.now() - started < 1000, 'fast fallback answer completed without full collect timeout')
-  for (let i = 0; i < 4; i++) assert.equal(callCounts[i]() - beforeFallback[i], 1, `peer ${i} queried once`)
+    t.after(() => gs.close())
 
-  await gs.searchGlobal({ id: 'imdb:tt9999991' })
-  refreshCalls = getRefreshCalls()
-  assert.equal(refreshCalls, 1, 'cooldown gates immediate repeat refresh')
-  await sleep(70)
-  await gs.searchGlobal({ id: 'imdb:tt9999992' })
-  refreshCalls = getRefreshCalls()
-  assert.equal(refreshCalls, 2, 'refresh runs after cooldown expires')
+    const started = Date.now()
+    const rows = await gs.searchGlobal({ query: 'harbour light' })
+    const elapsed = Date.now() - started
+    assert.deepEqual(rows, [])
+    assert.ok(elapsed >= 1800, `failed search call ended wait early (${elapsed}ms)`)
+  }
+)
 
-  const { a: refConn } = await connectTopicPeer(5, {
-    refuse: false,
-    hits: [{ uri: makeTestWatchUri('imdb:tt0903747:s01e01', 'Breaking Bad S01E01', '3') }]
-  })
-  await sleep(60)
-  peerHandles[5].setServing(false)
-  const beforeRefusal = callCounts[5]()
-  await gs.searchGlobal({ id: 'imdb:tt0903747:s01e01' })
-  assert.equal(refConn.destroyed, false, 'refusing peer connection is not destroyed')
-  const callsAtRefusal = callCounts[5]()
-  assert.equal(callsAtRefusal - beforeRefusal, 1)
+test(
+  'global search refreshSession, fallbackRefresh past ASK_TOPIC, rollbackAsk, and refusedConns TTL',
+  { timeout: 30_000 },
+  async (t) => {
+    const { gs, conns, setOnRefresh, getRefreshCalls, getLastLimit, emitTopicConn } =
+      makeRefreshSearchHarness(t, { refusedTtlMs: 2500 })
 
-  peerHandles[5].setServing(true)
-  await sleep(60)
-  const skipped = await gs.searchGlobal({ id: 'imdb:tt0903747:s01e01' })
-  assert.deepEqual(skipped, [])
-  assert.equal(callCounts[5](), callsAtRefusal, 'refused peer skipped within refusedTtlMs')
+    const callCounts = []
+    const peerHandles = []
+    const connectTopicPeer = async (i, { hits = [], matchMid = '', refuse = false } = {}) => {
+      const { a, b } = await openNoisePair(t)
+      let calls = 0
+      let serving = !refuse
+      const stop = serveChannel(b, {
+        spec: SEARCH,
+        label: 'Searcher',
+        handlers: {
+          query: (msg) => {
+            calls++
+            if (!serving) throw new Error('off')
+            if (matchMid && msg?.mid !== matchMid) return { hits: [] }
+            return { hits }
+          }
+        }
+      })
+      emitTopicConn(a)
+      callCounts[i] = () => calls
+      peerHandles[i] = {
+        a,
+        b,
+        stop,
+        setServing: (v) => {
+          serving = v
+        }
+      }
+      return peerHandles[i]
+    }
 
-  await sleep(60)
-  const recovered = await gs.searchGlobal({ id: 'imdb:tt0903747:s01e01' })
-  assert.equal(recovered.length, 1, 'peer queried again after refusedTtlMs')
-  assert.equal(recovered[0].id, 'imdb:tt0903747:s01e01')
-})
-
-test('stale search session discovers late relay on refresh even within FRESH_MS after empty search', { timeout: 20_000 }, async (t) => {
-  const { gs, setOnRefresh, getRefreshCalls, emitTopicConn } = makeRefreshSearchHarness(t)
-
-  const first = await gs.searchGlobal({ query: 'stale session movie' })
-  assert.deepEqual(first, [])
-  let refreshCalls = getRefreshCalls()
-  assert.equal(refreshCalls, 0)
-
-  let lateConnected = false
-  setOnRefresh(async () => {
-    if (lateConnected) return
-    lateConnected = true
-    const { a, b } = await openNoisePair(t)
-    serveChannel(b, {
+    const { a: seedA, b: seedB } = await openNoisePair(t)
+    serveChannel(seedB, {
       spec: SEARCH,
       label: 'Searcher',
       handlers: {
-        query: () => ({
-          hits: [{ uri: makeTestWatchUri('imdb:tt0000777', 'Stale Session Movie', '7') }]
-        })
+        query: () => ({ hits: [{ uri: makeTestWatchUri('imdb:tt0000001', 'Seed Film', '1') }] })
       }
     })
-    emitTopicConn(a)
-  })
+    conns.add(seedA)
+    const seedRows = await gs.searchGlobal({ id: 'imdb:tt0000001' })
+    assert.equal(seedRows.length, 1)
+    conns.delete(seedA)
 
-  await sleep(70)
-  const second = await gs.searchGlobal({ query: 'stale session movie' })
-  refreshCalls = getRefreshCalls()
-  assert.equal(refreshCalls, 1)
-  assert.equal(second.length, 1)
-  assert.equal(second[0].title, 'Stale Session Movie')
-})
+    for (let i = 0; i < 4; i++) await connectTopicPeer(i, { hits: [] })
+    await sleep(70)
+    const beforeFallback = Array.from({ length: 4 }, (_, i) => callCounts[i]())
+
+    let peer5Connected = false
+    setOnRefresh(async () => {
+      if (peer5Connected) return
+      peer5Connected = true
+      await connectTopicPeer(4, {
+        matchMid: 'imdb:tt0133093',
+        hits: [{ uri: makeTestWatchUri('imdb:tt0133093', 'The Matrix', '2') }]
+      })
+    })
+    const started = Date.now()
+    const matrixRows = await gs.searchGlobal({ id: 'imdb:tt0133093' })
+    assert.equal(matrixRows.length, 1, 'fallbackRefresh discovered 5th peer past ASK_TOPIC')
+    assert.equal(matrixRows[0].id, 'imdb:tt0133093')
+    let refreshCalls = getRefreshCalls()
+    let lastLimit = getLastLimit()
+    assert.equal(refreshCalls, 1)
+    assert.equal(lastLimit, 8)
+    assert.ok(
+      Date.now() - started < 1000,
+      'fast fallback answer completed without full collect timeout'
+    )
+    for (let i = 0; i < 4; i++)
+      assert.equal(callCounts[i]() - beforeFallback[i], 1, `peer ${i} queried once`)
+
+    await gs.searchGlobal({ id: 'imdb:tt9999991' })
+    refreshCalls = getRefreshCalls()
+    assert.equal(refreshCalls, 1, 'cooldown gates immediate repeat refresh')
+    await sleep(70)
+    await gs.searchGlobal({ id: 'imdb:tt9999992' })
+    refreshCalls = getRefreshCalls()
+    assert.equal(refreshCalls, 2, 'refresh runs after cooldown expires')
+
+    const { a: refConn } = await connectTopicPeer(5, {
+      refuse: false,
+      hits: [{ uri: makeTestWatchUri('imdb:tt0903747:s01e01', 'Breaking Bad S01E01', '3') }]
+    })
+    await sleep(60)
+    peerHandles[5].setServing(false)
+    const beforeRefusal = callCounts[5]()
+    await gs.searchGlobal({ id: 'imdb:tt0903747:s01e01' })
+    assert.equal(refConn.destroyed, false, 'refusing peer connection is not destroyed')
+    const callsAtRefusal = callCounts[5]()
+    assert.equal(callsAtRefusal - beforeRefusal, 1)
+
+    peerHandles[5].setServing(true)
+    await sleep(60)
+    const skipped = await gs.searchGlobal({ id: 'imdb:tt0903747:s01e01' })
+    assert.deepEqual(skipped, [])
+    assert.equal(callCounts[5](), callsAtRefusal, 'refused peer skipped within refusedTtlMs')
+
+    await sleep(60)
+    const recovered = await gs.searchGlobal({ id: 'imdb:tt0903747:s01e01' })
+    assert.equal(recovered.length, 1, 'peer queried again after refusedTtlMs')
+    assert.equal(recovered[0].id, 'imdb:tt0903747:s01e01')
+  }
+)
+
+test(
+  'stale search session discovers late relay on refresh even within FRESH_MS after empty search',
+  { timeout: 20_000 },
+  async (t) => {
+    const { gs, setOnRefresh, getRefreshCalls, emitTopicConn } = makeRefreshSearchHarness(t)
+
+    const first = await gs.searchGlobal({ query: 'stale session movie' })
+    assert.deepEqual(first, [])
+    let refreshCalls = getRefreshCalls()
+    assert.equal(refreshCalls, 0)
+
+    let lateConnected = false
+    setOnRefresh(async () => {
+      if (lateConnected) return
+      lateConnected = true
+      const { a, b } = await openNoisePair(t)
+      serveChannel(b, {
+        spec: SEARCH,
+        label: 'Searcher',
+        handlers: {
+          query: () => ({
+            hits: [{ uri: makeTestWatchUri('imdb:tt0000777', 'Stale Session Movie', '7') }]
+          })
+        }
+      })
+      emitTopicConn(a)
+    })
+
+    await sleep(70)
+    const second = await gs.searchGlobal({ query: 'stale session movie' })
+    refreshCalls = getRefreshCalls()
+    assert.equal(refreshCalls, 1)
+    assert.equal(second.length, 1)
+    assert.equal(second[0].title, 'Stale Session Movie')
+  }
+)

@@ -242,7 +242,9 @@ async function forEachMetaCoreRef(ctx, src, timeout, onCore) {
 export async function registerKnownMetaCores(ctx, src) {
   if (ctx.life.closing || src.closed || !src.bee?.view?.head()?.length) return
   const scopeId = `meta:${src.key}`
-  await forEachMetaCoreRef(ctx, src, 500, (coreKey) => ctx.replication.registerKey(coreKey, scopeId))
+  await forEachMetaCoreRef(ctx, src, 500, (coreKey) =>
+    ctx.replication.registerKey(coreKey, scopeId)
+  )
 }
 
 export async function seedMetaSource(ctx, src, globalSeedFull) {
@@ -313,7 +315,8 @@ export async function buildAndPublishSnapshot(
     await appendMeta(src, { type: 'setSnapshot', snapshot })
     const prevSnap = src.snapCache
     src.snapCache = { coreKey, bee: snapBee }
-    if (prevSnap && prevSnap.bee !== snapBee) closeQuiet(prevSnap.bee, 'meta prev snap close failed:')
+    if (prevSnap && prevSnap.bee !== snapBee)
+      closeQuiet(prevSnap.bee, 'meta prev snap close failed:')
     return snapshot
   } catch (err) {
     await closeQuiet(snapBee, 'meta snap close on error failed:')

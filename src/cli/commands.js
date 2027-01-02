@@ -34,9 +34,27 @@ KEY means the exact catalog key, not ID or core prefix. No core purge, unpin, bu
 or separate kept-copy enumeration. Partial copies may be saved; eviction skips them.`
 
 const commands = [
-  'daemon', 'identity', 'status', 'stats', 'routes', 'dht', 'peers', 'channels', 'catalog',
-  'feed', 'discover', 'torrent', 'diagnostics', 'storage', 'cores', 'blob', 'saved', 'pins',
-  'cache', 'evict', 'probe'
+  'daemon',
+  'identity',
+  'status',
+  'stats',
+  'routes',
+  'dht',
+  'peers',
+  'channels',
+  'catalog',
+  'feed',
+  'discover',
+  'torrent',
+  'diagnostics',
+  'storage',
+  'cores',
+  'blob',
+  'saved',
+  'pins',
+  'cache',
+  'evict',
+  'probe'
 ]
 const flag = { type: 'boolean' }
 const text = { type: 'string' }
@@ -53,9 +71,18 @@ function parse(argv) {
     args: argv,
     allowPositionals: true,
     options: {
-      help: { ...flag, short: 'h' }, json: flag, data: text, port: text, connect: text,
-      online: flag, auth: flag, follow: { ...text, multiple: true }, limit: text, offset: text,
-      'dry-run': flag, apply: flag
+      help: { ...flag, short: 'h' },
+      json: flag,
+      data: text,
+      port: text,
+      connect: text,
+      online: flag,
+      auth: flag,
+      follow: { ...text, multiple: true },
+      limit: text,
+      offset: text,
+      'dry-run': flag,
+      apply: flag
     }
   })
   const [command, arg, extra] = positionals
@@ -75,26 +102,41 @@ function parse(argv) {
     throw new Error('--connect cannot be combined with node startup options')
   }
   if (opts.data !== undefined && !opts.data.trim()) throw new Error('--data requires a directory')
-  if ((opts.limit !== undefined || opts.offset !== undefined) && !['catalog', 'feed'].includes(command)) {
+  if (
+    (opts.limit !== undefined || opts.offset !== undefined) &&
+    !['catalog', 'feed'].includes(command)
+  ) {
     throw new Error('Paging requires catalog or feed')
   }
   const params = {}
   if (command === 'catalog' && arg) params.q = arg
   if (command === 'feed') params.source = arg.toLowerCase()
   if (opts.limit !== undefined) params.limit = number(opts.limit, '--limit', 1, 10000)
-  if (opts.offset !== undefined) params.offset = number(opts.offset, '--offset', 0, Number.MAX_SAFE_INTEGER)
+  if (opts.offset !== undefined)
+    params.offset = number(opts.offset, '--offset', 0, Number.MAX_SAFE_INTEGER)
   const sources = (opts.follow || []).map((s) => s.toLowerCase())
-  if ([...sources, ...(params.source ? [params.source] : [])].some((s) => !/^[0-9a-f]{64}$/.test(s))) {
+  if (
+    [...sources, ...(params.source ? [params.source] : [])].some((s) => !/^[0-9a-f]{64}$/.test(s))
+  ) {
     throw new Error('CHANNEL must be a 64-character hex key')
   }
   const connect = opts.connect === undefined ? null : number(opts.connect, '--connect', 1, 65535)
   const port = opts.port === undefined ? 0 : number(opts.port, '--port', 0, 65535)
-  if (opts.auth && !connect && command !== 'daemon') throw new Error('--auth requires daemon or --connect')
+  if (opts.auth && !connect && command !== 'daemon')
+    throw new Error('--auth requires daemon or --connect')
   const token = opts.auth ? process.env.PEARTUBE_API_TOKEN : null
   if (opts.auth && !token) throw new Error('Set PEARTUBE_API_TOKEN before using --auth')
   const storage = opts.data ? resolve(opts.data) : resolve(homedir(), '.peartube', 'cli')
   return {
-    command, arg, params, apply: opts.apply, connect, port, token, storage, sources,
+    command,
+    arg,
+    params,
+    apply: opts.apply,
+    connect,
+    port,
+    token,
+    storage,
+    sources,
     online: opts.online === true
   }
 }
@@ -138,7 +180,7 @@ function human(data) {
 export async function main(argv) {
   const json = argv.includes('--json')
   function print(data) {
-    const output = json ? JSON.stringify(data) : data.usage ?? human(data)
+    const output = json ? JSON.stringify(data) : (data.usage ?? human(data))
     process.stdout.write(output + '\n')
   }
   let exit = 2

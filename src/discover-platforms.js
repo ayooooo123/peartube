@@ -89,10 +89,18 @@ export function extractYoutubeVideoId(rawUrl) {
   return m ? m[1] : ''
 }
 
-export async function fetchJsonOk(fetchBytes, url, label, { timeoutMs = TIMEOUT_MS, maxBytes = 2 * 1024 * 1024 } = {}) {
-  const res = await fetchBytes(url, { timeoutMs, maxBytes, headers: { accept: 'application/json' } })
-  if (res.status < 200 || res.status >= 300)
-    throw httpError(`${label} answered ${res.status}`, 502)
+export async function fetchJsonOk(
+  fetchBytes,
+  url,
+  label,
+  { timeoutMs = TIMEOUT_MS, maxBytes = 2 * 1024 * 1024 } = {}
+) {
+  const res = await fetchBytes(url, {
+    timeoutMs,
+    maxBytes,
+    headers: { accept: 'application/json' }
+  })
+  if (res.status < 200 || res.status >= 300) throw httpError(`${label} answered ${res.status}`, 502)
   return safeJson(res.body)
 }
 

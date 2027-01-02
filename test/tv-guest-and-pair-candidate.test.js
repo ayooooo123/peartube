@@ -104,8 +104,7 @@ function requireCandidateModules() {
   assert.ok(candDialerMod?.createCandidateDialer, 'src/node/pair-candidate-dialer.js must exist')
 }
 
-const waitFor = (fn, opts = {}) =>
-  waitForCond(fn, { intervalMs: 60, ignoreErrors: true, ...opts })
+const waitFor = (fn, opts = {}) => waitForCond(fn, { intervalMs: 60, ignoreErrors: true, ...opts })
 
 async function noisePair(hostKeyPair, dialerKeyPair) {
   const [sb, sa] = await createNoisePair(null, {
@@ -133,7 +132,10 @@ async function openCandidateCtrl(dialerNode, tvNode) {
   return { conn, ctrl }
 }
 
-function makeFakeNet(keyPair, { topics = null, lanJoined = null, lanLeft = null, conns = [] } = {}) {
+function makeFakeNet(
+  keyPair,
+  { topics = null, lanJoined = null, lanLeft = null, conns = [] } = {}
+) {
   return {
     swarm: {
       keyPair,
@@ -158,7 +160,11 @@ function makeFakeNet(keyPair, { topics = null, lanJoined = null, lanLeft = null,
   }
 }
 
-async function withPairEnv(prefix, { tvOpts = { guest: true }, phoneOpts = { mnemonic: PHRASE_PHONE } } = {}, fn) {
+async function withPairEnv(
+  prefix,
+  { tvOpts = { guest: true }, phoneOpts = { mnemonic: PHRASE_PHONE } } = {},
+  fn
+) {
   requireCandidateModules()
   const testnet = await createTestnet(3)
   const dirTv = mkdtempSync(join(tmpdir(), `pt-cand-${prefix}-tv-`))
@@ -635,7 +641,11 @@ test(
         const tvPub = conn.remotePublicKey
         const realKeys = derivePairCandidateKeys(parsed.candidateSecret)
         const sendOffer = (pub, mac, phoneName) =>
-          ctrl.call('offer', { sessionId: parsed.sessionId, ownerPub: pub, nonceOCommit, mac, phoneName }, 5_000)
+          ctrl.call(
+            'offer',
+            { sessionId: parsed.sessionId, ownerPub: pub, nonceOCommit, mac, phoneName },
+            5_000
+          )
 
         const fakePub = b4a.alloc(32, 0x11)
         const fakePubMac = computePairCandidateOfferMac(realKeys.inviteAuthKey, {

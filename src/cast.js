@@ -669,7 +669,10 @@ export async function createReceiver({
       const playing = !state.playing
       Object.assign(nextPatch, { playing, status: playing ? 'playing' : 'paused' })
     } else if (action === 'seek') {
-      Object.assign(nextPatch, { positionMs: Math.max(0, Number(cmd.positionMs) || 0), ended: false })
+      Object.assign(nextPatch, {
+        positionMs: Math.max(0, Number(cmd.positionMs) || 0),
+        ended: false
+      })
     } else if (action === 'skip') {
       Object.assign(nextPatch, {
         positionMs: Math.max(0, (state.positionMs || 0) + (Number(cmd.deltaMs) || 0)),
@@ -695,7 +698,13 @@ export async function createReceiver({
     return updateState(nextPatch)
   }
 
-  const httpSrv = createReceiverServer({ streams, steerStreams, node, identity, getState: () => state })
+  const httpSrv = createReceiverServer({
+    streams,
+    steerStreams,
+    node,
+    identity,
+    getState: () => state
+  })
   actualPort = await httpSrv.listen(port)
 
   function failedPairings(onLan, peerHex) {
@@ -1249,7 +1258,8 @@ export function createCastController({
         stillCurrent(sent === attempt)
       } finally {
         // Keep the channel open if Subscribe or Load answered before Stop.
-        if (session.stopReply) await session.stopReply.catch(logQuiet('cast pending stopReply failed:'))
+        if (session.stopReply)
+          await session.stopReply.catch(logQuiet('cast pending stopReply failed:'))
       }
       // A close batched with the reply fired before this session was active.
       if (control.closed) return false
@@ -1526,7 +1536,8 @@ export function createCastController({
     peerStorage = null,
     onCommand = null
   } = {}) {
-    if (localReceiver) await localReceiver.close().catch(logQuiet('cast localReceiver close failed:'))
+    if (localReceiver)
+      await localReceiver.close().catch(logQuiet('cast localReceiver close failed:'))
     const node = await getOrEnsureNode()
     localReceiver = await createReceiver({
       storage,

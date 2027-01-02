@@ -55,14 +55,92 @@ test('Batman: The Animated Series ranks DCAU/Batman shows at top and crushes com
       'Billionaire Bruce Wayne leads a double life as Batman, defending Gotham City from costumed villains.'
   })
   const candidates = [
-    mkCand('tt0063951', 'Sesame Street', { releaseInfo: '1969–', genres: ['Animation', 'Comedy', 'Drama'], imdbRating: '8.1' }, ['genre:Animation:imdbRating']),
-    mkCand('tt20859904', 'Beavis and Butt-Head', { releaseInfo: '2022–', genres: ['Animation', 'Comedy', 'Music'], imdbRating: '8.0' }, ['genre:Animation:imdbRating']),
-    mkCand('tt7965956', "Tesla's Death Ray: A Murder Declassified", { releaseInfo: '2017', genres: ['Documentary', 'History'], cast: ['Kevin Conroy'], imdbRating: '7.1' }, ['cast:Kevin Conroy']),
-    mkCand('tt0147746', 'Batman Beyond', { releaseInfo: '1999–2001', genres: DCAU_GENRES, cast: ['Will Friedle', 'Kevin Conroy'], writer: ['Bill Finger', 'Bob Kane'], imdbRating: '8.1', description: 'A teenager revives the mantle of Batman in a futuristic Gotham City.' }, ['franchise:Batman', 'writer:Bill Finger', 'cast:Kevin Conroy']),
-    mkCand('tt0118266', 'The New Batman Adventures', { releaseInfo: '1997–1999', genres: DCAU_GENRES, cast: ['Kevin Conroy', 'Tara Strong'], writer: ['Bob Kane', 'Paul Dini'], imdbRating: '8.4', description: 'The further and darker adventures of Batman in Gotham City.' }, ['franchise:Batman', 'cast:Kevin Conroy', 'hop2-writer:Bob Kane']),
-    mkCand('tt0275137', 'Justice League', { releaseInfo: '2001–2004', genres: DCAU_GENRES, cast: ['Carl Lumbly', 'Phil LaMarr'], writer: ['Bob Kane', 'Joe Shuster'], country: 'United States, South Korea', imdbRating: '8.5', description: 'Seven of the world mightiest heroes form the Justice League to fight villains.' }, ['hop2-writer:Bob Kane', 'hop2-stem:Justice League']),
-    mkCand('tt6025022', 'Justice League Unlimited', { releaseInfo: '2004–2006', genres: DCAU_GENRES, cast: ['George Newbern', 'Kevin Conroy'], writer: ['Jack Kirby'], imdbRating: '8.7' }, ['cast:Kevin Conroy', 'hop2-stem:Justice League']),
-    { meta: { imdb_id: 'tt0103359', type: 'series', name: 'Batman: The Animated Series', genres: DCAU_GENRES, imdbRating: '9.0' }, signals: ['franchise:Batman'] }
+    mkCand(
+      'tt0063951',
+      'Sesame Street',
+      { releaseInfo: '1969–', genres: ['Animation', 'Comedy', 'Drama'], imdbRating: '8.1' },
+      ['genre:Animation:imdbRating']
+    ),
+    mkCand(
+      'tt20859904',
+      'Beavis and Butt-Head',
+      { releaseInfo: '2022–', genres: ['Animation', 'Comedy', 'Music'], imdbRating: '8.0' },
+      ['genre:Animation:imdbRating']
+    ),
+    mkCand(
+      'tt7965956',
+      "Tesla's Death Ray: A Murder Declassified",
+      {
+        releaseInfo: '2017',
+        genres: ['Documentary', 'History'],
+        cast: ['Kevin Conroy'],
+        imdbRating: '7.1'
+      },
+      ['cast:Kevin Conroy']
+    ),
+    mkCand(
+      'tt0147746',
+      'Batman Beyond',
+      {
+        releaseInfo: '1999–2001',
+        genres: DCAU_GENRES,
+        cast: ['Will Friedle', 'Kevin Conroy'],
+        writer: ['Bill Finger', 'Bob Kane'],
+        imdbRating: '8.1',
+        description: 'A teenager revives the mantle of Batman in a futuristic Gotham City.'
+      },
+      ['franchise:Batman', 'writer:Bill Finger', 'cast:Kevin Conroy']
+    ),
+    mkCand(
+      'tt0118266',
+      'The New Batman Adventures',
+      {
+        releaseInfo: '1997–1999',
+        genres: DCAU_GENRES,
+        cast: ['Kevin Conroy', 'Tara Strong'],
+        writer: ['Bob Kane', 'Paul Dini'],
+        imdbRating: '8.4',
+        description: 'The further and darker adventures of Batman in Gotham City.'
+      },
+      ['franchise:Batman', 'cast:Kevin Conroy', 'hop2-writer:Bob Kane']
+    ),
+    mkCand(
+      'tt0275137',
+      'Justice League',
+      {
+        releaseInfo: '2001–2004',
+        genres: DCAU_GENRES,
+        cast: ['Carl Lumbly', 'Phil LaMarr'],
+        writer: ['Bob Kane', 'Joe Shuster'],
+        country: 'United States, South Korea',
+        imdbRating: '8.5',
+        description:
+          'Seven of the world mightiest heroes form the Justice League to fight villains.'
+      },
+      ['hop2-writer:Bob Kane', 'hop2-stem:Justice League']
+    ),
+    mkCand(
+      'tt6025022',
+      'Justice League Unlimited',
+      {
+        releaseInfo: '2004–2006',
+        genres: DCAU_GENRES,
+        cast: ['George Newbern', 'Kevin Conroy'],
+        writer: ['Jack Kirby'],
+        imdbRating: '8.7'
+      },
+      ['cast:Kevin Conroy', 'hop2-stem:Justice League']
+    ),
+    {
+      meta: {
+        imdb_id: 'tt0103359',
+        type: 'series',
+        name: 'Batman: The Animated Series',
+        genres: DCAU_GENRES,
+        imdbRating: '9.0'
+      },
+      signals: ['franchise:Batman']
+    }
   ]
 
   const ranked = rankSimilarCandidates(seed, candidates, { currentYear: 2026 })
@@ -89,21 +167,33 @@ test('Batman: The Animated Series ranks DCAU/Batman shows at top and crushes com
 test('generic single-word titles do not get false franchise boosts; co-creators and quality win', async () => {
   const { buildSeedProfile, scoreSimilarCandidate } = await loadSimilarModule()
   const writers = ['Baran bo Odar', 'Jantje Friese']
-  const profile = buildSeedProfile(mkMeta('tt5753856', 'Dark', {
-    releaseInfo: '2017–2020',
-    genres: ['Crime', 'Drama', 'Mystery'],
-    writer: writers,
-    country: 'Germany, United States',
-    imdbRating: '8.7'
-  }))
+  const profile = buildSeedProfile(
+    mkMeta('tt5753856', 'Dark', {
+      releaseInfo: '2017–2020',
+      genres: ['Crime', 'Drama', 'Mystery'],
+      writer: writers,
+      country: 'Germany, United States',
+      imdbRating: '8.7'
+    })
+  )
   const score1899 = scoreSimilarCandidate(
     profile,
-    mkMeta('tt9319668', '1899', { releaseInfo: '2022', genres: ['Adventure', 'Drama', 'Thriller'], writer: writers, country: 'Germany, United States', imdbRating: '7.3' }),
+    mkMeta('tt9319668', '1899', {
+      releaseInfo: '2022',
+      genres: ['Adventure', 'Drama', 'Thriller'],
+      writer: writers,
+      country: 'Germany, United States',
+      imdbRating: '7.3'
+    }),
     { signals: ['writer:Baran bo Odar', 'writer:Jantje Friese'], currentYear: 2026 }
   )
   const scoreDarkWinds = scoreSimilarCandidate(
     profile,
-    mkMeta('tt15017118', 'Dark Winds', { releaseInfo: '2022', genres: ['Crime', 'Drama', 'Mystery'], imdbRating: '7.7' }),
+    mkMeta('tt15017118', 'Dark Winds', {
+      releaseInfo: '2022',
+      genres: ['Crime', 'Drama', 'Mystery'],
+      imdbRating: '7.7'
+    }),
     { signals: ['franchise:Dark'], currentYear: 2026 }
   )
 
@@ -126,9 +216,36 @@ test('shorts are filtered out and low-rated remakes are heavily penalized below 
   const ranked = rankSimilarCandidates(
     bbSeed,
     [
-      { meta: { imdb_id: 'tt2387761', type: 'series', name: 'Breaking Bad: Original Minisodes', releaseInfo: '2009', genres: ['Short', 'Comedy', 'Crime'], writer, imdbRating: '7.5' }, signals: ['franchise:Breaking Bad', 'writer:Vince Gilligan'] },
-      mkCand('tt3190448', 'Metástasis', { releaseInfo: '2014', genres: ['Crime', 'Drama', 'Thriller'], writer, country: 'Colombia', imdbRating: '2.5' }, ['writer:Vince Gilligan']),
-      mkCand('tt3032476', 'Better Call Saul', { releaseInfo: '2015–2022', genres: ['Crime', 'Drama'], writer, imdbRating: '9.0' }, ['writer:Vince Gilligan'])
+      {
+        meta: {
+          imdb_id: 'tt2387761',
+          type: 'series',
+          name: 'Breaking Bad: Original Minisodes',
+          releaseInfo: '2009',
+          genres: ['Short', 'Comedy', 'Crime'],
+          writer,
+          imdbRating: '7.5'
+        },
+        signals: ['franchise:Breaking Bad', 'writer:Vince Gilligan']
+      },
+      mkCand(
+        'tt3190448',
+        'Metástasis',
+        {
+          releaseInfo: '2014',
+          genres: ['Crime', 'Drama', 'Thriller'],
+          writer,
+          country: 'Colombia',
+          imdbRating: '2.5'
+        },
+        ['writer:Vince Gilligan']
+      ),
+      mkCand(
+        'tt3032476',
+        'Better Call Saul',
+        { releaseInfo: '2015–2022', genres: ['Crime', 'Drama'], writer, imdbRating: '9.0' },
+        ['writer:Vince Gilligan']
+      )
     ],
     { currentYear: 2026 }
   )
@@ -143,10 +260,22 @@ test('shorts are filtered out and low-rated remakes are heavily penalized below 
 
 test('TMDB collaborative signal boosts matched recommendations', async () => {
   const { buildSeedProfile, scoreSimilarCandidate } = await loadSimilarModule()
-  const seed = buildSeedProfile(mkMeta('tt0103359', 'Batman: The Animated Series', { genres: DCAU_GENRES, imdbRating: '9.0' }))
-  const yj = mkMeta('tt1641384', 'Young Justice', { releaseInfo: '2010–2022', genres: DCAU_GENRES, imdbRating: '8.6' })
-  const baseScore = scoreSimilarCandidate(seed, yj, { signals: ['genre:Animation:top'], currentYear: 2026 })
-  const boostedScore = scoreSimilarCandidate(seed, yj, { signals: ['genre:Animation:top', 'tmdb:rec:0'], currentYear: 2026 })
+  const seed = buildSeedProfile(
+    mkMeta('tt0103359', 'Batman: The Animated Series', { genres: DCAU_GENRES, imdbRating: '9.0' })
+  )
+  const yj = mkMeta('tt1641384', 'Young Justice', {
+    releaseInfo: '2010–2022',
+    genres: DCAU_GENRES,
+    imdbRating: '8.6'
+  })
+  const baseScore = scoreSimilarCandidate(seed, yj, {
+    signals: ['genre:Animation:top'],
+    currentYear: 2026
+  })
+  const boostedScore = scoreSimilarCandidate(seed, yj, {
+    signals: ['genre:Animation:top', 'tmdb:rec:0'],
+    currentYear: 2026
+  })
 
   assert.ok(
     boostedScore > baseScore + 30,
@@ -160,12 +289,25 @@ test('createSimilarEngine runs 2-hop discovery, caches pagination, and honors cl
   const dcau = (id, name, releaseInfo, imdbRating, { writer, cast = ['Kevin Conroy'] }) =>
     mkMeta(id, name, { releaseInfo, genres: DCAU_GENRES, cast, writer, imdbRating })
   const metaDb = {
-    tt0103359: dcau('tt0103359', 'Batman: The Animated Series', '1992–1995', '9.0', { writer: ['Bill Finger'] }),
-    tt0118266: dcau('tt0118266', 'The New Batman Adventures', '1997–1999', '8.4', { writer: ['Bob Kane'] }),
-    tt0147746: dcau('tt0147746', 'Batman Beyond', '1999–2001', '8.1', { writer: ['Bill Finger', 'Bob Kane'] }),
-    tt6025022: dcau('tt6025022', 'Justice League Unlimited', '2004–2006', '8.7', { writer: ['Jack Kirby'] }),
-    tt5419200: dcau('tt5419200', 'Justice League Action', '2016–2018', '7.5', { writer: ['Bob Kane'] }),
-    tt0275137: dcau('tt0275137', 'Justice League', '2001–2004', '8.5', { writer: ['Bob Kane'], cast: ['Carl Lumbly'] })
+    tt0103359: dcau('tt0103359', 'Batman: The Animated Series', '1992–1995', '9.0', {
+      writer: ['Bill Finger']
+    }),
+    tt0118266: dcau('tt0118266', 'The New Batman Adventures', '1997–1999', '8.4', {
+      writer: ['Bob Kane']
+    }),
+    tt0147746: dcau('tt0147746', 'Batman Beyond', '1999–2001', '8.1', {
+      writer: ['Bill Finger', 'Bob Kane']
+    }),
+    tt6025022: dcau('tt6025022', 'Justice League Unlimited', '2004–2006', '8.7', {
+      writer: ['Jack Kirby']
+    }),
+    tt5419200: dcau('tt5419200', 'Justice League Action', '2016–2018', '7.5', {
+      writer: ['Bob Kane']
+    }),
+    tt0275137: dcau('tt0275137', 'Justice League', '2001–2004', '8.5', {
+      writer: ['Bob Kane'],
+      cast: ['Carl Lumbly']
+    })
   }
   const hitList = (...ids) => ({
     status: 200,
@@ -180,8 +322,10 @@ test('createSimilarEngine runs 2-hop discovery, caches pagination, and honors cl
       return m ? { status: 200, data: { meta: m } } : { status: 404, data: {} }
     }
     if (url.includes('search=Batman')) return hitList('tt0103359', 'tt0118266', 'tt0147746')
-    if (url.includes('search=Kevin%20Conroy')) return hitList('tt0118266', 'tt0147746', 'tt6025022', 'tt5419200')
-    if (url.includes('search=Justice%20League') || url.includes('search=Bob%20Kane')) return hitList('tt0275137')
+    if (url.includes('search=Kevin%20Conroy'))
+      return hitList('tt0118266', 'tt0147746', 'tt6025022', 'tt5419200')
+    if (url.includes('search=Justice%20League') || url.includes('search=Bob%20Kane'))
+      return hitList('tt0275137')
     return { status: 200, data: { metas: [] } }
   }
 
@@ -239,18 +383,59 @@ test('The Batman (2022) blends Batman movies with non-Batman thrillers and keeps
     description:
       'When a sadistic serial killer begins murdering key political figures in Gotham, Batman investigates corruption.'
   })
-  const batMovie = (id, name, releaseInfo, genres, { rating, writer = ['Bob Kane'], signals = ['franchise:Batman', 'writer:Bob Kane'] }) =>
-    mkCand(id, name, { type: 'movie', releaseInfo, genres, writer, imdbRating: rating }, signals)
+  const batMovie = (
+    id,
+    name,
+    releaseInfo,
+    genres,
+    { rating, writer = ['Bob Kane'], signals = ['franchise:Batman', 'writer:Bob Kane'] }
+  ) => mkCand(id, name, { type: 'movie', releaseInfo, genres, writer, imdbRating: rating }, signals)
   const candidates = [
-    batMovie('tt0372784', 'Batman Begins', '2005', ['Action', 'Crime', 'Drama'], { rating: '8.2', writer: ['Bob Kane', 'Christopher Nolan'] }),
+    batMovie('tt0372784', 'Batman Begins', '2005', ['Action', 'Crime', 'Drama'], {
+      rating: '8.2',
+      writer: ['Bob Kane', 'Christopher Nolan']
+    }),
     batMovie('tt0096895', 'Batman', '1989', ['Action', 'Adventure'], { rating: '7.5' }),
-    batMovie('tt0103776', 'Batman Returns', '1992', ['Action', 'Crime', 'Fantasy'], { rating: '7.1' }),
-    batMovie('tt2975590', 'Batman v Superman: Dawn of Justice', '2016', ['Action', 'Adventure', 'Sci-Fi'], { rating: '6.4' }),
+    batMovie('tt0103776', 'Batman Returns', '1992', ['Action', 'Crime', 'Fantasy'], {
+      rating: '7.1'
+    }),
+    batMovie(
+      'tt2975590',
+      'Batman v Superman: Dawn of Justice',
+      '2016',
+      ['Action', 'Adventure', 'Sci-Fi'],
+      { rating: '6.4' }
+    ),
     batMovie('tt0112462', 'Batman Forever', '1995', ['Action', 'Adventure'], { rating: '5.5' }),
     batMovie('tt0118688', 'Batman & Robin', '1997', ['Action', 'Sci-Fi'], { rating: '3.8' }),
-    batMovie('tt0468569', 'The Dark Knight', '2008', ['Action', 'Crime', 'Drama'], { rating: '9.1', writer: ['Bob Kane', 'Christopher Nolan'], signals: ['writer:Bob Kane'] }),
-    mkCand('tt0114369', 'Seven', { type: 'movie', releaseInfo: '1995', genres: ['Crime', 'Drama', 'Mystery'], imdbRating: '8.6', description: 'Two detectives hunt a sadistic serial killer murdering victims in the city.' }, ['genre:Crime:top']),
-    mkCand('tt1856101', 'Blade Runner 2049', { type: 'movie', releaseInfo: '2017', genres: ['Action', 'Drama', 'Mystery'], imdbRating: '8.0' }, ['genre:Action:top'])
+    batMovie('tt0468569', 'The Dark Knight', '2008', ['Action', 'Crime', 'Drama'], {
+      rating: '9.1',
+      writer: ['Bob Kane', 'Christopher Nolan'],
+      signals: ['writer:Bob Kane']
+    }),
+    mkCand(
+      'tt0114369',
+      'Seven',
+      {
+        type: 'movie',
+        releaseInfo: '1995',
+        genres: ['Crime', 'Drama', 'Mystery'],
+        imdbRating: '8.6',
+        description: 'Two detectives hunt a sadistic serial killer murdering victims in the city.'
+      },
+      ['genre:Crime:top']
+    ),
+    mkCand(
+      'tt1856101',
+      'Blade Runner 2049',
+      {
+        type: 'movie',
+        releaseInfo: '2017',
+        genres: ['Action', 'Drama', 'Mystery'],
+        imdbRating: '8.0'
+      },
+      ['genre:Action:top']
+    )
   ]
 
   const ranked = rankSimilarCandidates(seed, candidates, { currentYear: 2026 })

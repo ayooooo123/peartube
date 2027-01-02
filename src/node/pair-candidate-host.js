@@ -221,7 +221,12 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     peer.sasCode = sasCode
     cur.state = 'sas'
     cur.sasCode = sasCode
-    emitEvent({ type: 'sas', sessionId: cur.sessionIdHex, code: sasCode, phoneName: peer.phoneName })
+    emitEvent({
+      type: 'sas',
+      sessionId: cur.sessionIdHex,
+      code: sasCode,
+      phoneName: peer.phoneName
+    })
     notify()
     return { ok: true, error: '' }
   }
@@ -368,7 +373,10 @@ export function createCandidateHost(ctx, { notify, emitEvent, verifyCandidateLin
     const qrKeys = derivePairCandidateKeys(invite.candidateSecret)
     const qrTopicSession = ctx.net.swarm.join(qrKeys.pairTopic, { server: true, client: false })
     ctx.net.joinLanTopic('pair-cand:host', qrKeys.pairTopic)
-    const timer = setTimeout(() => failActive('expired', 'timeout', { closePeer: true }), boundedTtl)
+    const timer = setTimeout(
+      () => failActive('expired', 'timeout', { closePeer: true }),
+      boundedTtl
+    )
     timer.unref?.()
 
     active = {

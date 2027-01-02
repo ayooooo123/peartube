@@ -16,11 +16,7 @@ import java.util.concurrent.TimeUnit
 internal fun testField(owner: Any, name: String): Any =
     owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)!!
 
-internal fun shutDownTestModel(
-    model: AppModel,
-    assertCompleted: Boolean = true,
-    awaitLifecycle: Boolean = true,
-) {
+internal fun shutDownTestModel(model: AppModel) {
     model.onCleared()
     val worker = model.worker
     val bridge = testField(worker, "bridge")
@@ -37,18 +33,15 @@ internal fun shutDownTestModel(
         shadowOf(Looper.getMainLooper()).idle()
         Thread.sleep(10)
     }
-    if (assertCompleted) {
-        jobs.forEach { (name, job) -> assertTrue("$name ended", job.isCompleted) }
-    }
-    if (awaitLifecycle) {
-        val ended = (lifecycle.executor as ExecutorService).awaitTermination(10, TimeUnit.SECONDS)
-        if (assertCompleted) assertTrue("the Worker.lifecycle thread ended", ended)
-    }
+    jobs.forEach { (name, job) -> assertTrue("$name ended", job.isCompleted) }
+    assertTrue(
+        "the Worker.lifecycle thread ended",
+        (lifecycle.executor as ExecutorService).awaitTermination(10, TimeUnit.SECONDS),
+    )
 }
 
 internal fun withTestModel(
     app: Application = RuntimeEnvironment.getApplication(),
-    assertCompleted: Boolean = true,
     block: (AppModel) -> Unit,
 ) {
     val model = AppModel(app)
@@ -60,7 +53,7 @@ internal fun withTestModel(
         throw t
     } finally {
         try {
-            shutDownTestModel(model, assertCompleted = assertCompleted)
+            shutDownTestModel(model)
         } catch (t: Throwable) {
             failure?.addSuppressed(t) ?: throw t
         }

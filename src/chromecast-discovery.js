@@ -61,7 +61,9 @@ export function publicCastDevice(d) {
 
 function encodeDnsName(name) {
   const chunks = []
-  for (const label of String(name || '').split('.').filter(Boolean)) {
+  for (const label of String(name || '')
+    .split('.')
+    .filter(Boolean)) {
     const b = Buffer.from(label, 'utf8')
     chunks.push(Buffer.from([b.length]), b)
   }
@@ -289,7 +291,10 @@ export async function probeCastHost(host, { port = 8009, timeoutMs = 1500 } = {}
       const xml = await httpGetText(`http://${cleanHost}:8008/ssdp/device-desc.xml`, timeoutMs)
       name = xmlTag(xml, 'friendlyName') || name
       model = xmlTag(xml, 'modelName') || model
-      id = xmlTag(xml, 'UDN').replace(/^uuid:/i, '').replace(/-/g, '') || id
+      id =
+        xmlTag(xml, 'UDN')
+          .replace(/^uuid:/i, '')
+          .replace(/-/g, '') || id
     } catch (err2) {
       logger.debug('SSDP device-desc probe failed:', err2?.message || err2)
     }

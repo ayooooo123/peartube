@@ -162,7 +162,11 @@ async function withFs(patch, run) {
     syncBuiltinESMExports()
   }
 }
-function stoppedCopyFixture(t, prefix, { withPartDir = true, id = 'copy', placingExtra = {} } = {}) {
+function stoppedCopyFixture(
+  t,
+  prefix,
+  { withPartDir = true, id = 'copy', placingExtra = {} } = {}
+) {
   const storage = makeTmp(t, prefix)
   const root = join(storage, 'staging')
   const name = '01 - One.flac'
@@ -558,7 +562,9 @@ test('an empty mount folder keeps the record of a temp folder', async (t) => {
   const watch = join(storage, 'watch')
   mkdirSync(watch)
   const part = join(watch, '.slsk-part-Abc123')
-  singleTrackPlan(storage, 'unmounted', track(80), watch, { partDir: { dir: part, token: 'token' } })
+  singleTrackPlan(storage, 'unmounted', track(80), watch, {
+    partDir: { dir: part, token: 'token' }
+  })
   await plugin(storage).stop()
   assert.deepEqual(
     JSON.parse(readFileSync(join(storage, 'soulseek-jobs.json'), 'utf8')).jobs[0].partDir,
@@ -799,11 +805,13 @@ test('a placement whose temp folder fails keeps no plan', async (t) => {
   const storage = makeTmp(t, 'pt-slsk-part-fail-')
   const one = track(77)
   const served = new Map([['Music\\Artist - Album\\01 - One.flac', [one]]])
-  const failPart = (orig) => (path, ...rest) => {
-    if (String(path).includes('.slsk-part-'))
-      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
-    return orig(path, ...rest)
-  }
+  const failPart =
+    (orig) =>
+    (path, ...rest) => {
+      if (String(path).includes('.slsk-part-'))
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      return orig(path, ...rest)
+    }
   await withFs({ mkdirSync: failPart, mkdtempSync: failPart }, async () => {
     const first = plugin(storage, { served })
     await assert.rejects(
@@ -1554,7 +1562,13 @@ test('a restart never lists a copy that was edited in place after its list write
 })
 
 test('a restart never claims a track whose link landed before its download went, once it is edited', async (t) => {
-  const { storage, name, from, to, listed: getListed } = stoppedCopyFixture(t, 'pt-link-kept-', {
+  const {
+    storage,
+    name,
+    from,
+    to,
+    listed: getListed
+  } = stoppedCopyFixture(t, 'pt-link-kept-', {
     withPartDir: false,
     id: 'linked',
     placingExtra: { sha256: sha(track(1)) }
@@ -1622,7 +1636,14 @@ test('a second restart or a retry never claims an edited linked track while anot
 test('a restart never claims a linked track that was edited in place after its list write failed', async (t) => {
   for (const theirs of [track(2), Buffer.concat([track(2), Buffer.from('tags')])]) {
     const sidecar = JSON.stringify({ id: 'a'.repeat(64), title: 'One' })
-    const { storage, root, name, job, to, listed: getListed } = stoppedCopyFixture(t, 'pt-link-edited-', {
+    const {
+      storage,
+      root,
+      name,
+      job,
+      to,
+      listed: getListed
+    } = stoppedCopyFixture(t, 'pt-link-edited-', {
       withPartDir: false,
       id: 'linked',
       placingExtra: { sidecar }
@@ -1756,14 +1777,16 @@ async function runStopSnapshot({ storage, stopped, mode, stopAt, onRename, run }
   }
   await withFs(
     {
-      rmSync: (orig) => (path, ...rest) => {
-        orig(path, ...rest)
-        if (
-          basename(String(path)) === 'into' &&
-          basename(dirname(String(path))).startsWith('.slsk-part-')
-        )
-          take('after the note removal')
-      },
+      rmSync:
+        (orig) =>
+        (path, ...rest) => {
+          orig(path, ...rest)
+          if (
+            basename(String(path)) === 'into' &&
+            basename(dirname(String(path))).startsWith('.slsk-part-')
+          )
+            take('after the note removal')
+        },
       fsyncSync: (orig) => (fd) => {
         orig(fd)
         if (part && existsSync(part) && fs.statSync(part).ino === fs.fstatSync(fd).ino)

@@ -160,7 +160,10 @@ export function createDiscoverBrowse({
             const fb = await mirror.searchSources({ query: q, sources: [source], limit: cap })
             if (Array.isArray(fb?.results) && fb.results.length) return fb.results
           } catch (fbErr) {
-            logger.debug(`discover browse ${source} mirror fallback failed:`, fbErr?.message || fbErr)
+            logger.debug(
+              `discover browse ${source} mirror fallback failed:`,
+              fbErr?.message || fbErr
+            )
           }
         }
         return recordErr(source, err)
@@ -258,7 +261,10 @@ export function createDiscoverBrowse({
           recordErr('peertube', err)
         )
       )
-      addCreatorSearch('peertube', searchPeertubeCreators(q, fetchBytes, registerThumb, { limit: 6 }))
+      addCreatorSearch(
+        'peertube',
+        searchPeertubeCreators(q, fetchBytes, registerThumb, { limit: 6 })
+      )
     }
 
     const batches = await Promise.all(tasks)

@@ -219,7 +219,7 @@ class GlobalRadioFastStartTest {
                         } else {
                             ""
                         }
-                        val body = if (requestLine.contains("/v1/discover/music")) {
+                        val body = if (requestLine.startsWith("POST /v1/discover/music ")) {
                             engineMusicHits.incrementAndGet()
                             engineMusicBodies.add(reqBody)
                             """{"mood":"featured","query":"Radiohead","artists":[{"browseId":"UCradiohead","name":"Radiohead"}],"songs":[{"id":"AbCdEf12345","videoId":"AbCdEf12345","title":"Nude","artist":"Radiohead","durationSecs":255}],"albums":[]}"""
@@ -509,7 +509,7 @@ class GlobalRadioFastStartTest {
                 Thread {
                     val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
                     val reqLine = runCatching { reader.readLine() }.getOrNull().orEmpty()
-                    if (reqLine.contains("/v1/discover/music")) {
+                    if (reqLine.startsWith("POST /v1/discover/music ")) {
                         engineMusicHits.incrementAndGet()
                         var cl = 0
                         while (true) {

@@ -35,7 +35,11 @@ const ART_MAGIC_1 = 0x41
 const ART_HEADER_BYTES = 8
 const MAX_CACHE_ART_BYTES = 256 * 1024
 
-function createLruFileStore(dir, ext, { maxEntries = 0, maxBytes: initialMaxBytes = 0, ensureDirOnInit = false }) {
+function createLruFileStore(
+  dir,
+  ext,
+  { maxEntries = 0, maxBytes: initialMaxBytes = 0, ensureDirOnInit = false }
+) {
   let limitEntries = maxEntries > 0 ? Math.max(1, Math.floor(Number(maxEntries) || 1)) : 0
   let maxBytes =
     Number(initialMaxBytes) > 0 ? Math.max(512, Math.floor(Number(initialMaxBytes))) : 0

@@ -14,40 +14,9 @@ import { logger } from '#logger'
 
 export { RECEIVER_HTML, RECEIVER_JS }
 
-const DIRECT_MEDIA_RE = /\.(mp4|m4v|m4a|webm|mkv|ts|m2ts|m3u8|mov|avi|mp3|ogg)(\?|$|&|#)/i
+import { isDirectMediaUrl, makeLanUrl } from './cast-media-urls.js'
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const httpErr = (msg, status) => Object.assign(new Error(msg), { status })
-
-function isDirectMediaUrl(rawUrl) {
-  const s = String(rawUrl || '').trim()
-  if (DIRECT_MEDIA_RE.test(s)) return true
-  try {
-    const p = new URL(s, 'http://localhost').pathname
-    return p.startsWith('/v1/blob') || p.startsWith('/v1/discover/stream/') || p.startsWith('/media/')
-  } catch (err) {
-    logger.debug('isDirectMediaUrl parse failed:', err?.message || err)
-    return false
-  }
-}
-
-function makeLanUrl(rawUrl, lanHost, apiPort) {
-  const s = String(rawUrl || '').trim()
-  if (!s) return ''
-  if (/^https?:\/\//i.test(s)) {
-    try {
-      const u = new URL(s)
-      if ((u.hostname === '127.0.0.1' || u.hostname === 'localhost') && lanHost) {
-        u.hostname = lanHost
-        if (apiPort && !u.port) u.port = String(apiPort)
-      }
-      return u.href
-    } catch (err) {
-      logger.debug('makeLanUrl parse failed:', err?.message || err)
-      return s
-    }
-  }
-  return s.startsWith('/') && lanHost && apiPort ? `http://${lanHost}:${apiPort}${s}` : s
-}
 
 function applyPlaybackFields(sess, src, duration) {
   if (typeof src.mediaSessionId === 'number') sess.mediaSessionId = src.mediaSessionId
@@ -115,7 +84,9 @@ export function createChromecastController({
       ? [await probeHostFn(host, { port: Number(port) || 8009 })]
       : await discoverFn({
           timeoutMs: Number(timeoutMs) || 2000,
-          hosts: Array.isArray(hosts) ? hosts.map((h) => String(h || '').trim()).filter(Boolean) : []
+          hosts: Array.isArray(hosts)
+            ? hosts.map((h) => String(h || '').trim()).filter(Boolean)
+            : []
         })
     for (const dev of found) deviceMap.set(dev.id, dev)
     notify()
@@ -150,7 +121,11 @@ export function createChromecastController({
 
   async function resolveMediaDescriptor(payload, lanHost, apiPort) {
     const titleOf = (fallback) => String(payload.title || fallback || 'PearTube Stream')
-    if (Array.isArray(payload.formats) || payload.streamingData || Array.isArray(payload.qualities)) {
+    if (
+      Array.isArray(payload.formats) ||
+      payload.streamingData ||
+      Array.isArray(payload.qualities)
+    ) {
       return { descriptor: payload, title: titleOf(), preferRelayUrl: Boolean(payload.qualities) }
     }
     if (payload.key) {
@@ -172,7 +147,12 @@ export function createChromecastController({
           : null
       const descriptor = probed
         ? { url: mediaUrl, media: probed, title: entry.title }
-        : { url: mediaUrl, container: payload.container || '', contentType: payload.contentType || '', title: entry.title }
+        : {
+            url: mediaUrl,
+            container: payload.container || '',
+            contentType: payload.contentType || '',
+            title: entry.title
+          }
       return { descriptor, title: titleOf(entry.title), preferRelayUrl: false }
     }
 
@@ -445,7 +425,9 @@ export function createChromecastController({
     if (!session || !session.active || !session.client) {
       throw httpErr('No active Chromecast session', 400)
     }
-    const action = String(payload.action || '').trim().toLowerCase()
+    const action = String(payload.action || '')
+      .trim()
+      .toLowerCase()
     if (action === 'volume') {
       const volume = {}
       if (typeof payload.level === 'number') volume.level = Math.max(0, Math.min(1, payload.level))

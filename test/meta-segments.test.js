@@ -310,7 +310,14 @@ test('fetchIntroDbSegments handles real TV/movie schemas, documented all-null mi
 
   const miss200 = await fetchWith(movieReq, {
     status: 200,
-    data: { imdb_id: 'tt0133093', media_type: 'movie', is_movie: true, season: 0, episode: 0, ...allNull }
+    data: {
+      imdb_id: 'tt0133093',
+      media_type: 'movie',
+      is_movie: true,
+      season: 0,
+      episode: 0,
+      ...allNull
+    }
   })
   assert.equal(miss200.ok, true)
   assert.equal(miss200.found, false)
@@ -319,7 +326,14 @@ test('fetchIntroDbSegments handles real TV/movie schemas, documented all-null mi
 
   const fullTvMiss = await fetchWith(req, {
     status: 200,
-    data: { imdb_id: 'tt0903747', media_type: 'tv', is_movie: false, season: 1, episode: 1, ...allNull }
+    data: {
+      imdb_id: 'tt0903747',
+      media_type: 'tv',
+      is_movie: false,
+      season: 1,
+      episode: 1,
+      ...allNull
+    }
   })
   assert.equal(fullTvMiss.ok, true)
   assert.equal(fullTvMiss.found, false)
@@ -494,7 +508,9 @@ test('in-flight coalescing, temporary-error backoff, and live allowHop redirect 
   )
   await Promise.race([
     started,
-    new Promise((_, reject) => setTimeout(() => reject(new Error('coalesce barrier timeout')), 2000))
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('coalesce barrier timeout')), 2000)
+    )
   ])
   releaseBarrier()
   const [r1, r2] = await Promise.all([p1, p2])
@@ -591,7 +607,11 @@ test('in-flight coalescing, temporary-error backoff, and live allowHop redirect 
     episode: 2
   })
   assert.equal(blockedRedirect.source, 'none')
-  assert.equal(targetHits, 1, 'Redirect hop must be blocked when p2pOnlyMetadata turns on mid-flight')
+  assert.equal(
+    targetHits,
+    1,
+    'Redirect hop must be blocked when p2pOnlyMetadata turns on mid-flight'
+  )
 })
 
 test(

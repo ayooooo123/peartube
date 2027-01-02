@@ -47,7 +47,12 @@ function mp3({ frames = {}, txxx = {}, version = 4 }) {
   header[7] = (n >> 14) & 0x7f
   header[8] = (n >> 7) & 0x7f
   header[9] = n & 0x7f
-  return Buffer.concat([header, framesBuf, Buffer.alloc(1024, 0x22), Buffer.from([0xff, 0xfb, 0x90, 0x00])])
+  return Buffer.concat([
+    header,
+    framesBuf,
+    Buffer.alloc(1024, 0x22),
+    Buffer.from([0xff, 0xfb, 0x90, 0x00])
+  ])
 }
 
 function opus(tags) {
@@ -100,7 +105,7 @@ test('a FLAC with Vorbis comments names its release, disc and track', () => {
   assert.equal(tags.container, 'flac')
   assert.equal(tags.album, 'Blue Train')
   assert.equal(tags.albumArtist, 'John Coltrane')
-  assert.equal(tags.title, 'Moment\'s Notice')
+  assert.equal(tags.title, "Moment's Notice")
   assert.equal(tags.year, 1958)
   assert.equal(tags.disc, 1)
   assert.equal(tags.track, 3)
@@ -204,24 +209,49 @@ test('a folder becomes one album through a relay', { timeout: 240_000 }, async (
   const noNumDir = join(watch, 'NoNum')
   mkdirSync(noNumDir)
   for (const name of ['Intro', 'Outro']) {
-    writeFileSync(join(noNumDir, `${name}.flac`), flac({ ALBUM: 'No Numbers', ARTIST: 'B', TITLE: name }))
+    writeFileSync(
+      join(noNumDir, `${name}.flac`),
+      flac({ ALBUM: 'No Numbers', ARTIST: 'B', TITLE: name })
+    )
   }
   const discogsDir = join(watch, 'Discogs')
   mkdirSync(discogsDir)
   const discogsTrack = (n) =>
-    flac({ ALBUM: 'D', ALBUMARTIST: 'A', TITLE: `T${n}`, TRACKNUMBER: String(n), DISCOGS_RELEASE_ID: '12345' })
+    flac({
+      ALBUM: 'D',
+      ALBUMARTIST: 'A',
+      TITLE: `T${n}`,
+      TRACKNUMBER: String(n),
+      DISCOGS_RELEASE_ID: '12345'
+    })
   for (const n of [1, 2]) writeFileSync(join(discogsDir, `0${n} - T${n}.flac`), discogsTrack(n))
   const opusDir = join(watch, 'Opus')
   mkdirSync(opusDir)
   for (const n of [1, 2]) {
-    writeFileSync(join(opusDir, `track${n}.opus`), opus({ ALBUM: 'Opus Album', ARTIST: 'C', TITLE: `O${n}`, TRACKNUMBER: String(n) }))
+    writeFileSync(
+      join(opusDir, `track${n}.opus`),
+      opus({ ALBUM: 'Opus Album', ARTIST: 'C', TITLE: `O${n}`, TRACKNUMBER: String(n) })
+    )
   }
   const mpegDir = join(watch, 'Mpeg')
   mkdirSync(mpegDir)
-  const tagged = (n) => mp3({ frames: { TALB: 'Mpeg Album', TPE1: 'E', TIT2: `M${n}`, TRCK: String(n) } }).subarray(0, -4)
-  writeFileSync(join(mpegDir, '1.mp3'), Buffer.concat([tagged(1), mpegFrame([0xff, 0xfb, 0x90, 0x00], 32, 1000)]))
-  writeFileSync(join(mpegDir, '2.mp3'), Buffer.concat([tagged(2), mpegFrame([0xff, 0xf3, 0x80, 0xc0], 9, 500)]))
-  writeFileSync(join(mpegDir, '3.mp3'), Buffer.concat([tagged(3), mpegFrame([0xff, 0xfd, 0x90, 0x00], 0, 0)]))
+  const tagged = (n) =>
+    mp3({ frames: { TALB: 'Mpeg Album', TPE1: 'E', TIT2: `M${n}`, TRCK: String(n) } }).subarray(
+      0,
+      -4
+    )
+  writeFileSync(
+    join(mpegDir, '1.mp3'),
+    Buffer.concat([tagged(1), mpegFrame([0xff, 0xfb, 0x90, 0x00], 32, 1000)])
+  )
+  writeFileSync(
+    join(mpegDir, '2.mp3'),
+    Buffer.concat([tagged(2), mpegFrame([0xff, 0xf3, 0x80, 0xc0], 9, 500)])
+  )
+  writeFileSync(
+    join(mpegDir, '3.mp3'),
+    Buffer.concat([tagged(3), mpegFrame([0xff, 0xfd, 0x90, 0x00], 0, 0)])
+  )
 
   const relay = await startBareRelay(t, {
     storage,
@@ -245,14 +275,20 @@ test('a folder becomes one album through a relay', { timeout: 240_000 }, async (
     }
     await sleep(1000)
   }
-  assert.equal(rows.length, 12, `expected every folder's tracks, got ${rows.length}: ${errors.slice(-3).join(' ')}`)
-  const opusRows = rows.filter(r => r.title === 'C · Opus Album')
-  assert.deepEqual(opusRows.map(r => r.music?.title).sort(), ['O1', 'O2'], 'Opus tags are read')
-  assert.equal(new Set(opusRows.map(r => r.seriesKey)).size, 1, 'one Opus album')
+  assert.equal(
+    rows.length,
+    12,
+    `expected every folder's tracks, got ${rows.length}: ${errors.slice(-3).join(' ')}`
+  )
+  const opusRows = rows.filter((r) => r.title === 'C · Opus Album')
+  assert.deepEqual(opusRows.map((r) => r.music?.title).sort(), ['O1', 'O2'], 'Opus tags are read')
+  assert.equal(new Set(opusRows.map((r) => r.seriesKey)).size, 1, 'one Opus album')
 
   const audioOf = async (r) => {
     for (let i = 0; i < 10; i++) {
-      const info = await (await fetch(`http://127.0.0.1:${port}/v1/entries/info?key=${encodeURIComponent(r.key)}`)).json()
+      const info = await (
+        await fetch(`http://127.0.0.1:${port}/v1/entries/info?key=${encodeURIComponent(r.key)}`)
+      ).json()
       if (info.media) {
         return {
           codec: info.media.audio[0]?.codec,
@@ -267,22 +303,44 @@ test('a folder becomes one album through a relay', { timeout: 240_000 }, async (
   }
   const mpeg = Object.fromEntries(
     await Promise.all(
-      rows.filter(r => r.title === 'E · Mpeg Album').map(async r => [r.music?.title, await audioOf(r)])
+      rows
+        .filter((r) => r.title === 'E · Mpeg Album')
+        .map(async (r) => [r.music?.title, await audioOf(r)])
     )
   )
   assert.deepEqual(mpeg, {
-    M1: { codec: 'MP3', rate: 44100, channels: 2, duration: Math.round(1000 * 1152 / 44100 * 1000) / 1000 },
-    M2: { codec: 'MP3', rate: 22050, channels: 1, duration: Math.round(500 * 576 / 22050 * 1000) / 1000 },
+    M1: {
+      codec: 'MP3',
+      rate: 44100,
+      channels: 2,
+      duration: Math.round(((1000 * 1152) / 44100) * 1000) / 1000
+    },
+    M2: {
+      codec: 'MP3',
+      rate: 22050,
+      channels: 1,
+      duration: Math.round(((500 * 576) / 22050) * 1000) / 1000
+    },
     M3: { codec: 'MP2', rate: 44100, channels: 2, duration: null }
   })
-  assert.ok(rows.every(r => !r.id.startsWith('undefined')), 'no track lands on an "undefined" release')
+  assert.ok(
+    rows.every((r) => !r.id.startsWith('undefined')),
+    'no track lands on an "undefined" release'
+  )
 
-  const noNum = rows.filter(r => r.title === 'B · No Numbers')
-  assert.deepEqual(noNum.map(r => r.id.replace(/^album:[0-9a-f]{20}:/, '')).sort(), ['s01e01', 's01e02'], 'numbered by folder position')
-  assert.equal(new Set(noNum.map(r => r.seriesKey)).size, 1, 'one album')
+  const noNum = rows.filter((r) => r.title === 'B · No Numbers')
+  assert.deepEqual(
+    noNum.map((r) => r.id.replace(/^album:[0-9a-f]{20}:/, '')).sort(),
+    ['s01e01', 's01e02'],
+    'numbered by folder position'
+  )
+  assert.equal(new Set(noNum.map((r) => r.seriesKey)).size, 1, 'one album')
 
-  const discogs = rows.filter(r => r.id.startsWith('discogs:'))
-  assert.deepEqual(discogs.map(r => r.id).sort(), ['discogs:r12345:s01e01', 'discogs:r12345:s01e02'])
+  const discogs = rows.filter((r) => r.id.startsWith('discogs:'))
+  assert.deepEqual(discogs.map((r) => r.id).sort(), [
+    'discogs:r12345:s01e01',
+    'discogs:r12345:s01e02'
+  ])
   writeFileSync(join(discogsDir, '03 - T3.flac'), discogsTrack(3))
   const rescan = await (
     await fetch(`http://127.0.0.1:${port}/v1/plugins/watch-dir/run`, {
@@ -291,23 +349,34 @@ test('a folder becomes one album through a relay', { timeout: 240_000 }, async (
       body: '{}'
     })
   ).json()
-  assert.deepEqual(rescan.items.map(i => i.id), ['discogs:r12345:s01e03'], 'an added track keeps its release id')
+  assert.deepEqual(
+    rescan.items.map((i) => i.id),
+    ['discogs:r12345:s01e03'],
+    'an added track keeps its release id'
+  )
 
-  const blue = rows.filter(r => r.id.startsWith('mb:'))
+  const blue = rows.filter((r) => r.id.startsWith('mb:'))
   for (const r of blue) assert.match(r.id, /^mb:0123456789abcdef0123456789abcdef:s01e\d{2}$/, r.id)
-  assert.equal(blue[0].title, 'John Coltrane · Blue Train', 'every track carries the album as its title')
-  assert.equal(new Set(blue.map(r => r.seriesKey)).size, 1, 'one album')
-  assert.equal(new Set(blue.map(r => r.season)).size, 1, 'one disc')
-  assert.deepEqual([...new Set(blue.map(r => r.episode))].sort((a, b) => a - b), [1, 2, 3])
+  assert.equal(
+    blue[0].title,
+    'John Coltrane · Blue Train',
+    'every track carries the album as its title'
+  )
+  assert.equal(new Set(blue.map((r) => r.seriesKey)).size, 1, 'one album')
+  assert.equal(new Set(blue.map((r) => r.season)).size, 1, 'one disc')
+  assert.deepEqual(
+    [...new Set(blue.map((r) => r.episode))].sort((a, b) => a - b),
+    [1, 2, 3]
+  )
 
-  const first = blue.find(r => r.episode === 1)
+  const first = blue.find((r) => r.episode === 1)
   assert.equal(first.music?.title, 'Blue Train', 'the track says its own name')
   assert.equal(first.music?.artist, 'John Coltrane')
 
   const m3u = await (await fetch(`http://127.0.0.1:${port}/v1/playlist.m3u`)).text()
-  const lines = m3u.split('\n').filter(l => l.startsWith('#EXTINF'))
+  const lines = m3u.split('\n').filter((l) => l.startsWith('#EXTINF'))
   assert.equal(lines.length, rows.length + 1)
-  assert.ok(lines.some(l => /Blue Train/.test(l)))
+  assert.ok(lines.some((l) => /Blue Train/.test(l)))
 
   const json = JSON.stringify(rows)
   assert.ok(!json.includes(dir), 'no staging path in the catalog')

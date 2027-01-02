@@ -198,13 +198,20 @@ export function normalizeImdbId(raw) {
 }
 
 export const normalizeRawKey = (raw) =>
-  normalizeImdbId(raw) || String(raw || '').trim().toLowerCase()
+  normalizeImdbId(raw) ||
+  String(raw || '')
+    .trim()
+    .toLowerCase()
 
 export function normalizedItemKey(item) {
   const imdb = normalizeImdbId(item?.imdbId || item?.imdb_id || item?.id)
   if (imdb) return imdb
-  const type = String(item?.type || 'movie').trim().toLowerCase()
-  const title = String(item?.title || item?.name || '').trim().toLowerCase()
+  const type = String(item?.type || 'movie')
+    .trim()
+    .toLowerCase()
+  const title = String(item?.title || item?.name || '')
+    .trim()
+    .toLowerCase()
   return title ? `${type}:${title}:${Number(item?.year) || 0}` : ''
 }
 
@@ -248,7 +255,9 @@ export function mergePageItems(existing, incoming, globalExcludedIds = []) {
 }
 
 export function normalizeGenre(raw) {
-  const clean = String(raw || '').trim().toLowerCase()
+  const clean = String(raw || '')
+    .trim()
+    .toLowerCase()
   return clean ? CANONICAL_GENRES.get(clean) || null : null
 }
 
@@ -272,8 +281,7 @@ export function buildRecommendationSpecs(watched, { typeFilter = '', maxShelves 
   const normFilter = typeFilter === 'movie' || typeFilter === 'series' ? typeFilter : ''
   const sorted = [...watched].sort(
     (a, b) =>
-      (Number(b?.updatedAt ?? b?.watchedAtMs) || 0) -
-      (Number(a?.updatedAt ?? a?.watchedAtMs) || 0)
+      (Number(b?.updatedAt ?? b?.watchedAtMs) || 0) - (Number(a?.updatedAt ?? a?.watchedAtMs) || 0)
   )
   const seenImdb = new Set()
   const seenPairs = new Set()
@@ -281,7 +289,9 @@ export function buildRecommendationSpecs(watched, { typeFilter = '', maxShelves 
   for (const entry of sorted) {
     const rawTitle = String(entry?.title || '').trim()
     if (!rawTitle) continue
-    const rawType = String(entry?.type || entry?.mediaType || '').trim().toLowerCase()
+    const rawType = String(entry?.type || entry?.mediaType || '')
+      .trim()
+      .toLowerCase()
     const mediaType =
       rawType === 'series' || entry?.season != null || entry?.episode != null ? 'series' : 'movie'
     if (normFilter && mediaType !== normFilter) continue
@@ -300,7 +310,10 @@ export function buildRecommendationSpecs(watched, { typeFilter = '', maxShelves 
     if (seenPairs.has(pairKey)) continue
     if (imdb) seenImdb.add(imdb)
     seenPairs.add(pairKey)
-    const slug = primaryGenre.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '')
+    const slug = primaryGenre
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
     const pluralKind = mediaType === 'series' ? 'series' : 'movies'
     const subtitle = imdb ? `Similar ${pluralKind}` : `Top-rated ${primaryGenre} ${pluralKind}`
     specs.push({
@@ -318,7 +331,9 @@ export function buildRecommendationSpecs(watched, { typeFilter = '', maxShelves 
 }
 
 export function specsForSurface(surface, { watched = [], type = '', maxRecommendations = 3 } = {}) {
-  const clean = String(surface || 'home').trim().toLowerCase()
+  const clean = String(surface || 'home')
+    .trim()
+    .toLowerCase()
   if (clean === 'movies' || clean === 'movie') return [...DISCOVER_MOVIE_SHELF_SPECS]
   if (clean === 'series' || clean === 'tv' || clean === 'shows') {
     return [...DISCOVER_SERIES_SHELF_SPECS]
@@ -416,7 +431,9 @@ export function rankGenreSimilar({
   if (!cap || !Array.isArray(candidates) || !candidates.length) return []
   const normTargetImdb = normalizeImdbId(targetImdbId)
   const normTargetType = targetType === 'series' ? 'series' : 'movie'
-  const normTargetTitle = String(targetTitle || '').trim().toLowerCase()
+  const normTargetTitle = String(targetTitle || '')
+    .trim()
+    .toLowerCase()
   const scopeAnchor = normTargetImdb || `${normTargetType}:${normTargetTitle}`
 
   const targetGenreList = []
@@ -435,7 +452,9 @@ export function rankGenreSimilar({
     if (!cand || typeof cand !== 'object') continue
     const candImdb = normalizeImdbId(cand.imdbId || cand.imdb_id || cand.id)
     const candType = cand.type === 'series' ? 'series' : 'movie'
-    const candTitle = String(cand.title || cand.name || '').trim().toLowerCase()
+    const candTitle = String(cand.title || cand.name || '')
+      .trim()
+      .toLowerCase()
     if (normTargetImdb && candImdb === normTargetImdb) continue
     if (normTargetTitle && candType === normTargetType && candTitle === normTargetTitle) continue
     const key = normalizedItemKey(cand)
@@ -483,7 +502,9 @@ export function rankGenreSimilar({
 }
 
 export function genreToMetaSlugs(genre, list = 'top') {
-  const g = String(genre || '').trim().toLowerCase()
+  const g = String(genre || '')
+    .trim()
+    .toLowerCase()
   if (!g) return list === 'imdbRating' ? ['top-rated', 'top_rated', 'popular'] : ['popular', 'top']
   const slug = g.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
   return slug ? [`genre/${slug}`, slug, `popular/${slug}`] : ['popular']

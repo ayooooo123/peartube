@@ -11,6 +11,7 @@ import {
   resolveOdyseeCreator,
   resolvePeertubeCreator
 } from './discover-platforms.js'
+import { createDiscoverThumbs } from './discover-thumbs.js'
 import { createDiscoverVideo } from './discover-video.js'
 import { createDiscoverArtMeta } from './discover-art-meta.js'
 import { createDiscoverMusic } from './discover-ytm.js'
@@ -18,15 +19,12 @@ import { fetchRumbleCreatorItems, resolveRumbleCreatorRecord } from './discover-
 import {
   BROWSER_HEADERS,
   DISCOVER_SOURCES,
-  THUMB_HEADERS,
   asText,
   buildLibraryMatcher,
   detectSourceFromInput,
   extractYoutubeChannelId,
   metaContent,
-  parseYoutubeFeedXml,
-  sha256Hex,
-  sniffImageMime
+  parseYoutubeFeedXml
 } from './discover-feeds.js'
 import { logger } from '#logger'
 
@@ -35,11 +33,6 @@ export { DISCOVER_SOURCES, parseYoutubeFeedXml }
 const MAX_CREATORS = 200
 const FEED_TTL_MS = 10 * 60 * 1000
 const FETCH_TIMEOUT_MS = 12_000
-const THUMB_MAX_BYTES = 4 * 1024 * 1024
-const THUMB_URLS_MAX = 2048
-const THUMB_CACHE_MAX = 512
-const THUMB_TOKEN = /^[0-9a-f]{20}$/
-const IMAGE_MIME = /^image\/(jpe?g|png|webp|gif)\b/i
 
 async function runPool(items, concurrency, fn) {
   const results = new Array(items.length)
@@ -87,20 +80,8 @@ export function createDiscover({
     encryptAtRest,
     decryptAtRest
   })
-  const thumbUrls = new Map()
-  const thumbCache = new Map()
+  const { registerThumb, thumb, clearThumbs } = createDiscoverThumbs(fetchBytes)
   const feedCache = new Map()
-
-  function registerThumb(rawUrl) {
-    if (typeof rawUrl !== 'string') return ''
-    let clean = rawUrl.trim()
-    if (clean.startsWith('//')) clean = `https:${clean}`
-    if (!/^https?:\/\//i.test(clean)) return ''
-    const token = sha256Hex(clean).slice(0, 20)
-    thumbUrls.set(token, clean)
-    while (thumbUrls.size > THUMB_URLS_MAX) thumbUrls.delete(thumbUrls.keys().next().value)
-    return `/v1/discover/thumb/${token}`
-  }
 
   function hydrateCreator(c) {
     return {
@@ -170,8 +151,7 @@ export function createDiscover({
     store.flushBeforeLock(creators)
     creators = []
     feedCache.clear()
-    thumbUrls.clear()
-    thumbCache.clear()
+    clearThumbs()
   }
   const requireFetch = () => {
     if (typeof fetchBytes !== 'function') {
@@ -438,43 +418,6 @@ export function createDiscover({
     rumbleSiteOrigin,
     odyseeApiBase
   })
-
-  async function thumb(token) {
-    if (!THUMB_TOKEN.test(String(token || ''))) return null
-    const cached = thumbCache.get(token)
-    if (cached) return cached
-    const url = thumbUrls.get(token)
-    if (!url || typeof fetchBytes !== 'function') return null
-    let res
-    try {
-      res = await fetchBytes(url, {
-        timeoutMs: 8000,
-        maxBytes: THUMB_MAX_BYTES,
-        headers: THUMB_HEADERS
-      })
-    } catch {
-      return null
-    }
-    if (
-      !res ||
-      res.status !== 200 ||
-      !res.body ||
-      res.body.byteLength === 0 ||
-      res.body.byteLength > THUMB_MAX_BYTES
-    )
-      return null
-    const rawType = String(res.headers?.['content-type'] || '')
-      .split(';')[0]
-      .trim()
-      .toLowerCase()
-    const normalized = rawType === 'image/jpg' ? 'image/jpeg' : rawType
-    const mime = IMAGE_MIME.test(normalized) ? normalized : sniffImageMime(res.body)
-    if (!mime) return null
-    const entry = { type: mime, bytes: res.body }
-    thumbCache.set(token, entry)
-    while (thumbCache.size > THUMB_CACHE_MAX) thumbCache.delete(thumbCache.keys().next().value)
-    return entry
-  }
 
   const video = createDiscoverVideo({
     fetchBytes: (...a) => requireFetch()(...a),

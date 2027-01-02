@@ -58,7 +58,8 @@ function parseStrictSpan(raw) {
 }
 
 function parsePositiveInt(raw) {
-  if (typeof raw === 'number') return Number.isSafeInteger(raw) && raw >= 1 && raw <= 9999 ? raw : null
+  if (typeof raw === 'number')
+    return Number.isSafeInteger(raw) && raw >= 1 && raw <= 9999 ? raw : null
   if (typeof raw === 'string') {
     const clean = raw.trim()
     if (!POS_INT_RE.test(clean)) return null
@@ -226,12 +227,12 @@ export function hasSegmentsData(rec) {
   if (!rec || typeof rec !== 'object') return false
   return Boolean(
     rec.intro ||
-      rec.recap ||
-      rec.outro ||
-      rec.postCredits ||
-      rec.noIntro ||
-      rec.noRecap ||
-      rec.noOutro
+    rec.recap ||
+    rec.outro ||
+    rec.postCredits ||
+    rec.noIntro ||
+    rec.noRecap ||
+    rec.noOutro
   )
 }
 

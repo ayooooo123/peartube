@@ -72,7 +72,11 @@ function closeServer(server) {
 
 const TORBOX_CANDIDATE = { infoHash: TEST_HASH, title: 'Feature Film 2025' }
 
-async function withMockDebridServer(handler, fn, { type = 'torbox', id = 'tb', host = '127.0.0.1' } = {}) {
+async function withMockDebridServer(
+  handler,
+  fn,
+  { type = 'torbox', id = 'tb', host = '127.0.0.1' } = {}
+) {
   closeDebridAgents()
   let connections = 0
   const seen = []
@@ -82,7 +86,13 @@ async function withMockDebridServer(handler, fn, { type = 'torbox', id = 'tb', h
   })
   const port = await listenServer(server, host)
   const providers = [
-    { id, type, apiKey: 'test-key', baseUrl: `http://${host || 'localhost'}:${port}`, enabled: true }
+    {
+      id,
+      type,
+      apiKey: 'test-key',
+      baseUrl: `http://${host || 'localhost'}:${port}`,
+      enabled: true
+    }
   ]
   try {
     return await fn({
@@ -98,27 +108,34 @@ async function withMockDebridServer(handler, fn, { type = 'torbox', id = 'tb', h
 }
 
 test('TorBox sequential calls reuse one keep-alive connection across checkDebridCache and resolveWithDebrid', async () => {
-  await withMockDebridServer(handleMockTorboxRequest, async ({ seen, providers, getConnections }) => {
-    const checked = await checkDebridCache(providers, [TORBOX_CANDIDATE], { allowPrivate: true })
-    assert.equal(checked[0].cached, true)
+  await withMockDebridServer(
+    handleMockTorboxRequest,
+    async ({ seen, providers, getConnections }) => {
+      const checked = await checkDebridCache(providers, [TORBOX_CANDIDATE], { allowPrivate: true })
+      assert.equal(checked[0].cached, true)
 
-    const resolved = await resolveWithDebrid(providers, checked[0], {}, { allowPrivate: true })
-    assert.equal(resolved.url, 'https://cdn.example.invalid/torbox/77/3.mkv')
-    assert.deepEqual(seen, [
-      '/torrents/checkcached',
-      '/torrents/createtorrent',
-      '/torrents/mylist',
-      '/torrents/requestdl'
-    ])
-    let connections = getConnections()
-    assert.equal(connections, 1, 'all 4 sequential TorBox API calls should reuse 1 TCP socket')
+      const resolved = await resolveWithDebrid(providers, checked[0], {}, { allowPrivate: true })
+      assert.equal(resolved.url, 'https://cdn.example.invalid/torbox/77/3.mkv')
+      assert.deepEqual(seen, [
+        '/torrents/checkcached',
+        '/torrents/createtorrent',
+        '/torrents/mylist',
+        '/torrents/requestdl'
+      ])
+      let connections = getConnections()
+      assert.equal(connections, 1, 'all 4 sequential TorBox API calls should reuse 1 TCP socket')
 
-    const beforeControl = connections
-    await checkDebridCache(providers, [TORBOX_CANDIDATE], { allowPrivate: true, agent: false })
-    await resolveWithDebrid(providers, TORBOX_CANDIDATE, {}, { allowPrivate: true, agent: false })
-    connections = getConnections()
-    assert.equal(connections - beforeControl, 4, 'unpooled control must open 1 socket per request')
-  })
+      const beforeControl = connections
+      await checkDebridCache(providers, [TORBOX_CANDIDATE], { allowPrivate: true, agent: false })
+      await resolveWithDebrid(providers, TORBOX_CANDIDATE, {}, { allowPrivate: true, agent: false })
+      connections = getConnections()
+      assert.equal(
+        connections - beforeControl,
+        4,
+        'unpooled control must open 1 socket per request'
+      )
+    }
+  )
 })
 
 test('Real-Debrid sequential resolveMagnet calls reuse one keep-alive connection', async () => {
@@ -249,7 +266,9 @@ test('dropped reused POST does not retry or double-submit createtorrent', async 
       let connections = getConnections()
       assert.equal(connections, 1)
 
-      await assert.rejects(() => resolveWithDebrid(providers, candidate, {}, { allowPrivate: true }))
+      await assert.rejects(() =>
+        resolveWithDebrid(providers, candidate, {}, { allowPrivate: true })
+      )
       assert.equal(arrivals, 1, 'dropped POST must arrive exactly once and never auto-retry')
       connections = getConnections()
       assert.equal(connections, 1, 'dropped POST must not open a retry connection')

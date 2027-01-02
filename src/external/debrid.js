@@ -184,11 +184,7 @@ function torBoxClient(cfg, opts) {
 
 function allDebridClient(cfg, opts) {
   const agent = 'Mozilla/5.0'
-  const req = createDebridRequester(
-    cfg.baseUrl || 'https://api.alldebrid.com/v4',
-    cfg.apiKey,
-    opts
-  )
+  const req = createDebridRequester(cfg.baseUrl || 'https://api.alldebrid.com/v4', cfg.apiKey, opts)
   return {
     async testAccount() {
       const res = await req(`/user?agent=${agent}`)

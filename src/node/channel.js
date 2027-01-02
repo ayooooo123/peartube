@@ -7,7 +7,12 @@ import { boundAdmission } from './admission.js'
 import { createChannelWriters } from './channel-writers.js'
 import { channelAppendSkip } from './dry-run.js'
 import { settleChannelFounder } from './founder.js'
-import { broadcastWakeupUpdate, closeQuiet, logQuiet, reconcileWriterCores } from './runtime-guards.js'
+import {
+  broadcastWakeupUpdate,
+  closeQuiet,
+  logQuiet,
+  reconcileWriterCores
+} from './runtime-guards.js'
 import { logger } from '#logger'
 
 export function applied(bee) {

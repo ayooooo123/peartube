@@ -668,7 +668,10 @@ export function createApi(state) {
     }
     if (path.startsWith('/v1/discover')) {
       if (!state.discover) throw httpErr('Discover unavailable on this peer', 404)
-      const discoverCtx = { meta: state.node?.meta || null, clearnetBlocked: isClearnetMetaBlocked(state) }
+      const discoverCtx = {
+        meta: state.node?.meta || null,
+        clearnetBlocked: isClearnetMetaBlocked(state)
+      }
       if (req.method === 'GET' && path === '/v1/discover/creators')
         return state.discover.listCreators()
       if (req.method === 'GET' && path === '/v1/discover/creators/search') {
@@ -1026,7 +1029,14 @@ export function createApi(state) {
     }
     if (req.method === 'POST' && path === '/v1/acquire') {
       if (!acquirer) throw httpErr('Acquire unavailable on read-only peer', 404)
-      const { id, title, source, channel, private: isPrivate = false, music = null } = await body(req)
+      const {
+        id,
+        title,
+        source,
+        channel,
+        private: isPrivate = false,
+        music = null
+      } = await body(req)
       return acquirer.add({ id, title, source, channel, private: isPrivate, music })
     }
     if (req.method === 'GET' && path === '/v1/jobs') {
@@ -1381,7 +1391,9 @@ export function createApi(state) {
       req.method === 'GET' &&
       url.pathname.match(/^\/v1\/providers\/([a-z0-9-]+)\/thumb\/([\w-]{1,64})$/)
     if (thumbMatch) {
-      await serveOwnerThumb(req, res, () => state.mirror?.providerThumb(thumbMatch[1], thumbMatch[2]))
+      await serveOwnerThumb(req, res, () =>
+        state.mirror?.providerThumb(thumbMatch[1], thumbMatch[2])
+      )
       return
     }
     if (req.method === 'POST' && url.pathname === '/v1/search/sources') {

@@ -68,7 +68,8 @@ async function resolveAuthority(snap, { bee, decoded, rootHex, writer, opts, own
         decoded.type === 'announce' ||
         decoded.type === 'source' ||
         (decoded.type === 'remove' && decoded.key.split('/')[1] === writer)
-      if (canOptimistic) return { role: 'writer', claimedHere: false, revoked: false, unverified: true }
+      if (canOptimistic)
+        return { role: 'writer', claimedHere: false, revoked: false, unverified: true }
     }
     if (
       opts?.writable &&
@@ -177,7 +178,12 @@ async function evalAccountMutation(snap, decoded, { rootHex, writer, claimedHere
   return checkAccountSlotFreshness(decoded, writer, parseJson(slotNode?.value))
 }
 
-async function runDryOp(bee, op, writerKeyHex, { decode, missingReason, ownerOnly, opts, evalMutation }) {
+async function runDryOp(
+  bee,
+  op,
+  writerKeyHex,
+  { decode, missingReason, ownerOnly, opts, evalMutation }
+) {
   const rawStr = normalizeOpInput(op)
   const decoded = decode(rawStr)
   if (!decoded) return { ok: false, reason: 'invalid_op' }

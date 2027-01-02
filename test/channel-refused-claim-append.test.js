@@ -39,7 +39,10 @@ function slowOwnerRecord(t) {
   return () => reads
 }
 
-async function seedHolder(t, { id = `yt:slowowner${dirs.length}:s01e01`, title = 'Slow owner record', fill = 2 } = {}) {
+async function seedHolder(
+  t,
+  { id = `yt:slowowner${dirs.length}:s01e01`, title = 'Slow owner record', fill = 2 } = {}
+) {
   const owner = await createNode({ storage: tmp(), masterSeed: SEED, bootstrap: [] })
   const channel = owner.status().channel
   await owner.close()

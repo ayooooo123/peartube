@@ -36,7 +36,9 @@ export function lanEndpointFor(ctx) {
 
 export function destroyTopicSession(ctx, sess, label) {
   if (sess && !ctx.life.closing) {
-    sess.destroy?.().catch((err) => logger.debug(`${label} topic destroy failed:`, err?.message || err))
+    sess
+      .destroy?.()
+      .catch((err) => logger.debug(`${label} topic destroy failed:`, err?.message || err))
   }
 }
 
@@ -264,7 +266,8 @@ export function decryptAndValidateDeliver(localPub, peer, req) {
 export async function verifySwitchedIdentity(ctx, { cur, info, verifyCandidateLink, emitEvent }) {
   if (ctx.identity.isVaultLocked()) throw lockedVaultError()
   // Always run built-in channel & account checks first; custom hooks cannot bypass them.
-  if (ctx.identity.idVault?.channelKey !== info.expectedChannelKey) throw codedError('channel_mismatch')
+  if (ctx.identity.idVault?.channelKey !== info.expectedChannelKey)
+    throw codedError('channel_mismatch')
   if (ctx.account?.open) {
     await ctx.account.open({ join: true })
     const accSt = await ctx.account.status?.()

@@ -41,8 +41,11 @@ async function spawnProductionWorklet(opts = {}) {
   return w
 }
 
-const startWorklet = (w, trackersDir, { settings = OFFLINE_SETTINGS, guest = false, ...rest } = {}) =>
-  w.call('start', { trackersDir, defaultFolder: 'channels-v2', settings, guest, ...rest })
+const startWorklet = (
+  w,
+  trackersDir,
+  { settings = OFFLINE_SETTINGS, guest = false, ...rest } = {}
+) => w.call('start', { trackersDir, defaultFolder: 'channels-v2', settings, guest, ...rest })
 
 async function seedPublishedClip(storageDir, { guest = true, id, title, file, payload }) {
   const n = await createNode({ storage: storageDir, guest, join: false, bootstrap: [] })
@@ -50,7 +53,9 @@ async function seedPublishedClip(storageDir, { guest = true, id, title, file, pa
     await n.publish({ id, title, file }, Readable.from([b4a.from(payload)]))
     return await n.identity()
   } finally {
-    await Promise.allSettled([withDeadline(n.close(), CLOSE_TIMEOUT_MS, 'seedPublishedClip node.close()')])
+    await Promise.allSettled([
+      withDeadline(n.close(), CLOSE_TIMEOUT_MS, 'seedPublishedClip node.close()')
+    ])
   }
 }
 

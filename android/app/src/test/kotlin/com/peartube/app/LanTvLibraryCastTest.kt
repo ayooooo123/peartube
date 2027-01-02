@@ -291,5 +291,5 @@ class LanTvLibraryCastTest {
     }
 
     @After
-    fun shutDown() = shutDownTestModel(model, assertCompleted = false)
+    fun shutDown() = shutDownTestModel(model)
 }

@@ -27,7 +27,8 @@ function resolveBrowserBinary(explicit) {
     return path
   }
   const found = BROWSER_CANDIDATES.find((p) => existsSync(p))
-  if (!found) throw new Error('No Chromium/Brave browser binary found. Set PUPPETEER_EXECUTABLE_PATH.')
+  if (!found)
+    throw new Error('No Chromium/Brave browser binary found. Set PUPPETEER_EXECUTABLE_PATH.')
   return found
 }
 
@@ -40,8 +41,14 @@ async function attachCdpSocket(wsUrl) {
         const sid = m.params?.sessionId
         if (sid) {
           Promise.allSettled([
-            send('Network.enable', { maxTotalBufferSize: 1_000_000, maxResourceBufferSize: 100_000 }, sid),
-            ...(m.params.waitingForDebugger ? [send('Runtime.runIfWaitingForDebugger', {}, sid)] : [])
+            send(
+              'Network.enable',
+              { maxTotalBufferSize: 1_000_000, maxResourceBufferSize: 100_000 },
+              sid
+            ),
+            ...(m.params.waitingForDebugger
+              ? [send('Runtime.runIfWaitingForDebugger', {}, sid)]
+              : [])
           ])
         }
         return true
@@ -76,7 +83,10 @@ async function attachCdpSocket(wsUrl) {
       await send('Runtime.enable')
       await send('Log.enable')
       await send('Page.enable')
-      await send('Network.enable', { maxTotalBufferSize: 1_000_000, maxResourceBufferSize: 100_000 })
+      await send('Network.enable', {
+        maxTotalBufferSize: 1_000_000,
+        maxResourceBufferSize: 100_000
+      })
       await send('Target.setAutoAttach', {
         autoAttach: true,
         waitForDebuggerOnStart: false,
@@ -235,7 +245,8 @@ export async function launchBrowser(opts = {}) {
   let firstTarget = null
   try {
     debugPort = await waitForDevToolsPort(userDataDir, 400, 50)
-    if (!debugPort || !/^\d+$/.test(debugPort)) throw new Error('Timed out waiting for DevToolsActivePort')
+    if (!debugPort || !/^\d+$/.test(debugPort))
+      throw new Error('Timed out waiting for DevToolsActivePort')
     firstTarget = await waitForPageTarget(debugPort, null, 200, 50)
     if (!firstTarget) throw new Error('Timed out waiting for initial browser page target')
   } catch (err) {

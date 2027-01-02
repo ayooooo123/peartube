@@ -30,13 +30,36 @@ test('sniffArtHeader extracts MIME + dimensions for WebP/PNG/JPEG and rejects in
   assert.ok(metaMirror, 'src/meta-mirror.js must exist')
   const { sniffArtHeader } = metaMirror
 
-  assert.deepEqual(sniffArtHeader(makeWebpVp8x(600, 900)), { mime: 'image/webp', width: 600, height: 900 })
-  assert.deepEqual(sniffArtHeader(makeWebpVp8l(512, 512)), { mime: 'image/webp', width: 512, height: 512 })
-  assert.deepEqual(sniffArtHeader(makeWebpVp8(1280, 720)), { mime: 'image/webp', width: 1280, height: 720 })
-  assert.deepEqual(sniffArtHeader(makePng(800, 1200)), { mime: 'image/png', width: 800, height: 1200 })
-  assert.deepEqual(sniffArtHeader(makeJpeg(1920, 1080)), { mime: 'image/jpeg', width: 1920, height: 1080 })
+  assert.deepEqual(sniffArtHeader(makeWebpVp8x(600, 900)), {
+    mime: 'image/webp',
+    width: 600,
+    height: 900
+  })
+  assert.deepEqual(sniffArtHeader(makeWebpVp8l(512, 512)), {
+    mime: 'image/webp',
+    width: 512,
+    height: 512
+  })
+  assert.deepEqual(sniffArtHeader(makeWebpVp8(1280, 720)), {
+    mime: 'image/webp',
+    width: 1280,
+    height: 720
+  })
+  assert.deepEqual(sniffArtHeader(makePng(800, 1200)), {
+    mime: 'image/png',
+    width: 800,
+    height: 1200
+  })
+  assert.deepEqual(sniffArtHeader(makeJpeg(1920, 1080)), {
+    mime: 'image/jpeg',
+    width: 1920,
+    height: 1080
+  })
 
-  assert.equal(sniffArtHeader(b4a.from('<!doctype html><html><body>502 Bad Gateway</body></html>')), null)
+  assert.equal(
+    sniffArtHeader(b4a.from('<!doctype html><html><body>502 Bad Gateway</body></html>')),
+    null
+  )
   assert.equal(sniffArtHeader(b4a.from('RIFF\x04\x00\x00\x00WEBP')), null)
   assert.equal(sniffArtHeader(b4a.alloc(4)), null)
   assert.equal(sniffArtHeader(null), null)
@@ -74,378 +97,512 @@ test('encodeThumbHash produces deterministic compact <=25-byte ThumbHashes', () 
   assert.throws(() => encodeThumbHash(4, 4, b4a.alloc(10)), /too short/)
 })
 
-test('end-to-end mirrorCinemetaTitle + mirrorMusicRelease + rebuildSnapshot + P2P sparse follower', { timeout: 90_000 }, async (t) => {
-  assert.ok(metaMirror, 'src/meta-mirror.js must exist')
-  const { createMetaMirror } = metaMirror
+test(
+  'end-to-end mirrorCinemetaTitle + mirrorMusicRelease + rebuildSnapshot + P2P sparse follower',
+  { timeout: 90_000 },
+  async (t) => {
+    assert.ok(metaMirror, 'src/meta-mirror.js must exist')
+    const { createMetaMirror } = metaMirror
 
-  const matrixPoster = makeWebpVp8x(600, 900, 1)
-  const matrixBackdrop = makeJpeg(1280, 720, 2)
-  const seriesPoster = makePng(500, 750, 3)
-  const albumCover = makeJpeg(500, 500, 4)
-  const albumUuid = '11111111-2222-3333-4444-555555555555'
+    const matrixPoster = makeWebpVp8x(600, 900, 1)
+    const matrixBackdrop = makeJpeg(1280, 720, 2)
+    const seriesPoster = makePng(500, 750, 3)
+    const albumCover = makeJpeg(500, 500, 4)
+    const albumUuid = '11111111-2222-3333-4444-555555555555'
 
-  const routes = {}
-  const origin = await startMockOrigin(t, routes)
-  Object.assign(routes, {
-    '/art/matrix-poster.webp': { contentType: 'image/webp', body: matrixPoster },
-    '/art/matrix-backdrop.jpg': { contentType: 'image/jpeg', body: matrixBackdrop },
-    '/art/bb-poster.png': { contentType: 'image/png', body: seriesPoster },
-    [`/release/${albumUuid}/front-500`]: { contentType: 'image/jpeg', body: albumCover },
-    '/meta/movie/tt0133093.json': {
-      body: JSON.stringify({
-        meta: {
-          id: 'tt0133093',
-          type: 'movie',
-          name: 'The Matrix',
-          year: '1999',
-          imdbRating: '8.7',
-          runtime: '136 min',
-          genres: ['Action', 'Sci-Fi'],
-          director: ['Lana Wachowski', 'Lilly Wachowski'],
-          cast: ['Keanu Reeves', 'Laurence Fishburne'],
-          description: 'A hacker discovers reality is a simulation.',
-          poster: `${origin.baseUrl}/art/matrix-poster.webp`,
-          background: `${origin.baseUrl}/art/matrix-backdrop.jpg`,
-          moviedb_id: 603
-        }
-      })
-    },
-    '/meta/movie/tt0234215.json': {
-      body: JSON.stringify({
-        meta: {
-          id: 'tt0234215',
-          type: 'movie',
-          name: 'The Matrix Reloaded',
-          year: '2003',
-          imdbRating: '7.2',
-          runtime: '138 min',
-          genres: ['Action', 'Sci-Fi'],
-          poster: `${origin.baseUrl}/art/matrix-poster.webp`,
-          description: 'Neo fights to save Zion.'
-        }
-      })
-    },
-    '/meta/series/tt0903747.json': {
-      body: JSON.stringify({
-        meta: {
-          id: 'tt0903747',
-          type: 'series',
-          name: 'Breaking Bad',
-          releaseInfo: '2008-2013',
-          imdbRating: '9.5',
-          runtime: '47 min',
-          genres: ['Crime', 'Drama'],
-          cast: ['Bryan Cranston', 'Aaron Paul'],
-          description: 'A chemistry teacher turns to cooking meth.',
-          poster: `${origin.baseUrl}/art/bb-poster.png`,
-          videos: [
-            { id: 'tt0903747:1:1', title: 'Pilot', season: 1, episode: 1, runtime: '58 min' },
-            { id: 'tt0903747:1:2', title: "Cat's in the Bag...", season: 1, episode: 2, runtime: '48 min' }
+    const routes = {}
+    const origin = await startMockOrigin(t, routes)
+    Object.assign(routes, {
+      '/art/matrix-poster.webp': { contentType: 'image/webp', body: matrixPoster },
+      '/art/matrix-backdrop.jpg': { contentType: 'image/jpeg', body: matrixBackdrop },
+      '/art/bb-poster.png': { contentType: 'image/png', body: seriesPoster },
+      [`/release/${albumUuid}/front-500`]: { contentType: 'image/jpeg', body: albumCover },
+      '/meta/movie/tt0133093.json': {
+        body: JSON.stringify({
+          meta: {
+            id: 'tt0133093',
+            type: 'movie',
+            name: 'The Matrix',
+            year: '1999',
+            imdbRating: '8.7',
+            runtime: '136 min',
+            genres: ['Action', 'Sci-Fi'],
+            director: ['Lana Wachowski', 'Lilly Wachowski'],
+            cast: ['Keanu Reeves', 'Laurence Fishburne'],
+            description: 'A hacker discovers reality is a simulation.',
+            poster: `${origin.baseUrl}/art/matrix-poster.webp`,
+            background: `${origin.baseUrl}/art/matrix-backdrop.jpg`,
+            moviedb_id: 603
+          }
+        })
+      },
+      '/meta/movie/tt0234215.json': {
+        body: JSON.stringify({
+          meta: {
+            id: 'tt0234215',
+            type: 'movie',
+            name: 'The Matrix Reloaded',
+            year: '2003',
+            imdbRating: '7.2',
+            runtime: '138 min',
+            genres: ['Action', 'Sci-Fi'],
+            poster: `${origin.baseUrl}/art/matrix-poster.webp`,
+            description: 'Neo fights to save Zion.'
+          }
+        })
+      },
+      '/meta/series/tt0903747.json': {
+        body: JSON.stringify({
+          meta: {
+            id: 'tt0903747',
+            type: 'series',
+            name: 'Breaking Bad',
+            releaseInfo: '2008-2013',
+            imdbRating: '9.5',
+            runtime: '47 min',
+            genres: ['Crime', 'Drama'],
+            cast: ['Bryan Cranston', 'Aaron Paul'],
+            description: 'A chemistry teacher turns to cooking meth.',
+            poster: `${origin.baseUrl}/art/bb-poster.png`,
+            videos: [
+              { id: 'tt0903747:1:1', title: 'Pilot', season: 1, episode: 1, runtime: '58 min' },
+              {
+                id: 'tt0903747:1:2',
+                title: "Cat's in the Bag...",
+                season: 1,
+                episode: 2,
+                runtime: '48 min'
+              }
+            ]
+          }
+        })
+      },
+      [`/ws/2/release/${albumUuid}?inc=artists+recordings+release-groups&fmt=json`]: {
+        body: JSON.stringify({
+          id: albumUuid,
+          title: 'Discovery',
+          date: '2001-03-12',
+          'artist-credit': [{ name: 'Daft Punk', joinphrase: '' }],
+          'release-group': {
+            id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+            tags: [{ name: 'Electronic' }]
+          },
+          media: [
+            {
+              position: 1,
+              tracks: [
+                { position: 1, title: 'One More Time', length: 320000 },
+                { position: 2, title: 'Aerodynamic', length: 207000 }
+              ]
+            }
           ]
-        }
-      })
-    },
-    [`/ws/2/release/${albumUuid}?inc=artists+recordings+release-groups&fmt=json`]: {
-      body: JSON.stringify({
-        id: albumUuid,
-        title: 'Discovery',
-        date: '2001-03-12',
-        'artist-credit': [{ name: 'Daft Punk', joinphrase: '' }],
-        'release-group': { id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', tags: [{ name: 'Electronic' }] },
-        media: [{
-          position: 1,
-          tracks: [
-            { position: 1, title: 'One More Time', length: 320000 },
-            { position: 2, title: 'Aerodynamic', length: 207000 }
-          ]
-        }]
-      })
-    }
-  })
+        })
+      }
+    })
 
-  const testnet = await createTestnet(3)
-  const founder = await createNode({ storage: makeTmpDir(t), bootstrap: testnet.bootstrap })
-  const follower = await createNode({ storage: makeTmpDir(t), bootstrap: testnet.bootstrap, worklet: true })
-  t.after(async () => {
-    await Promise.allSettled([follower.close(), founder.close()])
-    await testnet.destroy()
-  })
+    const testnet = await createTestnet(3)
+    const founder = await createNode({ storage: makeTmpDir(t), bootstrap: testnet.bootstrap })
+    const follower = await createNode({
+      storage: makeTmpDir(t),
+      bootstrap: testnet.bootstrap,
+      worklet: true
+    })
+    t.after(async () => {
+      await Promise.allSettled([follower.close(), founder.close()])
+      await testnet.destroy()
+    })
 
-  const ch = await founder.meta.createChannel({ alias: 'Mirror Catalog' })
-  const mirror = createMetaMirror({
-    node: founder,
-    metaKey: ch.key,
-    cinemetaUrl: origin.baseUrl,
-    mbUrl: origin.baseUrl,
-    caaUrl: origin.baseUrl,
-    allowPrivate: true
-  })
+    const ch = await founder.meta.createChannel({ alias: 'Mirror Catalog' })
+    const mirror = createMetaMirror({
+      node: founder,
+      metaKey: ch.key,
+      cinemetaUrl: origin.baseUrl,
+      mbUrl: origin.baseUrl,
+      caaUrl: origin.baseUrl,
+      allowPrivate: true
+    })
 
-  const m1 = await mirror.mirrorCinemetaTitle('tt0133093')
-  assert.equal(m1.id, 'imdb:tt0133093')
-  assert.equal(m1.artAdded, 2)
-  assert.equal(m1.artDeduped, 0)
-  assert.equal(m1.card.ratingX10, 87)
+    const m1 = await mirror.mirrorCinemetaTitle('tt0133093')
+    assert.equal(m1.id, 'imdb:tt0133093')
+    assert.equal(m1.artAdded, 2)
+    assert.equal(m1.artDeduped, 0)
+    assert.equal(m1.card.ratingX10, 87)
 
-  const m2 = await mirror.mirrorCinemetaTitle('imdb:tt0234215')
-  assert.equal(m2.artAdded, 0)
-  assert.equal(m2.artDeduped, 1, 'shared poster must deduplicate via BLAKE2b hash')
-  assert.equal(m2.card.posterHash, m1.card.posterHash)
+    const m2 = await mirror.mirrorCinemetaTitle('imdb:tt0234215')
+    assert.equal(m2.artAdded, 0)
+    assert.equal(m2.artDeduped, 1, 'shared poster must deduplicate via BLAKE2b hash')
+    assert.equal(m2.card.posterHash, m1.card.posterHash)
 
-  const s1 = await mirror.mirrorCinemetaTitle('tt0903747')
-  assert.equal(s1.card.kind, 'series')
-  assert.equal(s1.card.year, 2008)
-  assert.equal(s1.detail.items.length, 2)
-  assert.equal(s1.detail.items[0].subId, 'imdb:tt0903747:s01e01')
+    const s1 = await mirror.mirrorCinemetaTitle('tt0903747')
+    assert.equal(s1.card.kind, 'series')
+    assert.equal(s1.card.year, 2008)
+    assert.equal(s1.detail.items.length, 2)
+    assert.equal(s1.detail.items[0].subId, 'imdb:tt0903747:s01e01')
 
-  const a1 = await mirror.mirrorMusicRelease(albumUuid)
-  assert.equal(a1.id, `mb:${albumUuid}`)
-  assert.equal(a1.card.kind, 'album')
-  assert.equal(a1.card.subtitle, 'Daft Punk')
-  assert.equal(a1.card.year, 2001)
-  assert.equal(a1.artAdded, 1)
-  assert.equal(a1.detail.items.length, 2)
-  assert.equal(a1.detail.items[0].label, 'One More Time')
+    const a1 = await mirror.mirrorMusicRelease(albumUuid)
+    assert.equal(a1.id, `mb:${albumUuid}`)
+    assert.equal(a1.card.kind, 'album')
+    assert.equal(a1.card.subtitle, 'Daft Punk')
+    assert.equal(a1.card.year, 2001)
+    assert.equal(a1.artAdded, 1)
+    assert.equal(a1.detail.items.length, 2)
+    assert.equal(a1.detail.items[0].label, 'One More Time')
 
-  const snap = await mirror.rebuildSnapshot()
-  assert.equal(snap.titleCount, 4)
-  assert.ok(snap.listCount >= 6, `expected popular + featured + genre shelves, got ${snap.listCount}`)
-  assert.ok(snap.bucketCount >= 5)
+    const snap = await mirror.rebuildSnapshot()
+    assert.equal(snap.titleCount, 4)
+    assert.ok(
+      snap.listCount >= 6,
+      `expected popular + featured + genre shelves, got ${snap.listCount}`
+    )
+    assert.ok(snap.bucketCount >= 5)
 
-  await follower.meta.addSource(ch.uri)
-  const remCard = await until(() => follower.meta.getCard('imdb:tt0133093'), 30_000, 'follower reads Matrix card')
-  assert.equal(remCard.title, 'The Matrix')
-  assert.equal(remCard.posterHash, m1.card.posterHash)
+    await follower.meta.addSource(ch.uri)
+    const remCard = await until(
+      () => follower.meta.getCard('imdb:tt0133093'),
+      30_000,
+      'follower reads Matrix card'
+    )
+    assert.equal(remCard.title, 'The Matrix')
+    assert.equal(remCard.posterHash, m1.card.posterHash)
 
-  const remDetail = await until(() => follower.meta.getDetail('imdb:tt0903747'), 30_000, 'follower reads series detail')
-  assert.equal(remDetail.items.length, 2)
-  assert.equal(remDetail.items[0].label, 'Pilot')
+    const remDetail = await until(
+      () => follower.meta.getDetail('imdb:tt0903747'),
+      30_000,
+      'follower reads series detail'
+    )
+    assert.equal(remDetail.items.length, 2)
+    assert.equal(remDetail.items[0].label, 'Pilot')
 
-  const remAlbum = await until(() => follower.meta.getDetail(`mb:${albumUuid}`), 30_000, 'follower reads album detail')
-  assert.equal(remAlbum.items.length, 2)
+    const remAlbum = await until(
+      () => follower.meta.getDetail(`mb:${albumUuid}`),
+      30_000,
+      'follower reads album detail'
+    )
+    assert.equal(remAlbum.items.length, 2)
 
-  const remArt = await until(() => follower.meta.getArt(m1.card.posterHash), 30_000, 'follower verifies Matrix poster')
-  assert.equal(remArt.mime, 'image/webp')
-  assert.equal(remArt.width, 600)
-  assert.equal(remArt.height, 900)
-  assert.deepEqual(remArt.bytes, matrixPoster)
+    const remArt = await until(
+      () => follower.meta.getArt(m1.card.posterHash),
+      30_000,
+      'follower verifies Matrix poster'
+    )
+    assert.equal(remArt.mime, 'image/webp')
+    assert.equal(remArt.width, 600)
+    assert.equal(remArt.height, 900)
+    assert.deepEqual(remArt.bytes, matrixPoster)
 
-  const popularMovies = await until(() => follower.meta.getList('movie', 'popular'), 30_000, 'follower reads movie/popular')
-  assert.deepEqual(popularMovies.ids, ['imdb:tt0133093', 'imdb:tt0234215'])
+    const popularMovies = await until(
+      () => follower.meta.getList('movie', 'popular'),
+      30_000,
+      'follower reads movie/popular'
+    )
+    assert.deepEqual(popularMovies.ids, ['imdb:tt0133093', 'imdb:tt0234215'])
 
-  const scifiMovies = await until(() => follower.meta.getList('movie', 'genre/sci-fi'), 30_000, 'follower reads movie/genre/sci-fi')
-  assert.deepEqual(scifiMovies.ids, ['imdb:tt0133093', 'imdb:tt0234215'])
+    const scifiMovies = await until(
+      () => follower.meta.getList('movie', 'genre/sci-fi'),
+      30_000,
+      'follower reads movie/genre/sci-fi'
+    )
+    assert.deepEqual(scifiMovies.ids, ['imdb:tt0133093', 'imdb:tt0234215'])
 
-  const featuredAlbums = await until(() => follower.meta.getList('album', 'featured'), 30_000, 'follower reads album/featured')
-  assert.deepEqual(featuredAlbums.ids, [`mb:${albumUuid}`])
+    const featuredAlbums = await until(
+      () => follower.meta.getList('album', 'featured'),
+      30_000,
+      'follower reads album/featured'
+    )
+    assert.deepEqual(featuredAlbums.ids, [`mb:${albumUuid}`])
 
-  const byThe = await follower.meta.searchIndex('movie', 'the')
-  assert.ok(byThe.some(h => h.id === 'imdb:tt0133093'), 'The Matrix must match prefix "the"')
-  const byMat = await follower.meta.searchIndex('movie', 'mat')
-  assert.ok(byMat.some(h => h.id === 'imdb:tt0133093'), 'The Matrix must match word prefix "mat"')
-  const byDaft = await follower.meta.searchIndex('album', 'daf')
-  assert.ok(byDaft.some(h => h.id === `mb:${albumUuid}`), 'Album must match subtitle artist word prefix "daf"')
-})
-
-test('privacy fail-closed: p2pOnly blocks ALL clearnet HTTP requests in mirror methods', { timeout: 45_000 }, async (t) => {
-  assert.ok(metaMirror, 'src/meta-mirror.js must exist')
-  const { createMetaMirror } = metaMirror
-
-  const origin = await startMockOrigin(t, {
-    '/meta/movie/tt0133093.json': { body: JSON.stringify({ meta: { id: 'tt0133093', name: 'The Matrix' } }) }
-  })
-  const node = await createNode({ storage: makeTmpDir(t), bootstrap: [] })
-  t.after(() => node.close())
-
-  await node.publish({ id: 'imdb:tt0133093', title: 'The Matrix 1999' }, Readable.from([b4a.from('dummy-video-bytes')]))
-  const ch = await node.meta.createChannel({ alias: 'Private Meta' })
-  node.meta.setP2pOnly(true)
-
-  const mirror = createMetaMirror({
-    node,
-    metaKey: ch.key,
-    cinemetaUrl: origin.baseUrl,
-    mbUrl: origin.baseUrl,
-    caaUrl: origin.baseUrl,
-    allowPrivate: true
-  })
-
-  const r1 = await mirror.mirrorCinemetaTitle('tt0133093')
-  assert.equal(r1.skipped, true)
-  assert.equal(r1.reason, 'p2p-only')
-
-  const r2 = await mirror.mirrorMusicRelease('11111111-2222-3333-4444-555555555555')
-  assert.equal(r2.skipped, true)
-  assert.equal(r2.reason, 'p2p-only')
-
-  const r3 = await mirror.mirrorNodeCatalog({ limit: 10 })
-  assert.equal(r3.skipped, true)
-  assert.equal(r3.reason, 'p2p-only')
-
-  await assert.rejects(() => mirror.mirrorArt(`${origin.baseUrl}/art/x.webp`), /P2P-only|private routing/)
-  assert.equal(origin.hits.length, 0, `expected ZERO HTTP requests when p2pOnly=true, got ${origin.hits.length}`)
-})
-
-test('ingestRecords bulk import + mirrorNodeCatalog + snapshot rebuild', { timeout: 45_000 }, async (t) => {
-  assert.ok(metaMirror, 'src/meta-mirror.js must exist')
-  const { createMetaMirror } = metaMirror
-
-  const sharedPoster = makeWebpVp8l(400, 600)
-  const backdrop = makePng(1280, 720, 9)
-  const node = await createNode({ storage: makeTmpDir(t), bootstrap: [] })
-  t.after(() => node.close())
-
-  const ch = await node.meta.createChannel({ alias: 'Bulk Ingest' })
-  const origin = await startMockOrigin(t, {
-    '/meta/movie/tt0083658.json': {
-      body: JSON.stringify({
-        meta: {
-          id: 'tt0083658',
-          type: 'movie',
-          name: 'Blade Runner',
-          year: '1982',
-          imdbRating: '8.1',
-          genres: ['Sci-Fi', 'Thriller'],
-          description: 'A blade runner hunts replicants.'
-        }
-      })
-    }
-  })
-
-  const mirror = createMetaMirror({
-    node,
-    metaKey: ch.key,
-    cinemetaUrl: origin.baseUrl,
-    allowPrivate: true
-  })
-
-  async function* sampleStream() {
-    yield {
-      card: { id: 'imdb:tt0111161', kind: 'movie', title: 'The Shawshank Redemption', subtitle: 'Hope sets you free', year: 1994, ratingX10: 93, genres: ['Drama'] },
-      detail: { id: 'imdb:tt0111161', synopsis: 'Two imprisoned men bond over years.' },
-      posterBytes: sharedPoster,
-      backdropBytes: backdrop
-    }
-    yield {
-      card: { id: 'imdb:tt0068646', kind: 'movie', title: 'The Godfather', subtitle: 'Crime Saga', year: 1972, ratingX10: 92, genres: ['Crime', 'Drama'] },
-      posterBytes: sharedPoster
-    }
+    const byThe = await follower.meta.searchIndex('movie', 'the')
+    assert.ok(
+      byThe.some((h) => h.id === 'imdb:tt0133093'),
+      'The Matrix must match prefix "the"'
+    )
+    const byMat = await follower.meta.searchIndex('movie', 'mat')
+    assert.ok(
+      byMat.some((h) => h.id === 'imdb:tt0133093'),
+      'The Matrix must match word prefix "mat"'
+    )
+    const byDaft = await follower.meta.searchIndex('album', 'daf')
+    assert.ok(
+      byDaft.some((h) => h.id === `mb:${albumUuid}`),
+      'Album must match subtitle artist word prefix "daf"'
+    )
   }
+)
 
-  const bulk = await mirror.ingestRecords(sampleStream())
-  assert.equal(bulk.cards, 2)
-  assert.equal(bulk.details, 1)
-  assert.equal(bulk.artAdded, 2)
-  assert.equal(bulk.artDeduped, 1)
+test(
+  'privacy fail-closed: p2pOnly blocks ALL clearnet HTTP requests in mirror methods',
+  { timeout: 45_000 },
+  async (t) => {
+    assert.ok(metaMirror, 'src/meta-mirror.js must exist')
+    const { createMetaMirror } = metaMirror
 
-  await node.publish({ id: 'imdb:tt0111161', title: 'The Shawshank Redemption 1994' }, Readable.from([b4a.from('a')]))
-  await node.publish({ id: 'imdb:tt0083658', title: 'Blade Runner 1982' }, Readable.from([b4a.from('b')]))
-  const cat = await mirror.mirrorNodeCatalog({ limit: 10 })
-  assert.equal(cat.skipped, false)
-  assert.equal(cat.mirrored, 1)
-  assert.equal(cat.errors.length, 0)
+    const origin = await startMockOrigin(t, {
+      '/meta/movie/tt0133093.json': {
+        body: JSON.stringify({ meta: { id: 'tt0133093', name: 'The Matrix' } })
+      }
+    })
+    const node = await createNode({ storage: makeTmpDir(t), bootstrap: [] })
+    t.after(() => node.close())
 
-  const snap = await mirror.rebuildSnapshot()
-  assert.equal(snap.titleCount, 3)
+    await node.publish(
+      { id: 'imdb:tt0133093', title: 'The Matrix 1999' },
+      Readable.from([b4a.from('dummy-video-bytes')])
+    )
+    const ch = await node.meta.createChannel({ alias: 'Private Meta' })
+    node.meta.setP2pOnly(true)
 
-  const popular = await node.meta.getList('movie', 'popular')
-  assert.deepEqual(popular.ids, ['imdb:tt0111161', 'imdb:tt0068646', 'imdb:tt0083658'])
-  const hits = await node.meta.searchIndex('movie', 'red')
-  assert.ok(hits.some(h => h.id === 'imdb:tt0111161'), 'Redemption word prefix must find The Shawshank Redemption')
-  const runnerHits = await node.meta.searchIndex('movie', 'run')
-  assert.ok(runnerHits.some(h => h.id === 'imdb:tt0083658'), 'Runner word prefix must find Blade Runner')
-})
+    const mirror = createMetaMirror({
+      node,
+      metaKey: ch.key,
+      cinemetaUrl: origin.baseUrl,
+      mbUrl: origin.baseUrl,
+      caaUrl: origin.baseUrl,
+      allowPrivate: true
+    })
 
-test('openPeerApi preserves node.meta p2pOnlyMetadata and seedFullMetadata on startup', { timeout: 45_000 }, async (t) => {
-  assert.ok(metaMirror, 'src/meta-mirror.js must exist')
-  const storage = makeTmpDir(t)
-  const node = await createNode({
-    storage,
-    bootstrap: [],
-    p2pOnlyMetadata: true,
-    seedFullMetadata: true
-  })
-  const api = await openPeerApi({ node, storage, preferredPort: 0 })
-  t.after(async () => {
-    await api.close()
-    await node.close()
-  })
+    const r1 = await mirror.mirrorCinemetaTitle('tt0133093')
+    assert.equal(r1.skipped, true)
+    assert.equal(r1.reason, 'p2p-only')
 
-  assert.equal(node.meta.isP2pOnly(), true, 'openPeerApi must not clobber p2pOnlyMetadata back to false')
-  assert.equal(node.meta.isSeedFull(), true, 'openPeerApi must not clobber seedFullMetadata back to false')
+    const r2 = await mirror.mirrorMusicRelease('11111111-2222-3333-4444-555555555555')
+    assert.equal(r2.skipped, true)
+    assert.equal(r2.reason, 'p2p-only')
 
-  const getRes = await fetch(`${api.url}/v1/meta/sources`)
-  assert.equal(getRes.status, 200)
-  const status = await getRes.json()
-  assert.equal(status.p2pOnlyMetadata, true)
-  assert.equal(status.seedFullMetadata, true)
+    const r3 = await mirror.mirrorNodeCatalog({ limit: 10 })
+    assert.equal(r3.skipped, true)
+    assert.equal(r3.reason, 'p2p-only')
 
-  const offRes = await fetch(`${api.url}/v1/meta/sources`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ p2pOnlyMetadata: false })
-  })
-  assert.equal(offRes.status, 200)
-  const offStatus = await offRes.json()
-  assert.equal(offStatus.p2pOnlyMetadata, false)
-  assert.equal(node.meta.isP2pOnly(), false)
-})
+    await assert.rejects(
+      () => mirror.mirrorArt(`${origin.baseUrl}/art/x.webp`),
+      /P2P-only|private routing/
+    )
+    assert.equal(
+      origin.hits.length,
+      0,
+      `expected ZERO HTTP requests when p2pOnly=true, got ${origin.hits.length}`
+    )
+  }
+)
 
-test('listCards and rebuildSnapshot work on a multi-writer synced metadata channel', { timeout: 90_000 }, async (t) => {
-  assert.ok(metaMirror, 'src/meta-mirror.js must exist')
-  const { createMetaMirror } = metaMirror
+test(
+  'ingestRecords bulk import + mirrorNodeCatalog + snapshot rebuild',
+  { timeout: 45_000 },
+  async (t) => {
+    assert.ok(metaMirror, 'src/meta-mirror.js must exist')
+    const { createMetaMirror } = metaMirror
 
-  const testnet = await createTestnet(3)
-  const founder = await createNode({ storage: makeTmpDir(t), bootstrap: testnet.bootstrap })
-  const writer2 = await createNode({ storage: makeTmpDir(t), bootstrap: testnet.bootstrap })
-  t.after(async () => {
-    await Promise.allSettled([writer2.close(), founder.close()])
-    await testnet.destroy()
-  })
+    const sharedPoster = makeWebpVp8l(400, 600)
+    const backdrop = makePng(1280, 720, 9)
+    const node = await createNode({ storage: makeTmpDir(t), bootstrap: [] })
+    t.after(() => node.close())
 
-  assert.equal(typeof founder.meta.listCards, 'function', 'node.meta.listCards must be exposed')
-  const ch = await founder.meta.createChannel({ alias: 'Multi-Writer Meta' })
-  await founder.meta.putCard(ch.key, {
-    id: 'imdb:tt0133093',
-    kind: 'movie',
-    title: 'The Matrix',
-    subtitle: 'Sci-Fi',
-    year: 1999,
-    ratingX10: 87,
-    genres: ['Sci-Fi']
-  })
+    const ch = await node.meta.createChannel({ alias: 'Bulk Ingest' })
+    const origin = await startMockOrigin(t, {
+      '/meta/movie/tt0083658.json': {
+        body: JSON.stringify({
+          meta: {
+            id: 'tt0083658',
+            type: 'movie',
+            name: 'Blade Runner',
+            year: '1982',
+            imdbRating: '8.1',
+            genres: ['Sci-Fi', 'Thriller'],
+            description: 'A blade runner hunts replicants.'
+          }
+        })
+      }
+    })
 
-  const added = await writer2.meta.addSource(ch.uri)
-  await founder.meta.grantWriter(ch.key, added.writerKey, { role: 'mod', alias: 'Co-Curator' })
+    const mirror = createMetaMirror({
+      node,
+      metaKey: ch.key,
+      cinemetaUrl: origin.baseUrl,
+      allowPrivate: true
+    })
 
-  await until(async () => {
-    await writer2.meta.getCard('imdb:tt0133093')
-    return writer2.meta.listSources().find((s) => s.key === ch.key)?.writable
-  }, 30_000, 'writer2 becomes writable mod')
+    async function* sampleStream() {
+      yield {
+        card: {
+          id: 'imdb:tt0111161',
+          kind: 'movie',
+          title: 'The Shawshank Redemption',
+          subtitle: 'Hope sets you free',
+          year: 1994,
+          ratingX10: 93,
+          genres: ['Drama']
+        },
+        detail: { id: 'imdb:tt0111161', synopsis: 'Two imprisoned men bond over years.' },
+        posterBytes: sharedPoster,
+        backdropBytes: backdrop
+      }
+      yield {
+        card: {
+          id: 'imdb:tt0068646',
+          kind: 'movie',
+          title: 'The Godfather',
+          subtitle: 'Crime Saga',
+          year: 1972,
+          ratingX10: 92,
+          genres: ['Crime', 'Drama']
+        },
+        posterBytes: sharedPoster
+      }
+    }
 
-  await writer2.meta.putCard(ch.key, {
-    id: 'imdb:tt0083658',
-    kind: 'movie',
-    title: 'Blade Runner',
-    subtitle: 'Neo-noir',
-    year: 1982,
-    ratingX10: 81,
-    genres: ['Sci-Fi']
-  })
+    const bulk = await mirror.ingestRecords(sampleStream())
+    assert.equal(bulk.cards, 2)
+    assert.equal(bulk.details, 1)
+    assert.equal(bulk.artAdded, 2)
+    assert.equal(bulk.artDeduped, 1)
 
-  const writerCards = await writer2.meta.listCards(ch.key)
-  assert.deepEqual(writerCards.map(c => c.id).sort(), ['imdb:tt0083658', 'imdb:tt0133093'])
+    await node.publish(
+      { id: 'imdb:tt0111161', title: 'The Shawshank Redemption 1994' },
+      Readable.from([b4a.from('a')])
+    )
+    await node.publish(
+      { id: 'imdb:tt0083658', title: 'Blade Runner 1982' },
+      Readable.from([b4a.from('b')])
+    )
+    const cat = await mirror.mirrorNodeCatalog({ limit: 10 })
+    assert.equal(cat.skipped, false)
+    assert.equal(cat.mirrored, 1)
+    assert.equal(cat.errors.length, 0)
 
-  const writerMirror = createMetaMirror({ node: writer2, metaKey: ch.key })
-  const snap = await writerMirror.rebuildSnapshot()
-  assert.equal(snap.titleCount, 2)
+    const snap = await mirror.rebuildSnapshot()
+    assert.equal(snap.titleCount, 3)
 
-  await until(() => founder.meta.getCard('imdb:tt0083658'), 30_000, 'founder syncs writer2 card')
-  const founderCards = await founder.meta.listCards(ch.key)
-  assert.deepEqual(founderCards.map(c => c.id).sort(), ['imdb:tt0083658', 'imdb:tt0133093'])
+    const popular = await node.meta.getList('movie', 'popular')
+    assert.deepEqual(popular.ids, ['imdb:tt0111161', 'imdb:tt0068646', 'imdb:tt0083658'])
+    const hits = await node.meta.searchIndex('movie', 'red')
+    assert.ok(
+      hits.some((h) => h.id === 'imdb:tt0111161'),
+      'Redemption word prefix must find The Shawshank Redemption'
+    )
+    const runnerHits = await node.meta.searchIndex('movie', 'run')
+    assert.ok(
+      runnerHits.some((h) => h.id === 'imdb:tt0083658'),
+      'Runner word prefix must find Blade Runner'
+    )
+  }
+)
 
-  const popular = await until(() => founder.meta.getList('movie', 'popular'), 30_000, 'founder reads writer2 snapshot list')
-  assert.deepEqual(popular.ids, ['imdb:tt0133093', 'imdb:tt0083658'])
-  const hits = await founder.meta.searchIndex('movie', 'bla')
-  assert.ok(hits.some(h => h.id === 'imdb:tt0083658'), 'founder searchIndex must find writer2 card')
-})
+test(
+  'openPeerApi preserves node.meta p2pOnlyMetadata and seedFullMetadata on startup',
+  { timeout: 45_000 },
+  async (t) => {
+    assert.ok(metaMirror, 'src/meta-mirror.js must exist')
+    const storage = makeTmpDir(t)
+    const node = await createNode({
+      storage,
+      bootstrap: [],
+      p2pOnlyMetadata: true,
+      seedFullMetadata: true
+    })
+    const api = await openPeerApi({ node, storage, preferredPort: 0 })
+    t.after(async () => {
+      await api.close()
+      await node.close()
+    })
+
+    assert.equal(
+      node.meta.isP2pOnly(),
+      true,
+      'openPeerApi must not clobber p2pOnlyMetadata back to false'
+    )
+    assert.equal(
+      node.meta.isSeedFull(),
+      true,
+      'openPeerApi must not clobber seedFullMetadata back to false'
+    )
+
+    const getRes = await fetch(`${api.url}/v1/meta/sources`)
+    assert.equal(getRes.status, 200)
+    const status = await getRes.json()
+    assert.equal(status.p2pOnlyMetadata, true)
+    assert.equal(status.seedFullMetadata, true)
+
+    const offRes = await fetch(`${api.url}/v1/meta/sources`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ p2pOnlyMetadata: false })
+    })
+    assert.equal(offRes.status, 200)
+    const offStatus = await offRes.json()
+    assert.equal(offStatus.p2pOnlyMetadata, false)
+    assert.equal(node.meta.isP2pOnly(), false)
+  }
+)
+
+test(
+  'listCards and rebuildSnapshot work on a multi-writer synced metadata channel',
+  { timeout: 90_000 },
+  async (t) => {
+    assert.ok(metaMirror, 'src/meta-mirror.js must exist')
+    const { createMetaMirror } = metaMirror
+
+    const testnet = await createTestnet(3)
+    const founder = await createNode({ storage: makeTmpDir(t), bootstrap: testnet.bootstrap })
+    const writer2 = await createNode({ storage: makeTmpDir(t), bootstrap: testnet.bootstrap })
+    t.after(async () => {
+      await Promise.allSettled([writer2.close(), founder.close()])
+      await testnet.destroy()
+    })
+
+    assert.equal(typeof founder.meta.listCards, 'function', 'node.meta.listCards must be exposed')
+    const ch = await founder.meta.createChannel({ alias: 'Multi-Writer Meta' })
+    await founder.meta.putCard(ch.key, {
+      id: 'imdb:tt0133093',
+      kind: 'movie',
+      title: 'The Matrix',
+      subtitle: 'Sci-Fi',
+      year: 1999,
+      ratingX10: 87,
+      genres: ['Sci-Fi']
+    })
+
+    const added = await writer2.meta.addSource(ch.uri)
+    await founder.meta.grantWriter(ch.key, added.writerKey, { role: 'mod', alias: 'Co-Curator' })
+
+    await until(
+      async () => {
+        await writer2.meta.getCard('imdb:tt0133093')
+        return writer2.meta.listSources().find((s) => s.key === ch.key)?.writable
+      },
+      30_000,
+      'writer2 becomes writable mod'
+    )
+
+    await writer2.meta.putCard(ch.key, {
+      id: 'imdb:tt0083658',
+      kind: 'movie',
+      title: 'Blade Runner',
+      subtitle: 'Neo-noir',
+      year: 1982,
+      ratingX10: 81,
+      genres: ['Sci-Fi']
+    })
+
+    const writerCards = await writer2.meta.listCards(ch.key)
+    assert.deepEqual(writerCards.map((c) => c.id).sort(), ['imdb:tt0083658', 'imdb:tt0133093'])
+
+    const writerMirror = createMetaMirror({ node: writer2, metaKey: ch.key })
+    const snap = await writerMirror.rebuildSnapshot()
+    assert.equal(snap.titleCount, 2)
+
+    await until(() => founder.meta.getCard('imdb:tt0083658'), 30_000, 'founder syncs writer2 card')
+    const founderCards = await founder.meta.listCards(ch.key)
+    assert.deepEqual(founderCards.map((c) => c.id).sort(), ['imdb:tt0083658', 'imdb:tt0133093'])
+
+    const popular = await until(
+      () => founder.meta.getList('movie', 'popular'),
+      30_000,
+      'founder reads writer2 snapshot list'
+    )
+    assert.deepEqual(popular.ids, ['imdb:tt0133093', 'imdb:tt0083658'])
+    const hits = await founder.meta.searchIndex('movie', 'bla')
+    assert.ok(
+      hits.some((h) => h.id === 'imdb:tt0083658'),
+      'founder searchIndex must find writer2 card'
+    )
+  }
+)
